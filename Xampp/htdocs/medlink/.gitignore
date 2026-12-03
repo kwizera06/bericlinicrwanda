@@ -1,0 +1,19 @@
+# Credentials & local config — never commit
+config.production.php
+config.local.php
+.env
+
+# Runtime / generated
+var/
+uploads/*/
+*.log
+
+# Dev tools
+diag.php
+test_*.php
+check_*.php
+migrate_*.php
+
+# OS
+.DS_Store
+Thumbs.db

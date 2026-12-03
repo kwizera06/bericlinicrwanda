@@ -1,0 +1,3 @@
+# Safe default .htaccess for shared/production hosting.
+# (Removed DirectoryIndex, mod_deflate, and mod_expires directives that trigger
+#  HTTP 500 on hosts with restricted AllowOverride.)

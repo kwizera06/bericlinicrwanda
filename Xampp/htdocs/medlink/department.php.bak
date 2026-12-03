@@ -1,0 +1,837 @@
+<?php
+// department.php - Dynamic department workspace
+require_once __DIR__ . '/includes/header.php';
+
+// Get logged-in user's department
+$userDeptId = isset($userData['department_id']) ? (int)$userData['department_id'] : 0;
+$userDeptName = 'My Department';
+$loggedUserId = 0;
+$loggedUserName = '';
+
+if (!$userDeptId && isset($_SESSION['user_data']['department_id'])) {
+    $userDeptId = (int)$_SESSION['user_data']['department_id'];
+}
+
+// Look up department name & user info
+if ($userDeptId) {
+    try {
+        $stmt = $pdo->prepare("SELECT name FROM departments WHERE id = ?");
+        $stmt->execute([$userDeptId]);
+        $dept = $stmt->fetch();
+        if ($dept) $userDeptName = $dept['name'];
+    } catch (Exception $e) {}
+}
+
+if (isset($_SESSION['user_id'])) {
+    $loggedUserId = (int)$_SESSION['user_id'];
+    try {
+        $stmt = $pdo->prepare("SELECT first_name, last_name FROM users WHERE id = ?");
+        $stmt->execute([$loggedUserId]);
+        $u = $stmt->fetch();
+        if ($u) $loggedUserName = $u['first_name'] . ' ' . $u['last_name'];
+    } catch (Exception $e) {}
+}
+
+// All departments for referral dropdown
+$allDepts = [];
+try {
+    $stmt = $pdo->query("SELECT id, name FROM departments ORDER BY name");
+    $allDepts = $stmt->fetchAll();
+} catch (Exception $e) {}
+?>
+
+<!-- Page Header -->
+<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;flex-wrap:wrap;gap:16px;">
+    <div>
+        <h2 style="font-size:24px;font-weight:600;color:var(--gray-900);">
+            <i class="fas fa-building" style="color:var(--primary-color);"></i>
+            <?php echo htmlspecialchars($userDeptName); ?>
+        </h2>
+        <p style="color:var(--gray-500);font-size:14px;margin-top:4px;">
+            Patient queue management & department forms
+        </p>
+    </div>
+</div>
+
+<!-- QUEUE STATS -->
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:16px;margin-bottom:24px;">
+  <div style="padding:16px;background:white;border-radius:8px;box-shadow:var(--shadow);text-align:center;">
+    <div id="dq-waiting" style="font-size:28px;font-weight:700;color:var(--warning-color);">—</div>
+    <div style="font-size:13px;color:var(--gray-500);">Waiting</div>
+  </div>
+  <div style="padding:16px;background:white;border-radius:8px;box-shadow:var(--shadow);text-align:center;">
+    <div id="dq-consulting" style="font-size:28px;font-weight:700;color:var(--primary-color);">—</div>
+    <div style="font-size:13px;color:var(--gray-500);">In Consultation</div>
+  </div>
+  <div style="padding:16px;background:white;border-radius:8px;box-shadow:var(--shadow);text-align:center;">
+    <div id="dq-done" style="font-size:28px;font-weight:700;color:var(--success-color);">—</div>
+    <div style="font-size:13px;color:var(--gray-500);">Completed Today</div>
+  </div>
+  <div style="padding:16px;background:white;border-radius:8px;box-shadow:var(--shadow);text-align:center;border-left:4px solid var(--primary-color);">
+    <div id="dq-current" style="font-size:28px;font-weight:700;color:var(--gray-900);">—</div>
+    <div style="font-size:13px;color:var(--gray-500);">Now Serving</div>
+  </div>
+</div>
+
+<!-- MAIN TWO-COLUMN LAYOUT -->
+<div style="display:grid;grid-template-columns:1.5fr 1fr;gap:24px;">
+
+  <!-- ===== LEFT COLUMN: Queue + Actions ===== -->
+  <div>
+    <!-- Queue Table -->
+    <div style="background:white;border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden;">
+      <div style="padding:16px 20px;border-bottom:1px solid var(--gray-200);display:flex;justify-content:space-between;align-items:center;">
+        <h3 style="font-size:16px;font-weight:600;color:var(--gray-900);">
+          <i class="fas fa-list-ol" style="color:var(--primary-color);"></i> Patient Queue
+        </h3>
+        <div style="display:flex;gap:8px;">
+          <button onclick="dqCallNext()" id="dqCallNextBtn" style="padding:8px 18px;background:var(--primary-color);color:white;border:none;border-radius:8px;font-weight:500;cursor:pointer;">
+            <i class="fas fa-forward"></i> Call Next
+          </button>
+          <button onclick="dqLoad()" style="padding:8px 14px;background:var(--gray-50);color:var(--gray-600);border:1px solid var(--gray-200);border-radius:8px;cursor:pointer;" title="Refresh">
+            <i class="fas fa-sync-alt"></i>
+          </button>
+        </div>
+      </div>
+      <div style="overflow-x:auto;">
+        <table style="width:100%;border-collapse:collapse;font-size:14px;">
+          <thead>
+            <tr style="background:var(--gray-50);border-bottom:2px solid var(--gray-200);">
+              <th style="padding:10px 12px;text-align:left;font-weight:600;color:var(--gray-700);">#</th>
+              <th style="padding:10px 12px;text-align:left;font-weight:600;color:var(--gray-700);">Patient</th>
+              <th style="padding:10px 12px;text-align:left;font-weight:600;color:var(--gray-700);">Visit</th>
+              <th style="padding:10px 12px;text-align:left;font-weight:600;color:var(--gray-700);">Status</th>
+              <th style="padding:10px 12px;text-align:left;font-weight:600;color:var(--gray-700);">Queued</th>
+              <th style="padding:10px 12px;text-align:center;font-weight:600;color:var(--gray-700);">Action</th>
+            </tr>
+          </thead>
+          <tbody id="dq-tbody">
+            <tr><td colspan="6" style="padding:48px;text-align:center;color:var(--gray-400);"><i class="fas fa-spinner fa-spin" style="font-size:24px;"></i></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Quick Actions (only when patient selected) -->
+    <div id="dq-actions" style="display:none;margin-top:16px;">
+      <div style="background:white;border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden;">
+        <div style="padding:14px 20px;border-bottom:1px solid var(--gray-200);">
+          <h3 style="font-size:15px;font-weight:600;color:var(--gray-900);">
+            <i class="fas fa-tools" style="color:var(--primary-color);"></i> Clinical Actions
+          </h3>
+          <p id="dq-action-patient" style="font-size:13px;color:var(--gray-500);margin-top:2px;">No patient selected</p>
+        </div>
+        <div style="padding:16px 20px;">
+          <!-- Action Buttons Row -->
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:16px;">
+            <button onclick="showModal('labOrder')" style="padding:12px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;cursor:pointer;text-align:center;">
+              <i class="fas fa-flask" style="font-size:20px;color:#2563eb;display:block;margin-bottom:4px;"></i>
+              <span style="font-size:12px;font-weight:600;color:#1e40af;">Lab Test</span>
+            </button>
+            <button onclick="showModal('radiology')" style="padding:12px;background:#fef3c7;border:1px solid #fde68a;border-radius:8px;cursor:pointer;text-align:center;">
+              <i class="fas fa-x-ray" style="font-size:20px;color:#d97706;display:block;margin-bottom:4px;"></i>
+              <span style="font-size:12px;font-weight:600;color:#92400e;">Radiology</span>
+            </button>
+            <button onclick="showModal('prescription')" style="padding:12px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;cursor:pointer;text-align:center;">
+              <i class="fas fa-prescription" style="font-size:20px;color:#16a34a;display:block;margin-bottom:4px;"></i>
+              <span style="font-size:12px;font-weight:600;color:#166534;">Prescription</span>
+            </button>
+            <button onclick="showModal('referral')" style="padding:12px;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;cursor:pointer;text-align:center;">
+              <i class="fas fa-share" style="font-size:20px;color:#dc2626;display:block;margin-bottom:4px;"></i>
+              <span style="font-size:12px;font-weight:600;color:#991b1b;">Referral</span>
+            </button>
+            <button onclick="showModal('admission')" style="padding:12px;background:#f5f3ff;border:1px solid #ddd6fe;border-radius:8px;cursor:pointer;text-align:center;">
+              <i class="fas fa-procedures" style="font-size:20px;color:#7c3aed;display:block;margin-bottom:4px;"></i>
+              <span style="font-size:12px;font-weight:600;color:#5b21b6;">Admit</span>
+            </button>
+          </div>
+
+          <!-- Order/Form History -->
+          <div id="dq-order-history">
+            <h4 style="font-size:13px;font-weight:600;color:var(--gray-700);margin-bottom:8px;">
+              <i class="fas fa-history"></i> Orders & Notes
+            </h4>
+            <div id="dq-order-list" style="font-size:13px;color:var(--gray-500);">Select a patient to see orders.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Previously seen today -->
+    <div style="background:white;border-radius:var(--radius);box-shadow:var(--shadow);margin-top:16px;overflow:hidden;">
+      <div style="padding:12px 20px;border-bottom:1px solid var(--gray-200);">
+        <h4 style="font-size:14px;font-weight:600;color:var(--gray-700);">
+          <i class="fas fa-history" style="color:var(--gray-400);"></i> Previously Seen Today
+        </h4>
+      </div>
+      <div style="overflow-x:auto;max-height:200px;overflow-y:auto;">
+        <table style="width:100%;border-collapse:collapse;font-size:13px;">
+          <thead>
+            <tr style="background:var(--gray-50);border-bottom:1px solid var(--gray-200);">
+              <th style="padding:8px 12px;text-align:left;font-weight:600;color:var(--gray-600);">Queue</th>
+              <th style="padding:8px 12px;text-align:left;font-weight:600;color:var(--gray-600);">Patient</th>
+              <th style="padding:8px 12px;text-align:left;font-weight:600;color:var(--gray-600);">Status</th>
+              <th style="padding:8px 12px;text-align:center;font-weight:600;color:var(--gray-600);">Action</th>
+            </tr>
+          </thead>
+          <tbody id="dq-done-tbody">
+            <tr><td colspan="4" style="padding:24px;text-align:center;color:var(--gray-400);">No patients seen yet today.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== RIGHT COLUMN: Consultation Form ===== -->
+  <div>
+    <div style="background:white;border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden;">
+      <div style="padding:16px 20px;border-bottom:1px solid var(--gray-200);display:flex;justify-content:space-between;align-items:center;">
+        <h3 style="font-size:16px;font-weight:600;color:var(--gray-900);">
+          <i class="fas fa-stethoscope" style="color:var(--primary-color);"></i> Consultation
+        </h3>
+        <span id="dq-consult-badge" style="font-size:12px;color:var(--gray-400);">No patient</span>
+      </div>
+      <div id="dq-consult-panel" style="padding:20px;">
+        <div style="text-align:center;padding:30px 20px;">
+          <div style="font-size:48px;color:var(--gray-300);margin-bottom:12px;"><i class="fas fa-user-md"></i></div>
+          <h4 style="font-size:16px;font-weight:600;color:var(--gray-600);margin-bottom:6px;">No Patient Selected</h4>
+          <p style="font-size:13px;color:var(--gray-400);">
+            Click <strong>"Call Next"</strong> to bring in a patient<br>or click <strong>"Consult"</strong> on any waiting patient.
+          </p>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ============================================
+MODALS
+============================================ -->
+
+<!-- Lab / Radiology Order Modal -->
+<div id="modal-labOrder" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.4);align-items:center;justify-content:center;">
+  <div style="background:white;border-radius:12px;width:500px;max-width:90vw;max-height:90vh;overflow-y:auto;box-shadow:0 20px 60px rgba(0,0,0,0.3);">
+    <div style="padding:16px 20px;border-bottom:1px solid var(--gray-200);display:flex;justify-content:space-between;align-items:center;">
+      <h3 style="font-size:16px;font-weight:600;" id="modal-labOrder-title">Send Lab Order</h3>
+      <button onclick="hideModal('labOrder')" style="border:none;background:none;font-size:22px;cursor:pointer;color:var(--gray-400);">&times;</button>
+    </div>
+    <div style="padding:20px;">
+      <div style="margin-bottom:12px;">
+        <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Order Type</label>
+        <select id="mo-lab-type" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;">
+          <option value="lab">Lab Test</option>
+          <option value="radiology">Radiology / Imaging</option>
+        </select>
+      </div>
+      <div style="margin-bottom:12px;">
+        <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Test Name / Description <span style="color:var(--danger-color)">*</span></label>
+        <input type="text" id="mo-lab-desc" placeholder="e.g. Complete Blood Count, Chest X-Ray" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;">
+      </div>
+      <div style="margin-bottom:12px;">
+        <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Instructions / Notes</label>
+        <textarea id="mo-lab-details" rows="3" placeholder="Any specific instructions for the lab or radiology department..." style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;resize:vertical;"></textarea>
+      </div>
+      <button onclick="submitMedicalOrder()" id="btn-mo-lab" style="width:100%;padding:10px;background:var(--primary-color);color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;">
+        <i class="fas fa-paper-plane"></i> Send Order
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- Prescription Modal -->
+<div id="modal-prescription" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.4);align-items:center;justify-content:center;">
+  <div style="background:white;border-radius:12px;width:500px;max-width:90vw;max-height:90vh;overflow-y:auto;box-shadow:0 20px 60px rgba(0,0,0,0.3);">
+    <div style="padding:16px 20px;border-bottom:1px solid var(--gray-200);display:flex;justify-content:space-between;align-items:center;">
+      <h3 style="font-size:16px;font-weight:600;">Drug Prescription</h3>
+      <button onclick="hideModal('prescription')" style="border:none;background:none;font-size:22px;cursor:pointer;color:var(--gray-400);">&times;</button>
+    </div>
+    <div style="padding:20px;">
+      <div style="margin-bottom:12px;">
+        <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Medication / Drug Name <span style="color:var(--danger-color)">*</span></label>
+        <input type="text" id="mo-rx-drug" placeholder="e.g. Amoxicillin 500mg" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;">
+      </div>
+      <div style="margin-bottom:12px;">
+        <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Dosage & Instructions</label>
+        <textarea id="mo-rx-instructions" rows="3" placeholder="e.g. Take 1 tablet 3 times daily with food for 7 days" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;resize:vertical;"></textarea>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px;">
+        <div>
+          <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Quantity</label>
+          <input type="number" id="mo-rx-qty" placeholder="e.g. 21" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;">
+        </div>
+        <div>
+          <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Refills</label>
+          <input type="number" id="mo-rx-refills" value="0" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;">
+        </div>
+      </div>
+      <button onclick="submitPrescription()" id="btn-mo-rx" style="width:100%;padding:10px;background:#16a34a;color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;">
+        <i class="fas fa-prescription"></i> Issue Prescription
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- Referral Modal -->
+<div id="modal-referral" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.4);align-items:center;justify-content:center;">
+  <div style="background:white;border-radius:12px;width:500px;max-width:90vw;max-height:90vh;overflow-y:auto;box-shadow:0 20px 60px rgba(0,0,0,0.3);">
+    <div style="padding:16px 20px;border-bottom:1px solid var(--gray-200);display:flex;justify-content:space-between;align-items:center;">
+      <h3 style="font-size:16px;font-weight:600;">Refer to Department</h3>
+      <button onclick="hideModal('referral')" style="border:none;background:none;font-size:22px;cursor:pointer;color:var(--gray-400);">&times;</button>
+    </div>
+    <div style="padding:20px;">
+      <div style="margin-bottom:12px;">
+        <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Referred To <span style="color:var(--danger-color)">*</span></label>
+        <select id="mo-ref-dept" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;">
+          <option value="">Select department...</option>
+<?php foreach ($allDepts as $d): if ((int)$d['id'] === $userDeptId) continue; ?>
+          <option value="<?php echo $d['id']; ?>"><?php echo htmlspecialchars($d['name']); ?></option>
+<?php endforeach; ?>
+        </select>
+      </div>
+      <div style="margin-bottom:12px;">
+        <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Referral Notes / Reason</label>
+        <textarea id="mo-ref-notes" rows="3" placeholder="Reason for referral, findings, suspected diagnosis..." style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;resize:vertical;"></textarea>
+      </div>
+      <button onclick="submitReferral()" id="btn-mo-ref" style="width:100%;padding:10px;background:#dc2626;color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;">
+        <i class="fas fa-share"></i> Send Referral
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- Admission Modal -->
+<div id="modal-admission" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.4);align-items:center;justify-content:center;">
+  <div style="background:white;border-radius:12px;width:550px;max-width:90vw;max-height:90vh;overflow-y:auto;box-shadow:0 20px 60px rgba(0,0,0,0.3);">
+    <div style="padding:16px 20px;border-bottom:1px solid var(--gray-200);display:flex;justify-content:space-between;align-items:center;">
+      <h3 style="font-size:16px;font-weight:600;">Admit Patient to Hospital</h3>
+      <button onclick="hideModal('admission')" style="border:none;background:none;font-size:22px;cursor:pointer;color:var(--gray-400);">&times;</button>
+    </div>
+    <div style="padding:20px;">
+      <div style="margin-bottom:12px;">
+        <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Ward / Unit <span style="color:var(--danger-color)">*</span></label>
+        <input type="text" id="mo-admit-ward" placeholder="e.g. General Ward, ICU, Surgical Ward" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;">
+      </div>
+      <div style="margin-bottom:12px;">
+        <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Admission Diagnosis <span style="color:var(--danger-color)">*</span></label>
+        <textarea id="mo-admit-diagnosis" rows="3" placeholder="Primary diagnosis / reason for admission..." style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;resize:vertical;"></textarea>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px;">
+        <div>
+          <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Admission Type</label>
+          <select id="mo-admit-type" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;">
+            <option value="emergency">Emergency</option>
+            <option value="elective" selected>Elective</option>
+            <option value="transfer">Transfer</option>
+          </select>
+        </div>
+        <div>
+          <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Expected Stay</label>
+          <input type="text" id="mo-admit-stay" placeholder="e.g. 3-5 days" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;">
+        </div>
+      </div>
+      <div style="margin-bottom:16px;">
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--gray-600);">
+          <input type="checkbox" id="mo-admit-isolate"> Requires Isolation
+        </label>
+      </div>
+      <button onclick="submitAdmission()" id="btn-mo-admit" style="width:100%;padding:10px;background:#7c3aed;color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;">
+        <i class="fas fa-procedures"></i> Admit Patient
+      </button>
+    </div>
+  </div>
+</div>
+
+<script>
+// ============================================================
+// Configuration
+// ============================================================
+const deptId = <?php echo $userDeptId ?: 'null'; ?>;
+const loggedUserId = <?php echo $loggedUserId ?: 0; ?>;
+const loggedUserName = '<?php echo htmlspecialchars($loggedUserName, ENT_QUOTES); ?>';
+const userDeptName = '<?php echo htmlspecialchars($userDeptName, ENT_QUOTES); ?>';
+const dqAPI = (typeof _apiBase !== 'undefined' ? _apiBase : 'api.php')+'?endpoint=departments/department-forms';
+const consultAPI = (typeof _apiBase !== 'undefined' ? _apiBase : 'api.php')+'?endpoint=consultation/consult';
+const visitsAPI = (typeof _apiBase !== 'undefined' ? _apiBase : 'api.php')+'?endpoint=patients/visits';
+
+let dqCurrentPatient = null;
+let dqCurrentVisitId = null;
+let dqCurrentConsultId = null;
+
+// ============================================================
+// Utilities
+// ============================================================
+function dqEsc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function showModal(id){document.getElementById('modal-'+id).style.display='flex';}
+function hideModal(id){document.getElementById('modal-'+id).style.display='none';}
+function getAPIPath(p){ return window.location.origin + p; }
+
+// ============================================================
+// 1. QUEUE MANAGEMENT
+// ============================================================
+async function dqLoad(){
+  if(!deptId) {
+    document.getElementById('dq-tbody').innerHTML = '<tr><td colspan="6" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-exclamation-triangle" style="font-size:36px;display:block;margin-bottom:8px;"></i>No department assigned.</td></tr>';
+    return;
+  }
+  try{
+    const r=await fetch(getAPIPath(visitsAPI+'&action=department_queue&department_id='+deptId));
+    const j=await r.json();
+    if(!j.success){ document.getElementById('dq-tbody').innerHTML = '<tr><td colspan="6" style="padding:40px;text-align:center;color:var(--gray-400);">Error: '+dqEsc(j.message)+'</td></tr>'; return; }
+    const {waiting, in_consultation, done, current_serving, stats} = j.data;
+
+    document.getElementById('dq-waiting').textContent = stats?.waiting || 0;
+    document.getElementById('dq-consulting').textContent = stats?.in_consultation || 0;
+    document.getElementById('dq-done').textContent = stats?.done_today || 0;
+    document.getElementById('dq-current').textContent = current_serving ? ('#'+current_serving.queue_no) : '—';
+
+    const badge = document.getElementById('deptQueueBadge');
+    if(badge) badge.textContent = stats?.waiting || 0;
+
+    const queueList = [...(waiting||[]), ...(in_consultation||[])];
+    const tb = document.getElementById('dq-tbody');
+    if(!queueList.length){
+      tb.innerHTML = '<tr><td colspan="6" style="padding:60px;text-align:center;color:var(--gray-400);"><i class="fas fa-check-circle" style="font-size:36px;display:block;margin-bottom:8px;color:var(--success-color);"></i>No patients in queue. All clear!</td></tr>';
+    } else {
+      tb.innerHTML = queueList.map(v => {
+        const isCurrent = current_serving && v.id === current_serving.id;
+        const statusHtml = isCurrent
+          ? '<span style="padding:3px 10px;border-radius:20px;font-size:12px;font-weight:600;background:#d1fae5;color:#065f46;"><i class="fas fa-stethoscope"></i> Now Serving</span>'
+          : (v.consultation_status === 'in_consultation'
+            ? '<span style="padding:3px 10px;border-radius:20px;font-size:12px;font-weight:600;background:#dbeafe;color:#1e40af;">In Consultation</span>'
+            : '<span style="padding:3px 10px;border-radius:20px;font-size:12px;font-weight:600;background:#fef3c7;color:#92400e;">Waiting</span>');
+        return `<tr style="border-bottom:1px solid var(--gray-100);${isCurrent?'background:#f0fdf4;':''}">
+          <td style="padding:10px 12px;font-weight:700;font-size:16px;color:var(--gray-900);">${dqEsc(v.queue_no||'—')}</td>
+          <td style="padding:10px 12px;">
+            <div style="font-weight:600;">${dqEsc(v.patient_name||'Unknown')}</div>
+            <div style="font-size:12px;color:var(--gray-500);">${dqEsc(v.patient_no||'')}</div>
+          </td>
+          <td style="padding:10px 12px;font-family:monospace;font-size:13px;color:var(--primary-color);">${dqEsc(v.visit_no)}</td>
+          <td style="padding:10px 12px;">${statusHtml}</td>
+          <td style="padding:10px 12px;font-size:13px;color:var(--gray-500);">${v.queued_at ? new Date(v.queued_at).toLocaleTimeString() : '—'}</td>
+          <td style="padding:10px 12px;text-align:center;">
+            <button onclick="dqSelectPatient(${v.id}, ${v.patient_id}, '${dqEsc(v.visit_no)}', '${dqEsc(v.patient_name||'')}', '${dqEsc(v.queue_no||'')}')" style="padding:6px 14px;background:${isCurrent?'var(--success-color)':'var(--primary-color)'};color:white;border:none;border-radius:6px;font-size:12px;font-weight:500;cursor:pointer;">
+              ${isCurrent ? '<i class="fas fa-stethoscope"></i> Consult' : '<i class="fas fa-user-md"></i> Consult'}
+            </button>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+
+    // Done list
+    const doneTbody = document.getElementById('dq-done-tbody');
+    if(done && done.length){
+      doneTbody.innerHTML = done.map(v => `
+        <tr style="border-bottom:1px solid var(--gray-50);">
+          <td style="padding:8px 12px;font-weight:600;font-size:13px;">${dqEsc(v.queue_no||'—')}</td>
+          <td style="padding:8px 12px;font-size:13px;">${dqEsc(v.patient_name||'')}</td>
+          <td style="padding:8px 12px;"><span style="padding:2px 8px;border-radius:20px;font-size:11px;font-weight:600;background:#d1fae5;color:#065f46;">Done</span></td>
+          <td style="padding:8px 12px;text-align:center;">
+            <button onclick="dqSelectPatient(${v.id}, ${v.patient_id}, '${dqEsc(v.visit_no)}', '${dqEsc(v.patient_name||'')}', '${dqEsc(v.queue_no||'')}')" style="padding:4px 10px;background:var(--gray-50);color:var(--gray-600);border:1px solid var(--gray-200);border-radius:4px;font-size:11px;cursor:pointer;">View</button>
+          </td>
+        </tr>`).join('');
+    } else {
+      doneTbody.innerHTML = '<tr><td colspan="4" style="padding:24px;text-align:center;color:var(--gray-400);">No patients seen yet today.</td></tr>';
+    }
+  } catch(e){ document.getElementById('dq-tbody').innerHTML = '<tr><td colspan="6" style="padding:40px;text-align:center;color:var(--gray-400);">Error: '+e.message+'</td></tr>'; }
+}
+
+async function dqCallNext(){
+  if(!deptId) return alert('No department assigned.');
+  const btn = document.getElementById('dqCallNextBtn');
+  btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Calling...';
+  try{
+    const r = await fetch(getAPIPath(visitsAPI+'&action=call_next&department_id='+deptId), {method:'POST'});
+    const j = await r.json();
+    if(j.success){
+      dqLoad();
+      if(j.data) dqSelectPatient(j.data.id, j.data.patient_id, j.data.visit_no, j.data.patient_name, j.data.queue_no);
+    } else { alert(j.message || 'No waiting patients.'); }
+  } catch(e){ alert('Failed: '+e.message); }
+  finally{ btn.disabled=false; btn.innerHTML='<i class="fas fa-forward"></i> Call Next'; }
+}
+
+// ============================================================
+// 2. SELECT PATIENT — Load Consultation + Orders
+// ============================================================
+async function dqSelectPatient(visitId, patientId, visitNo, patientName, queueNo){
+  dqCurrentVisitId = visitId;
+  dqCurrentPatient = {visitId, patientId, visitNo, patientName, queueNo};
+
+  // Show actions panel
+  document.getElementById('dq-actions').style.display = 'block';
+  document.getElementById('dq-action-patient').textContent = patientName+' ('+visitNo+')';
+
+  // Load existing consultation for this visit+department
+  dqCurrentConsultId = null;
+  let existingConsult = null;
+  try{
+    const cr = await fetch(getAPIPath(consultAPI+'&visit_id='+visitId+'&department_id='+deptId));
+    const cj = await cr.json();
+    if(cj.success && cj.data) {
+      existingConsult = cj.data;
+      dqCurrentConsultId = existingConsult.id;
+    }
+  } catch(e){}
+
+  // Build consultation form
+  const panel = document.getElementById('dq-consult-panel');
+  const badge = document.getElementById('dq-consult-badge');
+  badge.innerHTML = '<span style="color:var(--primary-color);font-weight:600;">'+dqEsc(patientName)+'</span> <span style="color:var(--gray-400);">#'+dqEsc(queueNo)+'</span>';
+
+  const c = existingConsult || {};
+
+  panel.innerHTML = `
+    <div style="margin-bottom:12px;">
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:8px;">
+        <div><label style="font-size:11px;font-weight:600;color:var(--gray-500);">BP Sys</label><input type="number" id="c-bp-sys" value="${c.bp_systolic||''}" placeholder="120" style="width:100%;padding:6px 8px;border:1px solid var(--gray-200);border-radius:4px;font-size:13px;"></div>
+        <div><label style="font-size:11px;font-weight:600;color:var(--gray-500);">BP Dia</label><input type="number" id="c-bp-dia" value="${c.bp_diastolic||''}" placeholder="80" style="width:100%;padding:6px 8px;border:1px solid var(--gray-200);border-radius:4px;font-size:13px;"></div>
+        <div><label style="font-size:11px;font-weight:600;color:var(--gray-500);">Pulse</label><input type="number" id="c-pulse" value="${c.pulse||''}" placeholder="72" style="width:100%;padding:6px 8px;border:1px solid var(--gray-200);border-radius:4px;font-size:13px;"></div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:8px;">
+        <div><label style="font-size:11px;font-weight:600;color:var(--gray-500);">Temp (°C)</label><input type="number" step="0.1" id="c-temp" value="${c.temperature||''}" placeholder="36.5" style="width:100%;padding:6px 8px;border:1px solid var(--gray-200);border-radius:4px;font-size:13px;"></div>
+        <div><label style="font-size:11px;font-weight:600;color:var(--gray-500);">Weight (kg)</label><input type="number" step="0.1" id="c-weight" value="${c.weight||''}" placeholder="70" style="width:100%;padding:6px 8px;border:1px solid var(--gray-200);border-radius:4px;font-size:13px;"></div>
+        <div><label style="font-size:11px;font-weight:600;color:var(--gray-500);">O2 Sat (%)</label><input type="number" id="c-o2" value="${c.oxygen_sat||''}" placeholder="98" style="width:100%;padding:6px 8px;border:1px solid var(--gray-200);border-radius:4px;font-size:13px;"></div>
+      </div>
+      <div style="margin-bottom:8px;">
+        <label style="font-size:12px;font-weight:600;color:var(--gray-600);">Chief Complaint</label>
+        <textarea id="c-complaint" rows="2" style="width:100%;padding:7px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;resize:vertical;">${dqEsc(c.chief_complaint||'')}</textarea>
+      </div>
+      <div style="margin-bottom:8px;">
+        <label style="font-size:12px;font-weight:600;color:var(--gray-600);">History</label>
+        <textarea id="c-history" rows="2" style="width:100%;padding:7px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;resize:vertical;">${dqEsc(c.history||'')}</textarea>
+      </div>
+      <div style="margin-bottom:8px;">
+        <label style="font-size:12px;font-weight:600;color:var(--gray-600);">Examination Findings</label>
+        <textarea id="c-exam" rows="2" style="width:100%;padding:7px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;resize:vertical;">${dqEsc(c.examination||'')}</textarea>
+      </div>
+      <div style="margin-bottom:8px;">
+        <label style="font-size:12px;font-weight:600;color:var(--gray-600);">Diagnosis</label>
+        <textarea id="c-diagnosis" rows="2" style="width:100%;padding:7px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;resize:vertical;">${dqEsc(c.diagnosis||'')}</textarea>
+      </div>
+      <div style="margin-bottom:8px;">
+        <label style="font-size:12px;font-weight:600;color:var(--gray-600);">Treatment Plan</label>
+        <textarea id="c-treatment" rows="2" style="width:100%;padding:7px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;resize:vertical;">${dqEsc(c.treatment_plan||'')}</textarea>
+      </div>
+      <div style="display:flex;gap:8px;margin-top:8px;">
+        <button onclick="saveConsultation('draft')" style="flex:1;padding:8px;background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;font-weight:600;cursor:pointer;font-size:13px;">
+          <i class="fas fa-save"></i> Save Draft
+        </button>
+        <button onclick="saveConsultation('completed')" style="flex:1;padding:8px;background:var(--primary-color);color:white;border:none;border-radius:6px;font-weight:600;cursor:pointer;font-size:13px;">
+          <i class="fas fa-check-circle"></i> Complete
+        </button>
+      </div>
+    </div>
+  `;
+
+  // Load existing orders for this visit
+  loadOrders(visitId);
+}
+
+// ============================================================
+// 3. CONSULTATION SAVE
+// ============================================================
+async function saveConsultation(status){
+  if(!dqCurrentVisitId || !dqCurrentPatient) return alert('No patient selected.');
+  const data = {
+    visit_id: dqCurrentVisitId,
+    patient_id: dqCurrentPatient.patientId,
+    department_id: deptId,
+    doctor_id: loggedUserId,
+    doctor_name: loggedUserName,
+    bp_systolic: document.getElementById('c-bp-sys').value || null,
+    bp_diastolic: document.getElementById('c-bp-dia').value || null,
+    pulse: document.getElementById('c-pulse').value || null,
+    temperature: document.getElementById('c-temp').value || null,
+    weight: document.getElementById('c-weight').value || null,
+    oxygen_sat: document.getElementById('c-o2').value || null,
+    chief_complaint: document.getElementById('c-complaint').value,
+    history: document.getElementById('c-history').value,
+    examination: document.getElementById('c-exam').value,
+    diagnosis: document.getElementById('c-diagnosis').value,
+    treatment_plan: document.getElementById('c-treatment').value,
+    status: status,
+    created_by: loggedUserId
+  };
+
+  try{
+    const r = await fetch(getAPIPath(consultAPI), {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(data)
+    });
+    const j = await r.json();
+    if(j.success){
+      dqCurrentConsultId = j.data?.id || dqCurrentConsultId;
+      alert('Consultation '+(status === 'completed' ? 'completed' : 'draft saved')+'!');
+      if(status === 'completed') {
+        // Mark visit as done
+        await fetch(getAPIPath(visitsAPI+'&id='+dqCurrentVisitId), {
+          method:'PUT',
+          headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({consultation_status:'done', status:'completed'})
+        });
+        dqCurrentVisitId = null; dqCurrentPatient = null;
+        document.getElementById('dq-consult-panel').innerHTML = `
+          <div style="text-align:center;padding:30px 20px;">
+            <div style="font-size:48px;color:var(--success-color);margin-bottom:12px;"><i class="fas fa-check-circle"></i></div>
+            <h4 style="font-size:16px;font-weight:600;color:var(--gray-600);">Consultation Completed</h4>
+            <p style="font-size:13px;color:var(--gray-400);margin-top:4px;">Patient has been marked as done.</p>
+          </div>`;
+        document.getElementById('dq-actions').style.display = 'none';
+        document.getElementById('dq-consult-badge').textContent = 'No patient';
+        dqLoad();
+      }
+    } else { alert('Error: '+j.message); }
+  } catch(e){ alert('Failed: '+e.message); }
+}
+
+// ============================================================
+// 4. MEDICAL ORDERS (Lab, Radiology, Prescription)
+// ============================================================
+function buildOrderPayload(orderType, description, details){
+  return {
+    consultation_id: dqCurrentConsultId,
+    visit_id: dqCurrentVisitId,
+    patient_id: dqCurrentPatient.patientId,
+    order_type: orderType,
+    description: description,
+    details: details,
+    ordered_by: loggedUserId
+  };
+}
+
+async function submitMedicalOrder(){
+  const type = document.getElementById('mo-lab-type').value;
+  const desc = document.getElementById('mo-lab-desc').value.trim();
+  const details = document.getElementById('mo-lab-details').value.trim();
+  if(!desc) return alert('Please enter the test name/description.');
+
+  const btn = document.getElementById('btn-mo-lab');
+  btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Sending...';
+  try{
+    const r = await fetch(getAPIPath(consultAPI+'&action=order'), {
+      method:'PUT',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(buildOrderPayload(type, desc, details))
+    });
+    const j = await r.json();
+    if(j.success){ alert('Order sent!'); hideModal('labOrder'); document.getElementById('mo-lab-desc').value=''; document.getElementById('mo-lab-details').value=''; loadOrders(dqCurrentVisitId); }
+    else { alert('Error: '+j.message); }
+  } catch(e){ alert('Failed: '+e.message); }
+  finally{ btn.disabled=false; btn.innerHTML='<i class="fas fa-paper-plane"></i> Send Order'; }
+}
+
+async function submitPrescription(){
+  const drug = document.getElementById('mo-rx-drug').value.trim();
+  const instructions = document.getElementById('mo-rx-instructions').value.trim();
+  const qty = document.getElementById('mo-rx-qty').value;
+  const refills = document.getElementById('mo-rx-refills').value;
+  if(!drug) return alert('Please enter the medication name.');
+
+  const details = 'Dosage: '+instructions+'\nQty: '+(qty||'N/A')+'\nRefills: '+(refills||'0');
+
+  const btn = document.getElementById('btn-mo-rx');
+  btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Sending...';
+  try{
+    const r = await fetch(getAPIPath(consultAPI+'&action=order'), {
+      method:'PUT',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(buildOrderPayload('medication', drug, details))
+    });
+    const j = await r.json();
+    if(j.success){ alert('Prescription issued!'); hideModal('prescription'); document.getElementById('mo-rx-drug').value=''; document.getElementById('mo-rx-instructions').value=''; loadOrders(dqCurrentVisitId); }
+    else { alert('Error: '+j.message); }
+  } catch(e){ alert('Failed: '+e.message); }
+  finally{ btn.disabled=false; btn.innerHTML='<i class="fas fa-prescription"></i> Issue Prescription'; }
+}
+
+// ============================================================
+// 5. REFERRAL
+// ============================================================
+async function submitReferral(){
+  const dept = document.getElementById('mo-ref-dept').value;
+  const notes = document.getElementById('mo-ref-notes').value.trim();
+  if(!dept) return alert('Please select a department.');
+
+  const btn = document.getElementById('btn-mo-ref');
+  btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Sending...';
+  try{
+    // First create a medical order of type referral
+    const r1 = await fetch(getAPIPath(consultAPI+'&action=order'), {
+      method:'PUT',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(buildOrderPayload('referral', 'Referred to department #'+dept, notes))
+    });
+    const j1 = await r1.json();
+
+    // Then send to department via visits endpoint
+    const r2 = await fetch(getAPIPath(visitsAPI+'&id='+dqCurrentVisitId), {
+      method:'PUT',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action:'send_to_department', department_id: parseInt(dept), notes: notes, user_id: loggedUserId})
+    });
+    const j2 = await r2.json();
+
+    if(j2.success){
+      alert('Patient referred successfully!');
+      hideModal('referral');
+      dqCurrentVisitId = null; dqCurrentPatient = null;
+      document.getElementById('dq-consult-panel').innerHTML = `
+        <div style="text-align:center;padding:30px 20px;">
+          <div style="font-size:48px;color:var(--success-color);margin-bottom:12px;"><i class="fas fa-check-circle"></i></div>
+          <h4 style="font-size:16px;font-weight:600;color:var(--gray-600);">Patient Referred</h4>
+          <p style="font-size:13px;color:var(--gray-400);margin-top:4px;">Patient has been sent to the selected department.</p>
+        </div>`;
+      document.getElementById('dq-actions').style.display = 'none';
+      dqLoad();
+    } else { alert('Error: '+(j2.message||'Failed to send')); }
+  } catch(e){ alert('Failed: '+e.message); }
+  finally{ btn.disabled=false; btn.innerHTML='<i class="fas fa-share"></i> Send Referral'; }
+}
+
+// ============================================================
+// 6. ADMISSION
+// ============================================================
+async function submitAdmission(){
+  const ward = document.getElementById('mo-admit-ward').value.trim();
+  const diagnosis = document.getElementById('mo-admit-diagnosis').value.trim();
+  const admType = document.getElementById('mo-admit-type').value;
+  const stay = document.getElementById('mo-admit-stay').value.trim();
+  const isolate = document.getElementById('mo-admit-isolate').checked;
+
+  if(!ward) return alert('Please enter the ward/unit.');
+  if(!diagnosis) return alert('Please enter admission diagnosis.');
+
+  const btn = document.getElementById('btn-mo-admit');
+  btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Admitting...';
+  try{
+    // Save consultation with outcome='admitted'
+    const consultData = {
+      visit_id: dqCurrentVisitId,
+      patient_id: dqCurrentPatient.patientId,
+      department_id: deptId,
+      doctor_id: loggedUserId,
+      doctor_name: loggedUserName,
+      diagnosis: diagnosis,
+      admit_ward: ward,
+      treatment_plan: 'Admitted - '+admType+(stay ? ' / Expected stay: '+stay : '')+(isolate ? ' / ISOLATION' : ''),
+      outcome: 'admitted',
+      status: 'completed',
+      created_by: loggedUserId
+    };
+
+    // Add vitals from consultation form if filled
+    const bp_sys = document.getElementById('c-bp-sys')?.value;
+    if(bp_sys) consultData.bp_systolic = bp_sys;
+    const bp_dia = document.getElementById('c-bp-dia')?.value;
+    if(bp_dia) consultData.bp_diastolic = bp_dia;
+    const pulse = document.getElementById('c-pulse')?.value;
+    if(pulse) consultData.pulse = pulse;
+    const temp = document.getElementById('c-temp')?.value;
+    if(temp) consultData.temperature = temp;
+    const weight = document.getElementById('c-weight')?.value;
+    if(weight) consultData.weight = weight;
+    const o2 = document.getElementById('c-o2')?.value;
+    if(o2) consultData.oxygen_sat = o2;
+    const complaint = document.getElementById('c-complaint')?.value;
+    if(complaint) consultData.chief_complaint = complaint;
+    const history = document.getElementById('c-history')?.value;
+    if(history) consultData.history = history;
+    const exam = document.getElementById('c-exam')?.value;
+    if(exam) consultData.examination = exam;
+    const treatment = document.getElementById('c-treatment')?.value;
+    if(treatment) consultData.treatment_plan = treatment;
+
+    const r = await fetch(getAPIPath(consultAPI), {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(consultData)
+    });
+    const j = await r.json();
+    if(j.success){
+      alert('Patient admitted to '+ward+' successfully!');
+      hideModal('admission');
+      dqCurrentVisitId = null; dqCurrentPatient = null;
+      document.getElementById('dq-consult-panel').innerHTML = `
+        <div style="text-align:center;padding:30px 20px;">
+          <div style="font-size:48px;color:#7c3aed;margin-bottom:12px;"><i class="fas fa-procedures"></i></div>
+          <h4 style="font-size:16px;font-weight:600;color:var(--gray-600);">Patient Admitted</h4>
+          <p style="font-size:13px;color:var(--gray-400);margin-top:4px;">Admitted to <strong>${dqEsc(ward)}</strong></p>
+        </div>`;
+      document.getElementById('dq-actions').style.display = 'none';
+      document.getElementById('dq-consult-badge').textContent = 'No patient';
+      dqLoad();
+    } else { alert('Error: '+j.message); }
+  } catch(e){ alert('Failed: '+e.message); }
+  finally{ btn.disabled=false; btn.innerHTML='<i class="fas fa-procedures"></i> Admit Patient'; }
+}
+
+// ============================================================
+// 7. LOAD ORDERS FOR CURRENT VISIT
+// ============================================================
+async function loadOrders(visitId){
+  const container = document.getElementById('dq-order-list');
+  container.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Loading orders...';
+  try{
+    // Get from consultation API
+    const r = await fetch(getAPIPath(consultAPI+'&visit_id='+visitId));
+    const j = await r.json();
+    if(j.success && j.data && j.data.orders && j.data.orders.length){
+      const typeIcons = {lab:'flask', radiology:'x-ray', medication:'prescription', referral:'share', procedure:'procedures'};
+      container.innerHTML = j.data.orders.map(o => `
+        <div style="padding:8px 10px;border:1px solid var(--gray-100);border-radius:6px;margin-bottom:6px;background:var(--gray-50);">
+          <div style="display:flex;align-items:center;gap:6px;">
+            <i class="fas fa-${typeIcons[o.order_type]||'file'}" style="color:var(--primary-color);width:16px;"></i>
+            <span style="font-weight:600;font-size:13px;">${dqEsc(o.description)}</span>
+            <span style="margin-left:auto;font-size:11px;padding:2px 8px;border-radius:12px;background:${o.status==='completed'?'#d1fae5':o.status==='in_progress'?'#dbeafe':'#fef3c7'};color:${o.status==='completed'?'#065f46':o.status==='in_progress'?'#1e40af':'#92400e'};">
+              ${o.status||'ordered'}
+            </span>
+          </div>
+          ${o.details ? '<div style="font-size:12px;color:var(--gray-500);margin-top:3px;padding-left:22px;">'+dqEsc(o.details)+'</div>' : ''}
+        </div>
+      `).join('');
+    } else {
+      container.innerHTML = '<p style="color:var(--gray-400);font-size:13px;">No orders yet. Use the buttons above to place orders.</p>';
+    }
+  } catch(e){
+    container.innerHTML = '<p style="color:var(--gray-400);font-size:13px;">Could not load orders.</p>';
+  }
+}
+
+// ============================================================
+// 8. MARK DONE (simple discharge without admit)
+// ============================================================
+async function dqMarkDone(){
+  if(!dqCurrentVisitId) return;
+  if(!confirm('Mark this patient as done?')) return;
+  try{
+    const r = await fetch(getAPIPath(visitsAPI+'&id='+dqCurrentVisitId), {
+      method:'PUT',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({consultation_status:'done', status:'completed'})
+    });
+    const j = await r.json();
+    if(j.success){
+      dqCurrentVisitId = null; dqCurrentPatient = null;
+      document.getElementById('dq-consult-panel').innerHTML = `
+        <div style="text-align:center;padding:30px 20px;">
+          <div style="font-size:48px;color:var(--success-color);margin-bottom:12px;"><i class="fas fa-check-circle"></i></div>
+          <h4 style="font-size:16px;font-weight:600;color:var(--gray-600);">Patient Completed</h4>
+          <p style="font-size:13px;color:var(--gray-400);">Click Call Next for the next patient.</p>
+        </div>`;
+      document.getElementById('dq-actions').style.display = 'none';
+      document.getElementById('dq-consult-badge').textContent = 'No patient';
+      dqLoad();
+    } else { alert('Error: '+j.message); }
+  } catch(e){ alert('Failed: '+e.message); }
+}
+
+// ============================================================
+// INIT
+// ============================================================
+dqLoad();
+setInterval(dqLoad, 15000);
+</script>
+<?php
+require_once __DIR__ . '/includes/footer.php';
+?>
