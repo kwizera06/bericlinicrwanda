@@ -2,6 +2,8 @@
 // handlers/ward/ward-management.php
 require_once __DIR__ . '/../../includes/database.php';
 require_once __DIR__ . '/../../includes/auth.php';
+require_once __DIR__ . '/../../includes/billing-calc.php'; // visitDebt
+require_once __DIR__ . '/../../includes/clinical_guard.php'; // no admission from a closed visit; nursing records locked once closed
 
 function jsonResponse($d, $s = 200) { http_response_code($s); echo json_encode($d); exit(); }
 function success($d = null, $m = 'Success', $s = 200) { jsonResponse(['success' => true, 'message' => $m, 'data' => $d], $s); }
@@ -206,6 +208,7 @@ if ($method === 'GET') {
             LEFT JOIN visits v ON v.id=ar.visit_id
             LEFT JOIN users u ON u.id=ar.requested_by
             WHERE ar.status='pending'$dr
+              AND (ar.visit_id IS NULL OR v.status <> 'cancelled')   -- cancelled or deleted visit: nothing to admit
             ORDER BY ar.created_at DESC
         ");
         $stmt->execute($dp);
@@ -242,7 +245,9 @@ if ($method === 'GET') {
 
     // Every discharged stay, with who admitted / discharged
     if ($action === 'discharged_admissions') {
-        $stmt = $pdo->query("
+        $ndQ = trim((string)($_GET['q'] ?? '')); // search: every discharged patient since the start, not only the newest 500
+        $ndL = '%' . addcslashes($ndQ, '%_\\') . '%';
+        $stmt = $pdo->prepare("
             SELECT ba.*, CONCAT(p.first_name,' ',p.last_name) AS patient_name, p.patient_no,
                 b.bed_number, r.room_number, w.name AS ward_name,
                 TIMESTAMPDIFF(DAY, ba.assigned_at, ba.discharged_at) AS days_admitted,
@@ -258,9 +263,10 @@ if ($method === 'GET') {
             JOIN wards w ON w.id=ba.ward_id
             LEFT JOIN users ua ON ua.id=ba.created_by
             LEFT JOIN users ud ON ud.id=ba.discharged_by
-            WHERE ba.status='discharged'
+            WHERE ba.status='discharged'" . ($ndQ !== '' ? " AND (CONCAT(p.first_name,' ',p.last_name) LIKE ? OR CONCAT(p.last_name,' ',p.first_name) LIKE ? OR p.patient_no LIKE ? OR p.phone LIKE ? OR w.name LIKE ?)" : '') . "
             ORDER BY ba.discharged_at DESC LIMIT 500
         ");
+        $stmt->execute($ndQ !== '' ? array_fill(0, 5, $ndL) : []);
         success($stmt->fetchAll());
     }
 
@@ -280,6 +286,7 @@ if ($method === 'POST') {
         $diagnosis = trim($input['diagnosis'] ?? '');
         if (!$patientId) error('patient_id required', 422);
         if (!$diagnosis) error('Diagnosis required', 422);
+        cg_require_open($pdo, $visitId, 'admit from it; open a new visit for the patient');
         if ($visitId) {
             $dup = $pdo->prepare("SELECT id FROM admission_requests WHERE visit_id = ? AND status = 'pending' LIMIT 1");
             $dup->execute([$visitId]);
@@ -377,7 +384,8 @@ if ($method === 'POST') {
             if (empty($input[$f])) error("Field '$f' required", 422);
         }
         $visitId = $input['visit_id'] ?? null;
-        $createdBy = $input['created_by'] ?? null;
+        $createdBy = $_SESSION['user_id'] ?? null;   // the signed-in user
+        cg_require_open($pdo, (int)$visitId, 'admit from it; open a new visit for the patient');
 
         // Check bed is available
         $chk = $pdo->prepare("SELECT status, is_active FROM beds WHERE id=?");
@@ -412,7 +420,7 @@ if ($method === 'POST') {
 
             // Update visit status if provided
             if ($visitId) {
-                $pdo->prepare("UPDATE visits SET status='in_progress', consultation_status='done' WHERE id=?")->execute([$visitId]);
+                $pdo->prepare("UPDATE visits SET status='in_progress', consultation_status='done' WHERE id=? AND closed_at IS NULL")->execute([$visitId]);
             }
 
             $pdo->commit();
@@ -523,7 +531,8 @@ if ($method === 'PUT') {
             
             // Update visit status
             if ($visitId) {
-                $pdo->prepare("UPDATE visits SET status='completed', consultation_status='done' WHERE id=?")->execute([$visitId]);
+                // the patient leaves the bed, but a visit with a debt stays open until it is paid
+                $pdo->prepare("UPDATE visits SET status=?, consultation_status='done' WHERE id=?")->execute([visitDebt($pdo, (int)$visitId) > 0 ? 'in_progress' : 'completed', $visitId]);
             }
             
             // Create invoice for bed charges
@@ -547,8 +556,8 @@ if ($method === 'PUT') {
                     if ($vd) { $payType = $vd['payment_type']; $insId = $vd['insurance_id']; }
                 }
                 
-                $invStmt = $pdo->prepare("INSERT INTO invoices (invoice_no, visit_id, patient_id, payment_type, insurance_id, subtotal, total, balance, status, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'issued', ?, NOW())");
-                $invStmt->execute([$invoiceNo, $visitId, $patientId, $payType, $insId, $total, $total, $total, "Ward accommodation - $days day(s) @ " . number_format($ratePerDay) . "/day"]);
+                $invStmt = $pdo->prepare("INSERT INTO invoices (invoice_no, visit_id, patient_id, payment_type, insurance_id, subtotal, total, balance, status, notes, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'issued', ?, ?, NOW())");
+                $invStmt->execute([$invoiceNo, $visitId, $patientId, $payType, $insId, $total, $total, $total, "Ward accommodation - $days day(s) @ " . number_format($ratePerDay) . "/day", $_SESSION['user_id'] ?? null]);
                 $invoiceId = (int)$pdo->lastInsertId();
                 
                 $pdo->prepare("INSERT INTO invoice_items (invoice_id, description, category, quantity, unit_price, total) VALUES (?, ?, 'accommodation', ?, ?, ?)")
@@ -587,7 +596,7 @@ if ($method === 'PUT') {
             $stmt2->execute([
                 $old['patient_id'], $old['visit_id'],
                 (int)$input['new_bed_id'], (int)$input['new_room_id'], (int)$input['new_ward_id'],
-                $input['notes'] ?? null, $input['created_by'] ?? null
+                $input['notes'] ?? null, $_SESSION['user_id'] ?? null
             ]);
 
             // Mark new bed as occupied

@@ -204,6 +204,12 @@ if ($method === 'GET') {
         $where[] = "((p.province_id IS NULL OR p.province_id = 0) AND (p.district_id IS NULL OR p.district_id = 0) AND (p.sector_id IS NULL OR p.sector_id = 0) AND (p.address IS NULL OR p.address = ''))";
     }
 
+    // Patient List page (own_dept=1): a doctor sees only patients with a visit in their department. Other searches (emergency
+    // registration, appointments...) still find everyone, so nobody is registered twice.
+    if (!empty($_GET['own_dept'])) {
+        require_once __DIR__ . '/../../includes/dept_scope.php';
+        if (ds_dept($pdo) !== null) $where[] = 'p.id IN (SELECT dsp.patient_id FROM visits dsp WHERE ' . ds_sql($pdo, 'dsp.id') . ')';
+    }
     $whereSQL = $where ? 'WHERE ' . implode(' AND ', $where) : '';
 
     $lite = !empty($_GET['lite']); // type-ahead: skip count, stats, audit lookup
@@ -299,6 +305,77 @@ function patient_check_lengths(array $in): void {
 }
 
 // ==================== POST ====================
+// POST action=delete_open {id, reason} — reception deletes a patient straight away (no approval request) while every
+// visit is still open: nothing completed or closed, no money received, no debt. Otherwise it must go through a
+// deletion request. Everything still waiting for the patient is cancelled (bills, orders, prescriptions, queues)
+// and medicine the nurse took from a store goes back, so no screen keeps showing them.
+if ($method === 'POST' && ($_GET['action'] ?? '') === 'delete_open') {
+    require_once __DIR__ . '/../../includes/lab_followup.php';
+    require_once __DIR__ . '/../../includes/billing-calc.php';
+    require_once __DIR__ . '/../../includes/stock.php';
+    $input = json_decode(file_get_contents('php://input'), true) ?? [];
+    $pid = (int)($input['id'] ?? 0);
+    $reason = trim((string)($input['reason'] ?? ''));
+    $roles = lf_roles($pdo, (int)($_SESSION['user_id'] ?? 0));
+    if (!array_intersect($roles, ['receptionist', 'cashier', 'admin', 'administrator']) && empty($_SESSION['user_data']['is_admin'])) error('Only reception can delete a patient', 403);
+    if (!$pid) error('Patient ID is required', 422);
+    if ($reason === '') error('Give the reason for deleting this patient', 422);
+    $chk = $pdo->prepare("SELECT * FROM patients WHERE id = ?");
+    $chk->execute([$pid]);
+    $pat = $chk->fetch(PDO::FETCH_ASSOC);
+    if (!$pat) error('Patient not found', 404);
+    // Only the person who registered the patient deletes directly; anyone else sends a request
+    $regBy = (int)($pat['registered_by'] ?? 0);
+    if ($regBy !== (int)($_SESSION['user_id'] ?? 0)) {
+        $who = 'someone else';
+        if ($regBy) { $u = $pdo->prepare("SELECT TRIM(CONCAT(COALESCE(first_name,''),' ',COALESCE(last_name,''))) FROM users WHERE id = ?"); $u->execute([$regBy]); $who = $u->fetchColumn() ?: $who; }
+        error($regBy ? "This patient was registered by $who. Only $who can delete them directly." . ' Use "Request Deletion" so an administrator approves it.'
+                     : 'Nobody is recorded as having registered this patient, so nobody can delete them directly. Use "Request Deletion" so an administrator approves it.', 409);
+    }
+    $one = function (string $sql) use ($pdo, $pid) { try { $q = $pdo->prepare($sql); $q->execute([$pid]); return (float)$q->fetchColumn(); } catch (PDOException $e) { return 0.0; } };
+    $needRequest = ' Use "Request Deletion" so an administrator approves it.';
+    if ($one("SELECT COUNT(*) FROM visits WHERE patient_id = ? AND status <> 'cancelled' AND (status = 'completed' OR closed_at IS NOT NULL)"))
+        error('This patient has a completed visit, so the records must be kept.' . $needRequest, 409);
+    if ($one("SELECT COUNT(*) FROM payment_records WHERE patient_id = ? AND status IN ('completed','pending')")
+        || $one("SELECT COALESCE(SUM(paid_amount),0) FROM invoices WHERE patient_id = ? AND status <> 'cancelled'") > 0)
+        error('Money was already received from this patient. Refund it first.' . $needRequest, 409);
+    if ($one("SELECT COALESCE(SUM(amount),0) FROM patient_debts WHERE patient_id = ? AND status = 'outstanding'") > 0)
+        error('This patient has an outstanding debt with Finance.' . $needRequest, 409);
+
+    $pdo->beginTransaction();
+    try {
+        $vis = $pdo->prepare("SELECT id FROM visits WHERE patient_id = ?");
+        $vis->execute([$pid]);
+        $vids = array_map('intval', $vis->fetchAll(PDO::FETCH_COLUMN));
+        $inv = $pdo->prepare("SELECT id FROM invoices WHERE patient_id = ? AND status <> 'cancelled'");
+        $inv->execute([$pid]);
+        foreach ($inv->fetchAll(PDO::FETCH_COLUMN) as $invId) {
+            $ln = $pdo->prepare("SELECT id FROM invoice_items WHERE invoice_id = ?");
+            $ln->execute([(int)$invId]);
+            foreach ($ln->fetchAll(PDO::FETCH_COLUMN) as $lineId) stock_return_nurse_line($pdo, (int)$lineId);
+            cancelInvoice($pdo, (int)$invId, 'Patient deleted by reception');
+        }
+        if ($vids) {
+            $in = implode(',', $vids);
+            $pdo->exec("UPDATE medical_orders SET status = 'cancelled' WHERE visit_id IN ($in) AND status NOT IN ('completed','cancelled')");
+            try { $pdo->exec("UPDATE visit_department_history SET status = 'cancelled' WHERE visit_id IN ($in) AND status IN ('pending','in_progress')"); } catch (PDOException $e) {}
+            try { $pdo->exec("UPDATE admission_requests SET status = 'cancelled' WHERE visit_id IN ($in) AND status = 'pending'"); } catch (PDOException $e) {}
+            $pdo->exec("UPDATE visits SET status = 'cancelled' WHERE id IN ($in) AND status <> 'cancelled'");
+        }
+        $pdo->prepare("UPDATE medical_orders SET status = 'cancelled' WHERE patient_id = ? AND status NOT IN ('completed','cancelled')")->execute([$pid]);
+        try { $pdo->prepare("UPDATE pharmacy_prescriptions SET status = 'cancelled' WHERE patient_id = ? AND status IN ('active','dispensed_partial')")->execute([$pid]); } catch (PDOException $e) {}
+        $pdo->prepare("DELETE FROM patient_insurance WHERE patient_id = ?")->execute([$pid]);
+        $pdo->prepare("DELETE FROM patients WHERE id = ?")->execute([$pid]);
+        log_activity($pdo, 'DELETE', 'patients', 'Patient deleted (open visit, no approval needed): ' . $pat['first_name'] . ' ' . $pat['last_name']
+            . ' — ' . $reason . ' | ' . json_encode($pat, JSON_UNESCAPED_UNICODE), $pid, $pat['patient_no']);
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        error('Could not delete: ' . $e->getMessage(), 500);
+    }
+    success(null, 'Patient deleted');
+}
+
 if ($method === 'POST') {
     patient_check_lengths($input);
     // Unidentified ER patient: nothing is required, placeholders fill the NOT NULL columns until the identity is completed

@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . '/../beri_employee.php';
 // Accountant dashboard. Variables from dashboard.php: $pdo, $firstName, $greeting, $today.
 [$from, $to] = dx_range('month');
 echo dx_head('Finance overview', $today, [$from, $to]);
@@ -58,8 +59,11 @@ echo dx_grid([
 // Owed by insurer. Source of truth is the invoices (insurer share = total - patient balance - insurer already paid), because claims
 // only hold a monthly claimed total and are mostly empty; claims and open rejections are shown per insurer alongside.
 $ins = [];
-foreach (dx_rows($pdo, "SELECT insurance_id k, SUM(total - balance - insurer_paid_amount) s FROM invoices
+foreach (dx_rows($pdo, "SELECT insurance_id k, SUM(total - balance - insurer_paid_amount - beri_share) s FROM invoices
     WHERE payment_type IN ('insurance','mixed') AND status IN ('issued','partial','paid') AND insurance_id IS NOT NULL GROUP BY insurance_id") as $r) $ins[$r['k']]['owed'] = (float)$r['s'];
+// Co-pay of BERI employees who used another insurer: owed by BERI insurance
+if ($beriOwed = (float)dx_val($pdo, "SELECT SUM(beri_share - beri_paid) FROM invoices WHERE beri_share > 0 AND status IN ('issued','partial','paid')"))
+    $ins[beri_insurer_id($pdo)]['owed'] = ($ins[beri_insurer_id($pdo)]['owed'] ?? 0) + $beriOwed;
 foreach (dx_rows($pdo, "SELECT insurance_id k, COUNT(*) n, SUM(claimed_amount) s FROM insurance_claims WHERE status = 'submitted' GROUP BY insurance_id") as $r) { $ins[$r['k']]['cn'] = $r['n']; $ins[$r['k']]['cs'] = (float)$r['s']; }
 foreach (dx_rows($pdo, "SELECT c.insurance_id k, SUM(r.amount) s FROM insurance_claim_rejections r JOIN insurance_claims c ON c.id = r.claim_id WHERE r.status = 'open' GROUP BY c.insurance_id") as $r) $ins[$r['k']]['rej'] = (float)$r['s'];
 $names = []; foreach (dx_rows($pdo, "SELECT id, name FROM insurance_companies") as $r) $names[$r['id']] = $r['name'];

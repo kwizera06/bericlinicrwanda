@@ -1,5 +1,6 @@
 <?php
 // includes/billing-calc.php — single source of truth for patient / insurance shares of an invoice
+require_once __DIR__ . '/beri_employee.php';
 
 /**
  * Patient's share of an invoice. Top-ups are always paid by the patient, never by insurance.
@@ -11,7 +12,7 @@
 function itemsPatientShare(array $items, float $copayPct, float $invoiceTotal, bool $spreadDiscount = false): float {
     $hasInsuranceFields = false;
     foreach ($items as $item) {
-        if (intval($item['apply_insurance'] ?? 0) > 0 || floatval($item['insurance_price'] ?? 0) > 0) {
+        if (intval($item['apply_insurance'] ?? 0) > 0 || floatval($item['insurance_price'] ?? 0) > 0 || !empty($item['is_private'])) {
             $hasInsuranceFields = true;
             break;
         }
@@ -47,6 +48,47 @@ const TARIFF_LABELS   = ['rwanda' => 'Rwanda', 'east_africa' => 'Foreigner - Eas
 const PRIVE_INSURANCE_ID = 14; // private patients' price list (insurance_procedure_prices)
 const DRUG_CATEGORIES =['medication', 'pharmacy', 'drug', 'consumable'];
 
+/** invoice_items.source_type / source_id say which record a line bills ('rx_item' = pharmacy_prescription_items.id).
+ *  Added when missing; ALTER commits, so call it outside a transaction. False if the columns are not there. */
+function inv_link_cols(PDO $pdo): bool {
+    static $ok = false;
+    if ($ok) return true;
+    try {
+        $have = $pdo->query("SHOW COLUMNS FROM invoice_items WHERE Field IN ('source_type','source_id')")->fetchAll(PDO::FETCH_COLUMN);
+        if (count($have) < 2) {
+            if ($pdo->inTransaction()) return false;
+            if (!in_array('source_type', $have, true)) $pdo->exec("ALTER TABLE invoice_items ADD COLUMN source_type VARCHAR(30) NULL, ADD INDEX idx_ii_source (source_type, source_id)");
+            if (!in_array('source_id', $have, true)) $pdo->exec("ALTER TABLE invoice_items ADD COLUMN source_id INT NULL");
+        }
+        return $ok = true;
+    } catch (Throwable $e) { error_log('inv_link_cols: ' . $e->getMessage()); return false; }
+}
+
+/** The invoice line that bills one prescription item ($pi: pharmacy_prescription_items row + item_name + rx_created_at).
+ *  Linked line first; for lines sent before the link existed, the unlinked line of the same drug on this visit whose invoice
+ *  was raised closest in time to the prescription (each "Send to Billing" makes the prescription, then its invoice, seconds apart). */
+function rx_item_invoice_line(PDO $pdo, array $pi, int $visitId): ?array {
+    $linked = inv_link_cols($pdo);
+    if ($linked) {
+        $q = $pdo->prepare("SELECT ii.*, i.id AS invoice_id FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id
+                            WHERE ii.source_type = 'rx_item' AND ii.source_id = ? AND i.visit_id = ? AND i.status <> 'cancelled' ORDER BY ii.id DESC LIMIT 1");
+        $q->execute([(int)$pi['id'], $visitId]);
+        if ($row = $q->fetch(PDO::FETCH_ASSOC)) return $row;
+    }
+    // invoice text is "Medication — <name cut at ' ('>"; the prescription item keeps that short name in instructions
+    $names = array_unique(array_filter([trim((string)($pi['instructions'] ?? '')), trim(explode(' (', (string)($pi['item_name'] ?? ''))[0])]));
+    $like = fn($s) => '%' . addcslashes($s, '%_\\') . '%';
+    $descSql = $names ? ' OR ' . implode(' OR ', array_fill(0, count($names), 'ii.description LIKE ?')) : '';
+    $q = $pdo->prepare("SELECT ii.*, i.id AS invoice_id FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id
+                        WHERE i.visit_id = ? AND i.status <> 'cancelled' AND ii.category IN ('medication','pharmacy','drug')"
+                        . ($linked ? " AND (ii.source_type IS NULL OR ii.source_type = '')" : '') . "
+                          AND (ii.item_id = ?" . $descSql . ")
+                        ORDER BY (ii.item_id = ?) DESC, ABS(TIMESTAMPDIFF(SECOND, i.created_at, ?)) ASC, (ii.quantity = ?) DESC, ii.id DESC LIMIT 1");
+    $q->execute(array_merge([$visitId, (int)$pi['item_id']], array_map($like, array_values($names)),
+        [(int)$pi['item_id'], $pi['rx_created_at'] ?? date('Y-m-d H:i:s'), (int)$pi['quantity']]));
+    return $q->fetch(PDO::FETCH_ASSOC) ?: null;
+}
+
 /** service_catalog price column for the hospital's facility level (Rwanda tariff). */
 function facilityPriceColumn(PDO $pdo): string {
     $fc = $pdo->query("SELECT setting_value FROM hospital_settings WHERE setting_key='facility_category' LIMIT 1")->fetchColumn();
@@ -63,14 +105,15 @@ function visitForeignTariff(PDO $pdo, ?int $visitId): ?string {
 }
 
 /**
- * SQL price of service_catalog row $a on a tariff. Foreign tariff without its own price => the private price:
- * the higher of the PRIVE agreed price and the self-pay facility price. Rwanda => self-pay facility price.
+ * SQL price of service_catalog row $a on a tariff. Foreign tariff => its regional column of the tariff (East Africa /
+ * other African country / rest of the world); without a regional price => exactly what a Rwandan pays privately
+ * (PRIVATE INSURANCE AND NON INSURED RWANDAN = price_non_insured, else the facility column), the same rule as servicePrice().
+ * Rwanda => self-pay facility price.
  */
 function tariffPriceSql(PDO $pdo, string $tariff, string $a = 'sc'): string {
     $selfPay = "$a." . facilityPriceColumn($pdo);
     if (!isset(FOREIGN_TARIFFS[$tariff])) return $selfPay;
-    $prive = "(SELECT MAX(price) FROM insurance_procedure_prices WHERE service_id = $a.id AND insurance_id = " . PRIVE_INSURANCE_ID . ")";
-    return "COALESCE(NULLIF($a." . FOREIGN_TARIFFS[$tariff] . ", 0), GREATEST(COALESCE($prive, 0), $selfPay))";
+    return "COALESCE(NULLIF($a." . FOREIGN_TARIFFS[$tariff] . ", 0), NULLIF($a.price_non_insured, 0), $selfPay, 0)";
 }
 
 /** Price of a catalog service on a tariff (see tariffPriceSql), null when the service is unknown. */
@@ -232,7 +275,8 @@ function createConsultationInvoice(PDO $pdo, int $visitId, int $serviceId, ?int 
     $payType = $insured ? $visit['payment_type'] : 'self_pay';
     $insId   = $insured ? (int)$visit['insurance_id'] : null;
     // One invoice per visit: add this fee as a line to the visit's open (unpaid) consultation invoice with the same payer
-    $open = $pdo->prepare("SELECT i.id FROM invoices i WHERE i.visit_id = ? AND i.status IN ('draft','issued') AND i.paid_amount = 0
+    // (never to a bill in Debt / approved to pay later: the new fee must be asked for in Pending)
+    $open = $pdo->prepare("SELECT i.id FROM invoices i WHERE i.visit_id = ? AND i.status IN ('draft','issued') AND i.paid_amount = 0 AND i.approved_at IS NULL
                            AND i.payment_type = ? AND i.insurance_id <=> ? AND EXISTS (SELECT 1 FROM invoice_items ii WHERE ii.invoice_id = i.id AND ii.category = 'consultation')
                            ORDER BY i.id LIMIT 1");
     $open->execute([$visitId, $payType, $insId]);
@@ -397,8 +441,23 @@ function settleUncoveredDrugInvoice(PDO $pdo, int $invoiceId): void {
         ->execute([$invoiceId]);
 }
 
+/** payment_records.received_by_user = the USER who took (or gave back) the money. created_by holds an employee id and stays
+ *  empty for users without an employee record, so the cash check could not tell whose money it was. Added once; call it
+ *  before a transaction (ALTER TABLE would commit it). */
+function pr_ensure_receiver(PDO $pdo): bool {
+    static $ok = null;
+    if ($ok !== null) return $ok;
+    try {
+        if (!$pdo->query("SHOW COLUMNS FROM payment_records LIKE 'received_by_user'")->fetch())
+            $pdo->exec("ALTER TABLE payment_records ADD COLUMN received_by_user INT NULL, ADD INDEX idx_pr_received_by_user (received_by_user)");
+        $ok = true;
+    } catch (Throwable $e) { $ok = false; }
+    return $ok;
+}
+
 function invoicePatientShare(PDO $pdo, int $invoiceId, float $copayPct, float $invoiceTotal): float {
-    $stmt = $pdo->prepare("SELECT quantity, unit_price, insurance_price, patient_topup, apply_insurance, discount FROM invoice_items WHERE invoice_id = ?");
+    if ($beri = beri_split($pdo, $invoiceId, $invoiceTotal)) return $beri['patient'];   // BERI employee: 0 on covered lines, 15% of the others
+    $stmt = $pdo->prepare("SELECT quantity, unit_price, insurance_price, patient_topup, apply_insurance, discount, is_private FROM invoice_items WHERE invoice_id = ?");
     $stmt->execute([$invoiceId]);
     $sp = $pdo->prepare("SELECT discount_spread FROM invoices WHERE id = ?");
     $sp->execute([$invoiceId]);
@@ -495,6 +554,7 @@ function recalcInvoice(PDO $pdo, int $invoiceId): void {
     $st = $pdo->prepare("SELECT status FROM invoices WHERE id=?"); $st->execute([$invoiceId]);
     $curStatus = $st->fetchColumn();
     if ($curStatus === 'cancelled') return;
+    beri_own_bill($pdo, $invoiceId);   // BERI insurance also covers what it has no price for
     $stmt = $pdo->prepare("SELECT COALESCE(SUM(total),0) FROM invoice_items WHERE invoice_id=?");
     $stmt->execute([$invoiceId]);
     $subtotal = (float)$stmt->fetchColumn();
@@ -513,7 +573,7 @@ function recalcInvoice(PDO $pdo, int $invoiceId): void {
     // ── Resolve patient's copay percentage ──────────────────────────────────
     $copayPct = 100.0;
     if ($insId && ($inv['payment_type'] === 'insurance' || $inv['payment_type'] === 'mixed')) {
-        $copayPct = getPatientCopayPercentage($pdo, (int)$patId, (int)$insId);
+        $copayPct = invoiceCopay($pdo, $invoiceId);   // the visit's own rate when it was changed, else the patient's plan
     }
 
     // ── Patient share = the amount the patient is responsible for ──────────
@@ -546,9 +606,11 @@ function recalcInvoice(PDO $pdo, int $invoiceId): void {
     } else {
         $status = 'issued';
     }
+    $status = inv_keep_paid($pdo, $invoiceId, (string)$curStatus, $balance, $status);   // rate changed on a paid bill: it stays Paid
 
-    $pdo->prepare("UPDATE invoices SET subtotal=?, total=?, paid_amount=?, balance=?, status=? WHERE id=?")
-        ->execute([round($subtotal), $total, $effectivePaid, $balance, $status, $invoiceId]);
+    $pdo->prepare("UPDATE invoices SET subtotal=?, total=?, paid_amount=?, balance=?, status=?, beri_share=? WHERE id=?")
+        ->execute([round($subtotal), $total, $effectivePaid, $balance, $status, beri_split($pdo, $invoiceId, $total)['beri'] ?? 0, $invoiceId]);
+    debtSync($pdo, $invoiceId);
 
     // Update journal entry to match new totals
     recalcJournalEntry($pdo, $invoiceId, $total, $patId, $insId);
@@ -578,7 +640,7 @@ function recalcJournalEntry(PDO $pdo, int $invoiceId, float $newTotal, ?int $pat
     }
 
     // Get copayment percentage
-    $copayPct = getPatientCopayPercentage($pdo, $patientId, $insId);
+    $copayPct = invoiceRate($pdo, $invoiceId) ?? getPatientCopayPercentage($pdo, $patientId, $insId);
 
     // Delete old lines and recreate
     $pdo->prepare("DELETE FROM journal_entry_lines WHERE journal_entry_id=?")->execute([$jeId]);
@@ -592,10 +654,12 @@ function recalcJournalEntry(PDO $pdo, int $invoiceId, float $newTotal, ?int $pat
         if ($accId) $patientAccId = (int)$accId;
     }
 
-    if ($insId && $copayPct < 100) {
+    $beri = beri_split($pdo, $invoiceId, $newTotal);   // BERI employee with another insurer: the rest is owed by BERI insurance
+    if ($beri || ($insId && $copayPct < 100)) {
         // Patient portion includes top-ups; insurance only carries its copay-adjusted share
         $patientPortion = min($newTotal, invoicePatientShare($pdo, $invoiceId, $copayPct, $newTotal));
-        $insPortion = round($newTotal - $patientPortion);
+        $beriPortion = $beri['beri'] ?? 0;
+        $insPortion = $beri ? round($beri['insurer']) : round($newTotal - $patientPortion);
 
         // Dr: Patient Receivable
         if ($patientPortion > 0) {
@@ -612,6 +676,11 @@ function recalcJournalEntry(PDO $pdo, int $invoiceId, float $newTotal, ?int $pat
         if ($insPortion > 0) {
             $pdo->prepare("INSERT INTO journal_entry_lines (journal_entry_id, account_id, line_description, debit, credit) VALUES (?,?,?,?,0)")
                 ->execute([$jeId, (int)$insAccId, 'Insurance portion ('.(100-$copayPct).'%)', $insPortion]);
+        }
+        if ($beriPortion > 0) {
+            require_once __DIR__ . '/finance_posting.php';
+            $pdo->prepare("INSERT INTO journal_entry_lines (journal_entry_id, account_id, line_description, debit, credit) VALUES (?,?,?,?,0)")
+                ->execute([$jeId, fin_insurer_acct($pdo, beri_insurer_id($pdo)), 'BERI employee share', $beriPortion]);
         }
     } else {
         // Self-pay: Dr Patient Receivable full amount
@@ -667,9 +736,14 @@ function cancelInvoice(PDO $pdo, int $invoiceId, string $reason = 'Invoice cance
 function removeInvoiceItem(PDO $pdo, int $itemId): void {
     $invoiceId = (int)$pdo->query("SELECT invoice_id FROM invoice_items WHERE id = " . $itemId)->fetchColumn();
     if (!$invoiceId) return;
+    require_once __DIR__ . '/stock.php';
+    stock_return_nurse_line($pdo, $itemId);   // a nurse's medicine / consumable goes back to its store
     $pdo->prepare("DELETE FROM invoice_items WHERE id = ?")->execute([$itemId]);
     $left = (int)$pdo->query("SELECT COUNT(*) FROM invoice_items WHERE invoice_id = " . $invoiceId)->fetchColumn();
-    $left ? recalcInvoice($pdo, $invoiceId) : cancelInvoice($pdo, $invoiceId, 'All items removed');
+    if ($left) { recalcInvoice($pdo, $invoiceId); return; }
+    $pdo->prepare("UPDATE invoices SET balance = 0 WHERE id = ?")->execute([$invoiceId]);
+    debtSync($pdo, $invoiceId);   // its items are gone, so a debt on it is too
+    cancelInvoice($pdo, $invoiceId, 'All items removed');
 }
 
 /**
@@ -702,6 +776,44 @@ function visitInsurers(PDO $pdo, int $visitId): array {
     return count($rows) > 1 ? $rows : [];
 }
 
+/** What the patient still owes on this visit's bills that reception put in Debt (0 when none). */
+function visitDebt(PDO $pdo, int $visitId): float {
+    try {
+        $q = $pdo->prepare("SELECT COALESCE(SUM(d.amount), 0) FROM patient_debts d JOIN invoices i ON i.id = d.invoice_id
+                            WHERE i.visit_id = ? AND i.status <> 'cancelled' AND d.status = 'outstanding'");
+        $q->execute([$visitId]);
+        return (float)$q->fetchColumn();
+    } catch (PDOException $e) { return 0.0; } // table not created yet
+}
+/** True when the bill is in Debt: nothing new may be added to it, a new item goes on its own bill (Pending). */
+function invoiceInDebt(PDO $pdo, int $invoiceId): bool {
+    try {
+        $q = $pdo->prepare("SELECT 1 FROM patient_debts WHERE invoice_id = ? AND status = 'outstanding' LIMIT 1");
+        $q->execute([$invoiceId]);
+        return (bool)$q->fetchColumn();
+    } catch (PDOException $e) { return false; }
+}
+/** Keeps the debt of a bill equal to what is still owed on it. Call after its balance changed (payment, price, line removed):
+ *  a part payment leaves the rest in Debt, and the debt is cleared once nothing is owed. */
+function debtSync(PDO $pdo, int $invoiceId): void {
+    if (!invoiceInDebt($pdo, $invoiceId)) return;
+    $q = $pdo->prepare("SELECT balance FROM invoices WHERE id = ? AND status <> 'cancelled'");
+    $q->execute([$invoiceId]);
+    $balance = round((float)$q->fetchColumn());
+    if ($balance > 0) {
+        $n = $pdo->prepare("SELECT COUNT(*) FROM patient_debts WHERE invoice_id = ? AND status = 'outstanding'");
+        $n->execute([$invoiceId]);
+        $set = (int)$n->fetchColumn() === 1 ? '?' : 'LEAST(amount, ?)';
+        $pdo->prepare("UPDATE patient_debts SET amount = $set WHERE invoice_id = ? AND status = 'outstanding'")->execute([$balance, $invoiceId]);
+        return;
+    }
+    $p = $pdo->prepare("SELECT MAX(id) FROM payment_records WHERE invoice_id = ? AND status IN ('completed','written_off')");
+    $p->execute([$invoiceId]);
+    $payId = (int)$p->fetchColumn() ?: null;
+    $pdo->prepare("UPDATE patient_debts SET status = 'cleared', resolved_by = ?, resolved_at = NOW(), payment_record_id = ?, resolution_note = ? WHERE invoice_id = ? AND status = 'outstanding'")
+        ->execute([(int)($_SESSION['user_id'] ?? 0) ?: null, $payId, $payId ? 'Paid' : 'Nothing left to pay on this bill', $invoiceId]);
+}
+
 function ensurePatientDebtsTable(PDO $pdo): void {
     static $done = false;
     if ($done) return;
@@ -712,7 +824,7 @@ function ensurePatientDebtsTable(PDO $pdo): void {
         patient_id INT NOT NULL,
         amount DECIMAL(12,2) NOT NULL,
         loss_account_id INT NULL,
-        status ENUM('outstanding','cleared','written_off') NOT NULL DEFAULT 'outstanding',
+        status ENUM('outstanding','cleared','written_off','reverted') NOT NULL DEFAULT 'outstanding',
         note VARCHAR(255) NULL,
         transferred_by INT NULL,
         transferred_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,

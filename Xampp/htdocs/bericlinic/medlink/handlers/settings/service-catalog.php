@@ -66,6 +66,36 @@ function ensureServiceCatalogItemsTable(PDO $pdo): void {
 
 ensureServiceCatalogItemsTable($pdo);
 
+/**
+ * Tariff sheet prices of a service (Final Tariff Tables layout):
+ *   rama    -> RAMA (RSSB and every insurer of the "public" tariff group)      -> price_public
+ *   private -> private insurances and non-insured (self-pay) Rwandans          -> price_private, price_non_insured (+ facility columns, the fallback)
+ *   ea / af / world -> citizens of East Africa / other African countries / rest of the world -> price_east_africa / price_africa / price_world
+ * Each insurer's own price row (Insurance Prices) that still followed the old tariff price of its group moves with it;
+ * a row negotiated at another price is left alone. Returns the number of insurer rows moved.
+ */
+function sc_set_tariff(PDO $pdo, int $id, array $p): int {
+    $o = $pdo->prepare("SELECT COALESCE(price_public,0) pub, COALESCE(price_private,0) priv FROM service_catalog WHERE id=?");
+    $o->execute([$id]);
+    $old = $o->fetch(PDO::FETCH_ASSOC);
+    if (!$old) return 0;
+    $v = fn($k) => max(0, round((float)($p[$k] ?? 0), 2));
+    [$rama, $priv] = [$v('rama'), $v('private')];
+    $pdo->prepare("UPDATE service_catalog SET price_public=?, price_private=?, price_non_insured=?, primary_health_facility=?, secondary_health_facility=?, tertiary_health_facility=?,
+                   price_east_africa=?, price_africa=?, price_world=? WHERE id=?")
+        ->execute([$rama, $priv, $priv, $priv, $priv, $priv, $v('ea'), $v('af'), $v('world'), $id]);
+    $u = $pdo->prepare("UPDATE insurance_procedure_prices ip JOIN insurance_companies ic ON ic.id = ip.insurance_id
+                        SET ip.price = IF(ic.tariff_group = 'public', ?, ?)
+                        WHERE ip.service_id = ? AND ip.price = IF(ic.tariff_group = 'public', ?, ?) AND ip.price <> IF(ic.tariff_group = 'public', ?, ?)");
+    $u->execute([$rama, $priv, $id, (float)$old['pub'], (float)$old['priv'], $rama, $priv]);
+    return $u->rowCount();
+}
+// "Service" column of the tariff sheet -> speciality given to a service new to the catalog
+function sc_sheet_speciality(string $service): string {
+    $s = strtolower(trim($service));
+    return $s === 'laboratory' ? 'Laboratory' : ($s === 'consultation' ? 'Consultation' : ($s === 'hospitalization' ? 'Hospitalization' : 'Acts'));
+}
+
 $method = $_SERVER['REQUEST_METHOD'];
 $id = isset($_GET['id']) ? (int)$_GET['id'] : null;
 $rawInput = file_get_contents('php://input');
@@ -354,6 +384,8 @@ try {
         }
         $st = $_GET['status'] ?? 'active';   // active | inactive | all
         if ($st === 'inactive') $where[] = 'sc.is_active = 0'; elseif ($st !== 'all') $where[] = 'sc.is_active = 1';
+        require_once __DIR__ . '/../../includes/tariff.php';
+        if (wantsPricedOnly()) $where[] = catalogPricedSql('sc');   // doctors' / nurses' order lists: nothing without a price
         $ws = $where ? 'WHERE ' . implode(' AND ', $where) : '';
         // consultation order search passes category=: it only needs the rows, skip the per-row linked-items count
         $cnt = isset($_GET['category']) ? '0' : '(SELECT COUNT(*) FROM service_catalog_items WHERE service_id = sc.id)';
@@ -458,6 +490,50 @@ try {
             success(null, 'Linked item updated');
         }
 
+        // action=import_tariff — the tariff sheet (RHIA code, Service, Procedure name, RAMA, Private/non-insured, East Africa, Other African, Rest of world).
+        // Matched on the RHIA code: changed prices / names are updated, new codes added. dry_run=1 only counts (preview).
+        if ($action === 'import_tariff') {
+            if (!function_exists('isUserAdmin') || !isUserAdmin($pdo)) error('Only administrators can import the tariff', 403);
+            $rows = $input['rows'] ?? [];
+            if (!$rows || !is_array($rows)) error('No data rows provided', 422);
+            $dry = !empty($input['dry_run']);
+            $find = $pdo->prepare("SELECT id, procedure_name, COALESCE(price_public,0) pub, COALESCE(price_private,0) priv, COALESCE(price_non_insured,0) ni,
+                                          COALESCE(price_east_africa,0) ea, COALESCE(price_africa,0) af, COALESCE(price_world,0) w FROM service_catalog WHERE rhic = ? ORDER BY is_active DESC, id LIMIT 1");
+            $ins = $pdo->prepare("INSERT INTO service_catalog (rhic, speciality, ichi_code, procedure_name, primary_health_facility, secondary_health_facility, tertiary_health_facility, is_active, created_at) VALUES (?,?,?,?,0,0,0,1,NOW())");
+            $out = ['updated' => 0, 'added' => 0, 'unchanged' => 0, 'skipped' => 0, 'insurer_rows' => 0, 'changes' => [], 'new' => []];
+            $seen = [];
+            $pdo->beginTransaction();
+            try {
+                foreach ($rows as $r) {
+                    $code = strtoupper(trim((string)($r['rhic'] ?? '')));
+                    $name = trim((string)($r['name'] ?? ''));
+                    if ($code === '' || $name === '' || isset($seen[$code])) { $out['skipped']++; continue; }
+                    $seen[$code] = 1;
+                    $p = ['rama' => (float)($r['rama'] ?? 0), 'private' => (float)($r['private'] ?? 0), 'ea' => (float)($r['ea'] ?? 0), 'af' => (float)($r['af'] ?? 0), 'world' => (float)($r['world'] ?? 0)];
+                    $find->execute([$code]);
+                    $c = $find->fetch(PDO::FETCH_ASSOC);
+                    if (!$c) {
+                        $out['added']++;
+                        if (count($out['new']) < 50) $out['new'][] = "$code $name";
+                        if (!$dry) { $ins->execute([$code, sc_sheet_speciality((string)($r['service'] ?? '')), '', $name]); sc_set_tariff($pdo, (int)$pdo->lastInsertId(), $p); }
+                        continue;
+                    }
+                    $same = abs($c['pub'] - $p['rama']) < 0.01 && abs($c['priv'] - $p['private']) < 0.01 && abs($c['ni'] - $p['private']) < 0.01
+                         && abs($c['ea'] - $p['ea']) < 0.01 && abs($c['af'] - $p['af']) < 0.01 && abs($c['w'] - $p['world']) < 0.01;
+                    if ($same) { $out['unchanged']++; continue; }   // prices only: names stay as they are (other screens find services by name)
+                    $out['updated']++;
+                    if (count($out['changes']) < 200) $out['changes'][] = ['code' => $code, 'name' => $c['procedure_name'],
+                        'rama' => [(float)$c['pub'], $p['rama']], 'private' => [(float)$c['priv'], $p['private']]];
+                    if (!$dry) {
+                        $out['insurer_rows'] += sc_set_tariff($pdo, (int)$c['id'], $p);
+                    }
+                }
+                if ($dry) $pdo->rollBack(); else $pdo->commit();
+            } catch (Throwable $e) { if ($pdo->inTransaction()) $pdo->rollBack(); error('Import failed, nothing was changed: ' . $e->getMessage(), 500); }
+            if (!$dry && function_exists('log_activity')) log_activity($pdo, 'UPDATE', 'service_catalog', "Tariff imported: {$out['updated']} updated, {$out['added']} added, {$out['insurer_rows']} insurer prices moved");
+            success($out, $dry ? 'Preview' : "Tariff imported: {$out['updated']} updated, {$out['added']} added, {$out['unchanged']} already up to date");
+        }
+
         // CSV Import action
         if ($action === 'import') {
             if (empty($input['rows']) || !is_array($input['rows'])) {
@@ -511,7 +587,9 @@ try {
             (float)($input['tertiary_health_facility'] ?? 0),
             $pr('price_public'), $pr('price_private'), $pr('price_non_insured')
         ]);
-        success(['id' => (int)$pdo->lastInsertId()], 'Service created', 201);
+        $newId = (int)$pdo->lastInsertId();
+        if (!empty($input['tariff']) && is_array($input['tariff'])) sc_set_tariff($pdo, $newId, $input['tariff']);
+        success(['id' => $newId], 'Service created', 201);
     }
 
     // PUT - update
@@ -543,10 +621,11 @@ try {
                 $params[] = $f === 'is_active' ? (empty($input[$f]) ? 0 : 1) : ($input[$f] === '' && substr($f, -9) === '_facility' ? 0 : ($input[$f] === '' && strpos($f, 'price_') === 0 ? null : $input[$f]));
             }
         }
-        if (!$fields) error('Nothing to update', 422);
-        $params[] = $id;
-        $pdo->prepare("UPDATE service_catalog SET " . implode(',', $fields) . " WHERE id=?")->execute($params);
-        success(null, 'Service updated');
+        $hasTariff = !empty($input['tariff']) && is_array($input['tariff']);
+        if (!$fields && !$hasTariff) error('Nothing to update', 422);
+        if ($fields) { $params[] = $id; $pdo->prepare("UPDATE service_catalog SET " . implode(',', $fields) . " WHERE id=?")->execute($params); }
+        $moved = $hasTariff ? sc_set_tariff($pdo, $id, $input['tariff']) : 0;
+        success(['insurer_rows' => $moved], 'Service updated' . ($moved ? " ({$moved} insurer price(s) moved with the tariff)" : ''));
     }
 
     // DELETE

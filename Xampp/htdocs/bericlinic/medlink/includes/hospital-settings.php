@@ -235,4 +235,16 @@
   <button onclick="hsUpdatePreview()" style="margin-top:12px;padding:8px 16px;background:var(--gray-100);border:1px solid var(--gray-200);border-radius:6px;cursor:pointer;font-size:12px;"><i class="fas fa-sync-alt"></i> Refresh Preview</button>
 </div>
 
+<?php if (!empty($isAdmin)): ?>
+<!-- Database Backup & Restore (admin only) -->
+<div style="background:white;border-radius:var(--radius);padding:24px;box-shadow:var(--shadow);margin-bottom:20px;">
+  <h3 style="font-size:16px;font-weight:600;margin-bottom:4px;"><i class="fas fa-database" style="color:var(--primary-color);"></i> Database Backup &amp; Restore</h3>
+  <p style="font-size:12px;color:var(--gray-500);margin-bottom:14px;">Backup downloads one zip with the whole database (database.sql) and all uploaded files. Restore finds the periods with no data, then adds only the missing records from the file. A record whose id is already used by a different record gets a new id and all its links are updated; dates are kept. Records already in the system are never changed. A safety backup is saved before every restore.</p>
+  <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+    <a href="db_backup_zip.php" onclick="this.style.opacity=.6" style="padding:10px 20px;background:var(--primary-color);color:white;border-radius:8px;font-weight:600;font-size:13px;text-decoration:none;"><i class="fas fa-download"></i> Backup</a>
+    <button onclick="hsRestoreOpen()" style="padding:10px 20px;background:var(--warning-color);color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;font-size:13px;"><i class="fas fa-upload"></i> Restore</button>
+  </div>
+</div>
+<?php endif; ?>
+
 <script src="js/hospital-settings.js?v=<?= filemtime(__DIR__ . '/../js/hospital-settings.js') ?>"></script>

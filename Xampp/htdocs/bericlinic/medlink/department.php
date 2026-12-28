@@ -2,6 +2,8 @@
 // department.php - Front-end page (like patients.php pattern)
 require_once __DIR__ . '/includes/signature.php';
 require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/includes/dept_scope.php';
+$ownDeptOnly = ds_dept($pdo) !== null;   // a doctor: only their own department's patients, no department choice
 $departmentSignature = get_user_signature($pdo, (int)($_SESSION['user_id'] ?? 0));
 $departmentStamp = get_hospital_stamp($pdo);
 
@@ -36,85 +38,153 @@ if (isset($_SESSION['user_id'])) {
 // Date pickers fire "change" for every typed year digit (0002, 0020, 0202, 2021): wait until typing stops and skip half-typed years
 let _dqDebT; function dqDeb(el,fn){ clearTimeout(_dqDebT); if(el.value && el.value.slice(0,4) < '1990') return; _dqDebT=setTimeout(fn,500); }
 </script>
-<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;flex-wrap:wrap;gap:16px;">
+<!-- PATIENT BOARD: header, 4 count cards, tabs, then Waiting | In Consultation | Completed | Lab Results cards.
+     Breadcrumb hidden on this page. Element ids are the ones the queue scripts fill. -->
+<style>
+.content-area > .breadcrumb{display:none !important;}
+<?php if ($ownDeptOnly): ?>#dq-dept-filter,#dq-consult-dept-filter,#dq-completed-dept-filter{display:none !important;}
+<?php endif; ?>.pb-head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px;margin-bottom:18px;}
+.pb-head h2{font-size:26px;font-weight:700;color:var(--gray-900);line-height:1.1;}
+.pb-head p{color:var(--gray-500);font-size:14px;margin-top:4px;}
+.pb-date{display:inline-flex;align-items:center;gap:8px;padding:8px 12px;background:white;border:1px solid var(--gray-200);border-radius:8px;box-shadow:var(--shadow-sm);font-size:13px;color:var(--gray-700);}
+.pb-date input{border:none;font-size:13px;color:var(--gray-700);background:transparent;outline:none;}
+.pb-link{display:inline-flex;align-items:center;gap:6px;padding:8px 12px;background:white;border:1px solid var(--gray-200);border-radius:8px;font-size:13px;color:var(--gray-700);cursor:pointer;}
+.pb-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:16px;margin-bottom:18px;}
+.pb-stat{display:flex;align-items:center;gap:16px;padding:18px 20px;border-radius:12px;border:1px solid;}
+.pb-stat .ic{width:62px;height:62px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:26px;flex-shrink:0;}
+.pb-stat b{display:block;font-size:30px;font-weight:700;color:var(--gray-900);line-height:1.1;}
+.pb-stat span{font-size:14px;color:var(--gray-700);}
+.pb-bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:16px;}
+.pb-tabs{display:flex;gap:8px;flex-wrap:wrap;}
+.pb-tabs button{padding:10px 18px;border:none;border-radius:10px;background:var(--gray-100);color:var(--gray-700);font-size:14px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:8px;}
+.pb-tabs button.on{background:var(--primary-color);color:white;}
+.pb-in{padding:9px 12px;border:1px solid var(--gray-200);border-radius:8px;font-size:13px;background:white;}
+.pb-btn{padding:9px 16px;border:none;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;white-space:nowrap;}
+#dq-board-cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(460px,1fr));gap:26px;}
+#dq-board-cols.one{grid-template-columns:1fr;}
+/* strong cards: one header colour (--pb) for all, the same as the sidebar (--gray-900 in header.php), border, deep shadow: they stand out from the page */
+.pb-card{--pb:var(--gray-900);scroll-margin-top:12px;background:white;border-radius:14px;overflow:hidden;border:1px solid #cbd5e1;border-top:4px solid var(--pb);box-shadow:0 8px 24px rgba(15,23,42,.12), 0 2px 6px rgba(15,23,42,.06);}
+.pb-card-h{padding:12px 16px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:16px;font-weight:700;background:var(--pb);color:white;}
+.pb-search{margin-left:auto;display:inline-flex;align-items:center;gap:8px;background:white;border-radius:8px;padding:0 10px;box-shadow:inset 0 0 0 1px rgba(0,0,0,.06);}
+.pb-search i{color:var(--gray-400);font-size:13px;}
+.pb-search input{border:none;outline:none;padding:7px 0;font-size:13px;width:200px;background:transparent;color:var(--gray-800);font-weight:400;}
+.pb-t{width:100%;border-collapse:collapse;font-size:13px;}
+.pb-t th{padding:9px 12px;text-align:left;font-weight:700;color:#334155;background:#f1f5f9;border-bottom:1px solid #e2e8f0;}
+.pb-t td{padding:9px 12px;border-top:1px solid var(--gray-100);vertical-align:middle;}
+.pb-t tbody tr:hover{background:#f8fafc;}
+.pb-t .vno{font-family:monospace;font-size:12px;color:var(--primary-color);white-space:nowrap;}
+.pb-t a.vno{text-decoration:none;} .pb-t a.vno:hover{text-decoration:underline;}
+.pb-act{padding:6px 12px;border:none;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;}
+.pb-tag{display:inline-block;padding:3px 10px;border-radius:6px;font-size:12px;font-weight:600;white-space:nowrap;}
+</style>
+
+<!-- header and count cards hidden (kept: the scripts still fill them) -->
+<div class="pb-head" style="display:none;">
+  <div style="display:flex;gap:14px;align-items:center;">
+    <i class="fas fa-stethoscope" style="font-size:36px;color:var(--primary-color);"></i>
     <div>
-        <h2 style="font-size:24px;font-weight:600;color:var(--gray-900);">
-            <i class="fas fa-building" style="color:var(--primary-color);"></i>
-            <span id="dept-page-title">My Department</span>
-        </h2>
-        <p id="dept-page-subtitle" style="color:var(--gray-500);font-size:14px;margin-top:4px;">
-            Loading...
-        </p>
+      <h2>Patient Board <span id="dept-page-title" style="display:none;">My Department</span></h2>
+      <p id="dept-page-subtitle">Loading...</p>
     </div>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    <button class="pb-link" id="dq-nav-referrals" onclick="dqSwitchTab('referrals')" title="Patients I referred"><i class="fas fa-share" style="color:#7c3aed;"></i> My Referrals <span id="dq-tab-referrals-count" style="background:var(--gray-100);padding:0 7px;border-radius:10px;font-size:11px;">0</span></button>
+  </div>
+  <!-- the queue's date range (set by the day picker) -->
+  <input type="hidden" id="dq-waiting-date-from"><input type="hidden" id="dq-waiting-date-to">
 </div>
 
 <!-- QUEUE STATS -->
 <div id="dq-main-content">
-<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:16px;margin-bottom:24px;">
-  <div style="padding:16px;background:white;border-radius:8px;box-shadow:var(--shadow);text-align:center;">
-    <div id="dq-waiting" style="font-size:28px;font-weight:700;color:var(--warning-color);">—</div>
-    <div style="font-size:13px;color:var(--gray-500);">Waiting</div>
-  </div>
-  <div style="padding:16px;background:white;border-radius:8px;box-shadow:var(--shadow);text-align:center;">
-    <div id="dq-consulting" style="font-size:28px;font-weight:700;color:var(--primary-color);">—</div>
-    <div style="font-size:13px;color:var(--gray-500);">In Consultation</div>
-  </div>
-  <div style="padding:16px;background:white;border-radius:8px;box-shadow:var(--shadow);text-align:center;">
-    <div id="dq-done" style="font-size:28px;font-weight:700;color:var(--success-color);">—</div>
-    <div style="font-size:13px;color:var(--gray-500);">Completed Today</div>
-  </div>
-  <div style="padding:16px;background:white;border-radius:8px;box-shadow:var(--shadow);text-align:center;border-left:4px solid var(--primary-color);">
-    <div id="dq-current" style="font-size:28px;font-weight:700;color:var(--gray-900);">—</div>
-    <div style="font-size:13px;color:var(--gray-500);">Now Serving</div>
+<!-- dates (From - To) shown by the four lists (visit date; completion date for Completed) -->
+<div class="pb-bar" id="dq-day-bar">
+  <h2 style="font-size:20px;font-weight:700;color:var(--gray-900);margin:0;"><i class="far fa-calendar-alt" style="color:var(--primary-color);"></i> <span id="dq-day-label">Today</span></h2>
+  <div style="margin-left:auto;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+    <button type="button" class="pb-link" onclick="dqMoveDay(-1)" title="Previous day / period" aria-label="Previous day or period"><i class="fas fa-chevron-left"></i></button>
+    <label class="pb-date" title="Show the patients from this date">From <input type="date" id="dq-day" onchange="dqDeb(this,()=>dqPickRange('from'))"></label>
+    <label class="pb-date" title="Show the patients up to this date">To <input type="date" id="dq-day-to" onchange="dqDeb(this,()=>dqPickRange('to'))"></label>
+    <button type="button" class="pb-link" onclick="dqMoveDay(1)" title="Next day / period" aria-label="Next day or period"><i class="fas fa-chevron-right"></i></button>
+    <button type="button" class="pb-link" id="dq-day-today" onclick="dqSetDay('')" style="display:none;">Today</button>
   </div>
 </div>
+<div class="pb-stats" style="display:none;">
+  <div class="pb-stat" style="background:#eff6ff;border-color:#bfdbfe;"><div class="ic" style="background:#dbeafe;color:#2563eb;"><i class="fas fa-users"></i></div><div><b id="dq-waiting">—</b><span>Waiting Patients</span></div></div>
+  <div class="pb-stat" style="background:#ecfdf5;border-color:#bbf7d0;"><div class="ic" style="background:#d1fae5;color:#059669;"><i class="fas fa-stethoscope"></i></div><div><b id="dq-consulting">—</b><span>In Consultation</span></div></div>
+  <div class="pb-stat" style="background:#fff7ed;border-color:#fed7aa;"><div class="ic" style="background:#ffedd5;color:#ea580c;"><i class="fas fa-flask"></i></div><div><b id="dq-lab-card">—</b><span>Lab Results Pending</span></div></div>
+  <div class="pb-stat" style="background:#f5f3ff;border-color:#ddd6fe;"><div class="ic" style="background:#ede9fe;color:#7c3aed;"><i class="fas fa-check-circle"></i></div><div><b id="dq-today-card">—</b><span>Today's Visits</span></div></div>
+</div>
+<!-- filled by the queue scripts, not shown -->
+<span id="dq-done" style="display:none;"></span><span id="dq-current" style="display:none;"></span>
+<span id="dq-bc-total" style="display:none;"></span><span id="dq-tab-labpending-count" style="display:none;"></span><span id="dq-tab-results-count" style="display:none;"></span>
 
-<!-- MAIN TWO-COLUMN LAYOUT -->
+<!-- MAIN LAYOUT -->
 <div style="display:grid;grid-template-columns:1fr;gap:24px;">
-
-  <!-- ===== LEFT COLUMN: Queue + Actions ===== -->
   <div>
-    <!-- Tabs -->
-    <div style="display:flex;gap:0;margin-bottom:0;">
-      <button id="dq-tab-waiting" onclick="dqSwitchTab('waiting')" style="flex:1;padding:14px 20px;background:var(--primary-color);color:white;border:none;border-radius:12px 12px 0 0;font-size:14px;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px;">
-        <i class="fas fa-clock"></i> Waiting <span id="dq-tab-waiting-count" style="background:rgba(255,255,255,.3);padding:2px 8px;border-radius:12px;font-size:12px;">0</span>
-      </button>
-      <button id="dq-tab-consulting" onclick="dqSwitchTab('consulting')" style="flex:1;padding:14px 20px;background:var(--gray-100);color:var(--gray-600);border:none;border-radius:12px 12px 0 0;font-size:14px;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px;">
-        <i class="fas fa-stethoscope"></i> In Consultation <span id="dq-tab-consult-count" style="background:var(--gray-200);padding:2px 8px;border-radius:12px;font-size:12px;">0</span>
-      </button>
-      <button id="dq-tab-labpending" onclick="dqSwitchTab('labpending')" style="flex:1;padding:14px 20px;background:var(--gray-100);color:var(--gray-600);border:none;border-radius:12px 12px 0 0;font-size:14px;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px;">
-        <i class="fas fa-hourglass-half"></i> Result Pending <span id="dq-tab-labpending-count" style="background:#d97706;color:white;padding:2px 8px;border-radius:12px;font-size:12px;">0</span>
-      </button>
-      <button id="dq-tab-results" onclick="dqSwitchTab('results')" style="flex:1;padding:14px 20px;background:var(--gray-100);color:var(--gray-600);border:none;border-radius:12px 12px 0 0;font-size:14px;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px;">
-        <i class="fas fa-flask"></i> Results <span id="dq-tab-results-count" style="background:var(--gray-200);padding:2px 8px;border-radius:12px;font-size:12px;">0</span>
-      </button>
-      <button id="dq-tab-completed" onclick="dqSwitchTab('completed')" style="flex:1;padding:14px 20px;background:var(--gray-100);color:var(--gray-600);border:none;border-radius:12px 12px 0 0;font-size:14px;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px;">
-        <i class="fas fa-check-circle"></i> Completed <span id="dq-tab-completed-count" style="background:var(--gray-200);padding:2px 8px;border-radius:12px;font-size:12px;">0</span>
-      </button>
-      <button id="dq-tab-referrals" onclick="dqSwitchTab('referrals')" style="flex:1;padding:14px 20px;background:var(--gray-100);color:var(--gray-600);border:none;border-radius:12px 12px 0 0;font-size:14px;font-weight:600;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:8px;">
-        <i class="fas fa-share"></i> My Referrals <span id="dq-tab-referrals-count" style="background:var(--gray-200);padding:2px 8px;border-radius:12px;font-size:12px;">0</span>
-      </button>
+    <div class="pb-bar">
+      <div id="dq-stage" class="pb-tabs">
+        <button data-s="waiting" class="on" onclick="dqStage('waiting')"><i class="fas fa-clock"></i> Waiting (<span id="dq-tab-waiting-count">0</span>)</button>
+        <button data-s="consulting" onclick="dqStage('consulting')"><i class="fas fa-stethoscope"></i> In Consultation (<span id="dq-tab-consult-count">0</span>)</button>
+        <button data-s="done" id="dq-nav-completed" onclick="dqStage('done')"><i class="fas fa-check-circle"></i> Completed (<span id="dq-tab-completed-count">0</span>)</button>
+        <button data-s="lab" onclick="dqStage('lab')"><i class="fas fa-flask"></i> Lab Results (<span id="dq-tab-lab-count">0</span>)</button>
+      </div>
+      <div style="margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <?php if ($ownDeptOnly): ?><span id="dq-own-dept" class="pb-link" style="cursor:default;" title="You see the patients of your own department"></span><?php endif; ?>
+        <select title="Department" id="dq-dept-filter" class="pb-in" onchange="dqSetDept(this.value)" style="max-width:170px;"><option value="">All</option></select>
+        <button class="pb-btn" onclick="dqBoardExcel()" style="background:#16a34a;color:white;" title="Excel"><i class="fas fa-file-excel"></i></button>
+        <button class="pb-btn" onclick="document.querySelectorAll('.pb-search input').forEach(i => i.value='');dqLoad()" style="background:var(--primary-color);color:white;" title="Clear the searches and reload"><i class="fas fa-sync-alt"></i> Refresh</button>
+      </div>
     </div>
 
-    <!-- Waiting Tab Content -->
-    <div id="dq-panel-waiting" style="background:white;border-radius:0 0 var(--radius) var(--radius);box-shadow:var(--shadow);overflow:hidden;">
+    <!-- Patient Board: 4 cards -->
+    <div id="dq-panel-board">
+      <div id="dq-board-cols" class="one">
+        <div id="dq-col-waiting" class="pb-card">
+          <div class="pb-card-h"><i class="fas fa-clock"></i> Waiting Patients (<span id="dq-col-waiting-n">0</span>)
+            <label class="pb-search"><i class="fas fa-search"></i><input type="text" id="dq-s-w" placeholder="Search waiting..." oninput="dqBoardSearch(this)"></label>
+            <span id="dq-vf" style="display:inline-flex;border-radius:6px;overflow:hidden;border:1px solid rgba(255,255,255,.5);font-size:12px;">
+              <button type="button" data-vf="" onclick="dqSetVitalsFilter('')" style="padding:5px 10px;border:none;cursor:pointer;font-weight:600;">All (<span id="dq-vf-all">0</span>)</button>
+              <button type="button" data-vf="pending" onclick="dqSetVitalsFilter('pending')" style="padding:5px 10px;border:none;cursor:pointer;font-weight:600;" title="Vital signs / triage not finished yet"><i class="fas fa-hourglass-half"></i> Vitals pending (<span id="dq-vf-pending">0</span>)</button>
+              <button type="button" data-vf="done" onclick="dqSetVitalsFilter('done')" style="padding:5px 10px;border:none;cursor:pointer;font-weight:600;" title="Vital signs recorded: ready for the doctor"><i class="fas fa-heartbeat"></i> Vitals done (<span id="dq-vf-done">0</span>)</button>
+            </span>
+            <button onclick="dqCallNext()" id="dqCallNextBtn" class="pb-act" style="background:white;color:var(--gray-900);"><i class="fas fa-forward"></i> Call Next</button>
+            </div>
+          <table class="pb-t"><thead><tr><th style="width:36px;">#</th><th>Patient</th><th>Visit No.</th><th>Reason</th><th style="text-align:center;">Action</th></tr></thead>
+            <tbody id="dq-board-tbody-w"><tr><td colspan="5" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-spinner fa-spin" style="font-size:22px;"></i></td></tr></tbody></table>
+        </div>
+        <div id="dq-col-consult" class="pb-card">
+          <div class="pb-card-h"><i class="fas fa-stethoscope"></i> In Consultation (<span id="dq-col-consult-n">0</span>)
+            <label class="pb-search"><i class="fas fa-search"></i><input type="text" id="dq-s-c" placeholder="Search in consultation..." oninput="dqBoardSearch(this)"></label>
+            </div>
+          <table class="pb-t"><thead><tr><th style="width:36px;">#</th><th>Patient</th><th>Visit No.</th><th>With</th><th style="text-align:center;">Action</th></tr></thead>
+            <tbody id="dq-board-tbody"><tr><td colspan="5" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-spinner fa-spin" style="font-size:22px;"></i></td></tr></tbody></table>
+        </div>
+        <div id="dq-col-done" class="pb-card">
+          <div class="pb-card-h"><i class="fas fa-check-circle"></i> <span id="dq-col-done-label">Completed Today</span> (<span id="dq-col-done-n">0</span>)
+            <label class="pb-search"><i class="fas fa-search"></i><input type="text" id="dq-s-d" placeholder="Search completed (all dates)..." oninput="dqBoardSearch(this)"></label>
+            <button class="pb-act" style="background:white;color:var(--gray-900);" onclick="dqSwitchTab('completed')" title="All completed consultations: dates, pages, reopen"><i class="fas fa-history"></i> Full history</button>
+            </div>
+          <table class="pb-t"><thead><tr><th style="width:36px;">#</th><th>Patient</th><th>Visit No.</th><th>Completed At</th><th style="text-align:center;">Action</th></tr></thead>
+            <tbody id="dq-board-tbody-d"></tbody></table>
+        </div>
+        <div id="dq-col-lab" class="pb-card">
+          <div class="pb-card-h"><i class="fas fa-flask"></i> Laboratory Results (<span id="dq-col-lab-n">0</span>)
+            <label class="pb-search"><i class="fas fa-search"></i><input type="text" id="dq-s-l" placeholder="Search lab results..." oninput="dqBoardSearch(this)"></label>
+            </div>
+          <table class="pb-t"><thead><tr><th style="width:36px;">#</th><th>Patient</th><th>Test</th><th>Result</th><th style="text-align:center;">Status</th></tr></thead>
+            <tbody id="dq-board-tbody-l"></tbody></table>
+          <div id="dq-lab-closed-link" style="display:none;padding:10px 16px;border-top:1px solid var(--gray-100);text-align:right;"><button class="pb-act" style="background:var(--gray-100);color:var(--gray-700);" onclick="dqSwitchTab('closedresults')"><i class="fas fa-lock"></i> Results of closed visits</button></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Waiting list (hidden: feeds the Patient Board and the cards) -->
+    <div id="dq-panel-waiting" style="display:none;background:white;border-radius:0 0 var(--radius) var(--radius);box-shadow:var(--shadow);overflow:hidden;">
       <div style="padding:16px 20px;border-bottom:1px solid var(--gray-200);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
         <h3 style="font-size:16px;font-weight:600;color:var(--gray-900);">
           <i class="fas fa-list-ol" style="color:var(--warning-color);"></i> Waiting Queue
         </h3>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <input type="date" id="dq-waiting-date-from" onchange="dqDeb(this,dqLoad)" style="padding:7px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;" title="From date">
-          <span style="font-size:12px;color:var(--gray-400);">to</span>
-          <input type="date" id="dq-waiting-date-to" onchange="dqLoad()" style="padding:7px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;" title="To date">
-          <select title="Department" id="dq-dept-filter" onchange="dqSetDept(this.value)" style="padding:7px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;max-width:180px;"><option value="">All</option></select>
-          <button onclick="dqExcel('waiting')" style="padding:8px 14px;background:#16a34a;color:white;border:none;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;"><i class="fas fa-file-excel"></i> Excel</button>
-          <input type="text" id="dq-search" placeholder="Search patient, visit, insurance..." oninput="dqFilterTab('waiting')" style="padding:7px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;width:200px;">
-          <button onclick="dqCallNext()" id="dqCallNextBtn" style="padding:8px 18px;background:var(--primary-color);color:white;border:none;border-radius:8px;font-weight:500;cursor:pointer;">
-            <i class="fas fa-forward"></i> Call Next
-          </button>
-          <button onclick="document.getElementById('dq-waiting-date-from').value='';document.getElementById('dq-waiting-date-to').value='';document.getElementById('dq-search').value='';dqLoad()" style="padding:8px 14px;background:var(--gray-50);color:var(--gray-600);border:1px solid var(--gray-200);border-radius:8px;cursor:pointer;" title="Clear filter & Refresh">
-            <i class="fas fa-sync-alt"></i>
-          </button>
+          <input type="text" id="dq-search" style="display:none;">
         </div>
       </div>
       <div style="overflow-x:auto;">
@@ -206,7 +276,7 @@ let _dqDebT; function dqDeb(el,fn){ clearTimeout(_dqDebT); if(el.value && el.val
     <div id="dq-panel-results" style="display:none;background:white;border-radius:0 0 var(--radius) var(--radius);box-shadow:var(--shadow);overflow:hidden;">
       <div style="padding:16px 20px;border-bottom:1px solid var(--gray-200);display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
         <h3 style="font-size:16px;font-weight:600;color:var(--gray-900);">
-          <i class="fas fa-flask" style="color:#0891b2;"></i> Results Ready (Consultation Not Closed)
+          <i class="fas fa-flask" style="color:#0891b2;"></i> Lab Results by Visit State
         </h3>
         <div style="display:flex;gap:8px;align-items:center;">
           <select id="dq-results-state" onchange="dqLoadResults()" title="Visit state" style="padding:7px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;"><option value="open">Open</option><option value="closed">Closed</option></select>
@@ -245,7 +315,7 @@ let _dqDebT; function dqDeb(el,fn){ clearTimeout(_dqDebT); if(el.value && el.val
           <input type="date" id="dq-completed-date-to" onchange="dqLoadCompleted()" style="padding:7px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;" title="To date">
           <select title="Department" id="dq-completed-dept-filter" onchange="dqSetDept(this.value)" style="padding:7px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;max-width:180px;"><option value="">All</option></select>
           <button onclick="dqExcel('completed')" style="padding:8px 14px;background:#16a34a;color:white;border:none;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer;"><i class="fas fa-file-excel"></i> Excel</button>
-          <input type="text" id="dq-completed-search" placeholder="Search patient, doctor, diagnosis..." oninput="dqDeb(this,dqLoadCompleted)" style="padding:7px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;width:220px;">
+          <input type="text" id="dq-completed-search" placeholder="Search patient, phone, doctor, diagnosis (all dates)..." oninput="dqDeb(this,dqLoadCompleted)" style="padding:7px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;width:220px;">
           <button onclick="document.getElementById('dq-completed-date-from').value='';document.getElementById('dq-completed-date-to').value='';document.getElementById('dq-completed-search').value='';dqLoadCompleted()" style="padding:7px 12px;background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;font-size:12px;cursor:pointer;" title="Clear filter">All</button>
         </div>
       </div>
@@ -287,7 +357,7 @@ let _dqDebT; function dqDeb(el,fn){ clearTimeout(_dqDebT); if(el.value && el.val
           <input type="date" id="dq-referrals-date-from" onchange="dqDeb(this,dqLoadReferrals)" style="padding:7px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;" title="From date">
           <span style="font-size:12px;color:var(--gray-400);">to</span>
           <input type="date" id="dq-referrals-date-to" onchange="dqDeb(this,dqLoadReferrals)" style="padding:7px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;" title="To date">
-          <input type="text" id="dq-referrals-search" placeholder="Search patient, dept, reason..." oninput="dqFilterTab('referrals')" style="padding:7px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;width:210px;">
+          <input type="text" id="dq-referrals-search" placeholder="Search patient, dept, reason (all dates)..." oninput="clearTimeout(window._dqRefT);window._dqRefT=setTimeout(dqLoadReferrals,400)" style="padding:7px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;width:210px;">
           <button onclick="document.getElementById('dq-referrals-date-from').value='';document.getElementById('dq-referrals-date-to').value='';document.getElementById('dq-referrals-search').value='';dqLoadReferrals()" style="padding:7px 12px;background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;font-size:12px;cursor:pointer;" title="Clear filter & Refresh"><i class="fas fa-sync-alt"></i></button>
         </div>
       </div>
@@ -711,10 +781,18 @@ const deptAPI = window.location.origin + _deptBase + '/api.php?endpoint=hr/depar
 const usersAPI = window.location.origin + _deptBase + '/api.php?endpoint=settings/users';
 window._departmentSignature = <?php echo json_encode($departmentSignature['data_uri'] ?? null); ?>;
 window._departmentStamp = <?php echo json_encode($departmentStamp); ?>;
+<?php require_once __DIR__ . '/includes/auth.php'; ?>
+// Closed visits: admin / Approvals > Visit Requests access reopens directly; doctors and nurses send a request there
+const DQ_CAN_REOPEN = <?= (isUserAdmin($pdo) || canUsePage($pdo, 'visit-requests.php')) ? 'true' : 'false' ?>;
+const DQ_CAN_CLOSE = <?= canUsePage($pdo, 'workflow.php?module=workflow&sub=closure') ? 'true' : 'false' ?>; // Visit Closure rights: "Close Visit" in the Completed card
+const wfAPI = window.location.origin + _deptBase + '/api.php?endpoint=workflow/workflow&action=';
+let dqMyReopenReq = {}; // my pending reopen requests: visit_id (closed visit) or 'c<visit>:<dept>' (completed consultation)
+const dqReqMap = rows => Object.fromEntries((rows||[]).map(x => [x.kind === 'consultation' ? 'c'+x.visit_id+':'+(x.department_id||0) : x.visit_id, x]));
 
 let loggedUserId = 0;
 let deptId = 0;
-let deptAll = true;            // queue spans every department for everyone (doctors/nurses included)
+const DQ_OWN_ONLY = <?= $ownDeptOnly ? 'true' : 'false' ?>;   // a doctor: own department only (the server enforces it)
+let deptAll = !DQ_OWN_ONLY;    // queue spans every department for everyone else
 let ownDeptName = '', dqAllDepts = [];
 let ownDeptId = 0;             // the signed-in user's own department, used by Call Next
 const dqVisitDept = {};        // 'visitId:deptId' -> deptId; a visit in two departments has one queue row each
@@ -757,9 +835,10 @@ async function bootDepartment() {
       if (!deptId && !window._isAdminUser) deptName = 'No Department Assigned';
 
       // Queue spans all departments; the table's Department filter defaults to the user's own
-      deptAll = true;
+      deptAll = !DQ_OWN_ONLY;
+      if(DQ_OWN_ONLY){ dqDept = ''; const o = document.getElementById('dq-own-dept'); if(o) o.textContent = deptName; }
       document.getElementById('dept-page-title').textContent = deptName;
-      document.getElementById('dept-page-subtitle').textContent = 'Showing consultations from all departments';
+      document.getElementById('dept-page-subtitle').textContent = DQ_OWN_ONLY ? 'Patients of your department' : 'Showing consultations from all departments';
 
       try { dqAllDepts = ((await (await fetch(deptAPI + '&consult=1&limit=200')).json()).data || []).map(d => ({department_id: d.id, department_name: d.name})); } catch(e) {}
 
@@ -774,10 +853,13 @@ async function bootDepartment() {
 
       // Default date filters: today
       ['waiting','completed','referrals'].forEach(t => dfRange('dq-'+t+'-date-from','dq-'+t+'-date-to',0));
+      { const f = document.getElementById('dq-waiting-date-from'), t = document.getElementById('dq-waiting-date-to'), day = document.getElementById('dq-day'), dayTo = document.getElementById('dq-day-to');
+        if(!f.value){ f.value = new Date(Date.now() - new Date().getTimezoneOffset()*60000).toISOString().slice(0,10); }
+        if(!t.value) t.value = f.value; if(day) day.value = f.value; if(dayTo) dayTo.value = t.value; }   // the board's From / To pickers drive the waiting date range
       // Start queue polling
       dqLoad();
       const pollEvery=(fn,ms,pauseHidden)=>{let busy=0;const run=async()=>{if(busy)return;busy=1;try{await fn()}finally{busy=0}};setInterval(()=>{if(!(pauseHidden&&document.hidden))run()},ms);if(pauseHidden)document.addEventListener('visibilitychange',()=>{if(!document.hidden)run()})};
-      pollEvery(dqLoad, 15000, true);
+      pollEvery(() => dqRangeDays() > 31 ? null : dqLoad(), 15000, true);   // a long period is heavy: loaded when chosen or on Refresh only
       // Load referrals count badge
       dqLoadReferralsCount();
     } else {
@@ -832,7 +914,10 @@ function dqRenderPaidBadge(c){
   const b = (bg, fg, icon, txt) => `<div style="margin-top:4px;"><span style="background:${bg};color:${fg};padding:2px 7px;border-radius:6px;font-size:11px;font-weight:600;display:inline-flex;align-items:center;gap:4px;white-space:nowrap;"><i class="fas ${icon}"></i> ${txt}</span></div>`;
   if(!n) return b('#f3f4f6', '#6b7280', 'fa-file-invoice', 'No invoice');
   if(open) return b('#fef3c7', '#92400e', 'fa-clock', 'Not paid');
-  return b('#d1fae5', '#065f46', 'fa-check-circle', 'Paid · ' + dqEsc(c.paid_invoice_nos || ''));
+  // At most 2 invoice numbers, then "+N more" (all of them on hover): a long list widened the whole page
+  const nos = String(c.paid_invoice_nos || '').split(',').map(s => s.trim()).filter(Boolean);
+  const shown = nos.slice(0, 2).map(dqEsc).join(', ') + (nos.length > 2 ? ' +' + (nos.length - 2) + ' more' : '');
+  return `<div style="margin-top:4px;"><span title="${dqEsc(nos.join(', '))}" style="background:#d1fae5;color:#065f46;padding:2px 7px;border-radius:6px;font-size:11px;font-weight:600;display:inline-flex;align-items:center;gap:4px;white-space:normal;overflow-wrap:anywhere;max-width:100%;"><i class="fas fa-check-circle"></i> Paid · ${shown}</span></div>`;
 }
 // Excel export of the lists last loaded for each tab (respects the date filters, not the search box)
 const dqExportData = {waiting:[], consulting:[], completed:[]};
@@ -896,6 +981,7 @@ function dqSetDept(v){
   ['dq-dept-filter','dq-consult-dept-filter','dq-completed-dept-filter'].forEach(id => { const s = document.getElementById(id); if(s) s.value = v; });
   ['waiting','consulting','completed'].forEach(dqFilterTab);
   dqUpdateDoneCard();
+  dqRenderBoard();
 }
 function dqUpdateDoneCard(){
   const n = dqDoneToday.filter(v => !dqDept || String(v.department_id) === dqDept).length;
@@ -989,23 +1075,31 @@ async function dqLoadCompleted(page){
     if(!j.success){tbody.innerHTML='<tr><td colspan="7" style="padding:30px;text-align:center;color:#dc2626;">'+dqEsc(j.message)+'</td></tr>';return;}
     let list=j.data?.done||[];
     dqExportData.completed=list;
-    const total=j.data?.stats?.done_today ?? list.length, pages=DQ_COMP_PER?Math.max(1,Math.ceil(total/DQ_COMP_PER)):1;
-    document.getElementById('dq-tab-completed-count').textContent=total;
+    if(!DQ_CAN_REOPEN && list.length){ // mark visits / consultations I already asked to reopen
+      try{ const rq=await (await fetch(wfAPI+'reopen_requests')).json(); dqMyReopenReq=dqReqMap(rq.success?rq.data:[]); }catch(e){}
+    }
+    // one row per patient: pages count patients; the tab badge counts completed consultations
+    const consults=j.data?.stats?.done_today ?? list.length, total=j.data?.stats?.done_patients ?? list.length, pages=DQ_COMP_PER?Math.max(1,Math.ceil(total/DQ_COMP_PER)):1;
+    document.getElementById('dq-tab-completed-count').textContent=consults;
     const pg=document.getElementById('dq-completed-pager');
     pg.style.display=total>20||DQ_COMP_PER!==20?'flex':'none';
-    document.getElementById('dq-completed-pager-info').textContent=(DQ_COMP_PER?'Page '+dqCompPage+' of '+pages:'All')+' ('+total+' consultations)';
+    document.getElementById('dq-completed-pager-info').textContent=(DQ_COMP_PER?'Page '+dqCompPage+' of '+pages:'All')+' ('+total+' patients, '+consults+' consultations)';
     document.getElementById('dq-completed-prev').disabled=dqCompPage<=1;
     document.getElementById('dq-completed-next').disabled=dqCompPage>=pages;
     if(!list.length){
       tbody.innerHTML='<tr><td colspan="7" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-clipboard-check" style="font-size:24px;display:block;margin-bottom:8px;"></i>No completed consultations found.</td></tr>';
       return;
     }
+    dqCompRows=list;
     tbody.innerHTML=list.map((c, i)=>{
       const visitId = c.visit_id || c.id;
+      if(c.department_id) dqVisitDept[visitId+':'+c.department_id]=parseInt(c.department_id);
+      const many = parseInt(c.records_count||1) > 1, nv = parseInt(c.visits_count||1);
+      const view = many ? `dqOpenPatientFile(${i})` : `dqOpenDetails(${visitId},${c.patient_id},'${dqEsc(c.visit_no||'')}','${dqEsc(c.patient_name||'').replace(/'/g,"\\'")}','',${c.department_id||0})`;
       return `<tr data-did="${c.department_id||''}" style="border-bottom:1px solid var(--gray-100);">
         <td class="dq-no" style="padding:10px 12px;font-weight:700;color:var(--gray-700);">${(dqCompPage-1)*DQ_COMP_PER+i+1}</td>
         <td style="padding:10px 12px;">
-          <div style="font-weight:600;">${dqEsc(c.patient_name||'')}</div>
+          <div style="font-weight:600;">${dqEsc(c.patient_name||'')}${nv>1?` <span onclick="dqOpenPatientFile(${i})" title="This patient came ${nv} times: open the patient file" style="cursor:pointer;background:#ede9fe;color:#6b21a8;padding:1px 8px;border-radius:10px;font-size:11px;font-weight:700;margin-left:4px;"><i class="fas fa-folder-open"></i> ${nv} visits</span>`:''}</div>
           <div style="font-size:12px;color:var(--gray-500);">${dqEsc(c.patient_no||'')}</div>
           ${dqRenderInsuranceBadge(c)}
           ${dqRenderPaidBadge(c)}
@@ -1017,8 +1111,8 @@ async function dqLoadCompleted(page){
         <td style="padding:10px 12px;font-size:13px;color:var(--gray-700);">${dqEsc(c.department_name||'—')}</td>
         <td style="padding:10px 12px;text-align:center;white-space:nowrap;">
           <div style="display:flex;gap:4px;justify-content:center;flex-wrap:wrap;">
-            <button onclick="dqOpenDetails(${visitId},${c.patient_id},'${dqEsc(c.visit_no||'')}','${dqEsc(c.patient_name||'')}','',${c.department_id||0})" style="padding:5px 10px;background:#6b21a8;color:white;border:none;border-radius:4px;font-size:11px;font-weight:500;cursor:pointer;" title="View Details"><i class="fas fa-eye"></i></button>
-            <button onclick="dqReopenConsultation(${visitId},${c.patient_id},'${dqEsc(c.patient_name||'').replace(/'/g,"\\'")}',${c.department_id||0})" style="padding:5px 10px;background:#d97706;color:white;border:none;border-radius:4px;font-size:11px;font-weight:500;cursor:pointer;" title="Reopen consultation"><i class="fas fa-undo"></i> Reopen</button>
+            <button onclick="${view}" style="padding:5px 10px;background:#6b21a8;color:white;border:none;border-radius:4px;font-size:11px;font-weight:500;cursor:pointer;" title="${many?'Patient file: all visits':'View Details'}"><i class="fas ${many?'fa-folder-open':'fa-eye'}"></i></button>
+            ${c.closed_at ? `<span title="Visit closed: records can only be viewed" style="padding:5px 10px;background:#f3f4f6;color:#6b7280;border-radius:4px;font-size:11px;font-weight:500;"><i class="fas fa-lock"></i> Closed</span>${dqReopenVisitBtn(c, visitId)}` : `${dqReopenConsultBtn(visitId, c.patient_id, c.patient_name, c.department_id, false)}`}
           </div>
         </td>
       </tr>`;
@@ -1030,9 +1124,78 @@ async function dqLoadCompleted(page){
 }
 
 // ============================================================
+// Patient file: every completed visit of one patient; a click opens that visit's full record
+// ============================================================
+let dqCompRows=[];
+async function dqOpenPatientFile(i){
+  const c=dqCompRows[i]; if(!c) return;
+  document.getElementById('dq-pfile')?.remove();
+  const box=document.createElement('div');
+  box.id='dq-pfile';
+  box.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:9998;display:flex;align-items:flex-start;justify-content:center;padding:50px 16px;overflow-y:auto;';
+  box.onclick=e=>{ if(e.target===box) box.remove(); };
+  box.innerHTML=`<div style="background:white;border-radius:12px;width:100%;max-width:900px;box-shadow:0 20px 50px rgba(0,0,0,.25);overflow:hidden;">
+    <div style="background:#6b21a8;color:white;padding:14px 20px;display:flex;justify-content:space-between;align-items:center;">
+      <div><div style="font-size:16px;font-weight:700;"><i class="fas fa-folder-open"></i> Patient file: ${dqEsc(c.patient_name||'')}</div>
+        <div style="font-size:12px;opacity:.85;">${dqEsc(c.patient_no||'')}${c.patient_phone?' · '+dqEsc(c.patient_phone):''} · click a visit to see all its records</div></div>
+      <button onclick="document.getElementById('dq-pfile').remove()" style="background:none;border:none;color:white;font-size:22px;cursor:pointer;">&times;</button>
+    </div>
+    <div id="dq-pfile-body" style="padding:16px 20px;"><div style="text-align:center;padding:20px;color:var(--gray-400);"><i class="fas fa-spinner fa-spin"></i> Loading visits...</div></div>
+  </div>`;
+  document.body.appendChild(box);
+  let rows=[];
+  try{
+    const j=await (await fetch(window.location.origin + _deptBase + '/api.php?endpoint=patients/visits&action=patient_completed&patient_id='+c.patient_id+'&department_id='+(deptAll?'all':deptId))).json();
+    if(!j.success) throw new Error(j.message||'Could not load the visits');
+    rows=j.data||[];
+  }catch(e){ document.getElementById('dq-pfile-body').innerHTML='<div style="color:#dc2626;">'+dqEsc(e.message)+'</div>'; return; }
+  window._dqPfileRows=rows;
+  document.getElementById('dq-pfile-body').innerHTML=!rows.length?'<div style="color:var(--gray-400);">No completed visit.</div>':
+    `<table style="width:100%;border-collapse:collapse;font-size:13px;"><thead><tr style="background:var(--gray-50);text-align:left;">
+      <th style="padding:8px 10px;">Date</th><th style="padding:8px 10px;">Visit No.</th><th style="padding:8px 10px;">Department</th><th style="padding:8px 10px;">Doctor</th><th style="padding:8px 10px;">Diagnosis</th><th style="padding:8px 10px;">Payment</th><th></th></tr></thead><tbody>`
+    + rows.map((r,k)=>`<tr onclick="dqPfileOpen(${k})" style="border-bottom:1px solid var(--gray-100);cursor:pointer;" onmouseover="this.style.background='#faf5ff'" onmouseout="this.style.background=''">
+      <td style="padding:8px 10px;white-space:nowrap;">${dqEsc(String(r.done_at||r.visit_date||'').substring(0,10))}</td>
+      <td style="padding:8px 10px;font-family:monospace;color:var(--primary-color);">${dqEsc(r.visit_no||'')}</td>
+      <td style="padding:8px 10px;">${dqEsc(r.department_name||'—')}</td>
+      <td style="padding:8px 10px;">${dqEsc(r.doctor_name||'—')}</td>
+      <td style="padding:8px 10px;">${dqEsc(r.diagnosis||r.chief_complaint||'—')}</td>
+      <td style="padding:8px 10px;">${dqRenderPaidBadge(r)}</td>
+      <td style="padding:8px 10px;text-align:right;"><span style="padding:5px 10px;background:#6b21a8;color:white;border-radius:4px;font-size:11px;white-space:nowrap;"><i class="fas fa-eye"></i> Open</span></td></tr>`).join('')
+    + '</tbody></table>';
+}
+function dqPfileOpen(k){
+  const r=(window._dqPfileRows||[])[k]; if(!r) return;
+  document.getElementById('dq-pfile')?.remove();
+  const vid=r.visit_id||r.id;
+  if(r.department_id) dqVisitDept[vid+':'+r.department_id]=parseInt(r.department_id);
+  dqOpenDetails(vid, r.patient_id, r.visit_no||'', r.patient_name||'', '', r.department_id||0);
+}
+
+// ============================================================
 // Re-open a completed consultation
 // ============================================================
+// A completed consultation is locked: approvers (admin / Approvals > Visit Requests) reopen it, everyone else asks them
+function dqReopenConsultBtn(vid, pid, pname, deptId, board){
+  const mine = dqMyReopenReq['c'+vid+':'+(deptId||0)];
+  const st = board ? '' : 'padding:5px 10px;border-radius:4px;font-size:11px;font-weight:500;';
+  if(mine) return `<span ${board?'class="pb-tag" ':''}title="Waiting in Approvals > Visit Requests" style="${st}background:#fef3c7;color:#92400e;"><i class="fas fa-hourglass-half"></i> Reopen requested</span>`;
+  const label = DQ_CAN_REOPEN ? 'Reopen' : 'Request reopen';
+  const title = DQ_CAN_REOPEN ? 'Reopen the consultation: the patient goes back to In Consultation' : 'Ask an approver to reopen this completed consultation';
+  const on = `dqReopenConsultation(${vid},${pid},'${dqEsc(pname||'').replace(/'/g,"\\'")}',${deptId||0})`;
+  return `<button ${board?'class="pb-act" ':''}onclick="${on}" style="${st}background:#d97706;color:white;${board?'':'border:none;cursor:pointer;'}" title="${title}"><i class="fas fa-undo"></i> ${label}</button>`;
+}
 async function dqReopenConsultation(visitId, patientId, patientName, deptId){
+  if(!DQ_CAN_REOPEN){ // send a request to Approvals > Visit Requests
+    const reason=prompt('Ask to reopen the completed consultation of '+patientName+'.\nYour request goes to Approvals > Visit Requests. Once approved, you can add to it.\n\nReason (required):');
+    if(reason===null) return;
+    if(reason.trim().length<3){alert('Write the reason (at least 3 characters).');return;}
+    try{
+      const j=await (await fetch(wfAPI+'reopen',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind:'consultation',visit_id:visitId,department_id:deptId||0,reason:reason.trim()})})).json();
+      alert((j.success?'✓ ':'')+(j.message||'Failed'));
+      if(j.success){ dqLoadCompleted(); dqLoad(); }
+    }catch(e){alert('Error: '+e.message);}
+    return;
+  }
   if(!confirm('Re-open consultation for '+patientName+'?\nThis will move them back to your queue.')) return;
   try{
     const r=await fetch(window.location.origin + _deptBase + '/api.php?endpoint=consultation/consult',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
@@ -1046,6 +1209,30 @@ async function dqReopenConsultation(visitId, patientId, patientName, deptId){
     } else {
       alert('Failed: '+(j.message||'Error'));
     }
+  }catch(e){alert('Error: '+e.message);}
+}
+
+// ============================================================
+// Closed visit: ask to reopen it (Approvals > Visit Requests decides), or reopen it directly with that access.
+// A reopened visit is open to every doctor and nurse.
+// ============================================================
+function dqReopenVisitBtn(c, visitId){
+  const st='padding:5px 10px;border-radius:4px;font-size:11px;font-weight:500;';
+  const mine=dqMyReopenReq[visitId];
+  if(mine) return `<span title="Waiting in Approvals > Visit Requests" style="${st}background:#fef3c7;color:#92400e;"><i class="fas fa-hourglass-half"></i> Reopen requested</span>`;
+  const label=DQ_CAN_REOPEN?'Reopen visit':'Request reopen';
+  return `<button onclick="dqRequestReopen(${visitId},'${dqEsc(c.visit_no||'').replace(/'/g,"\\'")}','${dqEsc(c.patient_name||'').replace(/'/g,"\\'")}')" style="${st}background:white;color:#b45309;border:1px solid #d97706;cursor:pointer;" title="${DQ_CAN_REOPEN?'Unlock this visit for every doctor and nurse':'Ask an approver to reopen this closed visit'}"><i class="fas fa-lock-open"></i> ${label}</button>`;
+}
+async function dqRequestReopen(visitId, visitNo, patientName){
+  const reason=prompt((DQ_CAN_REOPEN
+      ? 'Reopen visit '+visitNo+' ('+patientName+')?\nIt will be unlocked for every doctor and nurse.'
+      : 'Ask to reopen visit '+visitNo+' ('+patientName+').\nYour request goes to Approvals > Visit Requests.')+'\n\nReason (required):');
+  if(reason===null) return;
+  if(reason.trim().length<3){alert('Write the reason (at least 3 characters).');return;}
+  try{
+    const j=await (await fetch(wfAPI+'reopen',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({visit_id:visitId,reason:reason.trim()})})).json();
+    alert((j.success?'✓ ':'')+(j.message||'Failed'));
+    if(j.success) dqLoadCompleted();
   }catch(e){alert('Error: '+e.message);}
 }
 
@@ -1070,13 +1257,14 @@ async function dqLoadReferrals(){
   tbody.innerHTML='<tr><td colspan="7" style="padding:30px;text-align:center;color:var(--gray-400);"><i class="fas fa-spinner fa-spin"></i> Loading...</td></tr>';
   const rDateFrom = document.getElementById('dq-referrals-date-from')?.value || '';
   const rDateTo = document.getElementById('dq-referrals-date-to')?.value || '';
+  const rQ = (document.getElementById('dq-referrals-search')?.value || '').trim();
   try{
-    const r=await fetch(window.location.origin + _deptBase + '/api.php?endpoint=consultation/consult&action=my_referrals&doctor_id='+loggedUserId);
+    const r=await fetch(window.location.origin + _deptBase + '/api.php?endpoint=consultation/consult&action=my_referrals&doctor_id='+loggedUserId+(rQ?'&q='+encodeURIComponent(rQ):''));
     const j=await r.json();
     if(!j.success){tbody.innerHTML='<tr><td colspan="7" style="padding:30px;text-align:center;color:#dc2626;">'+dqEsc(j.message)+'</td></tr>';return;}
     let list=j.data||[];
-    // Client-side date range filtering
-    if(rDateFrom || rDateTo){
+    // Client-side date range filtering; a search looks through every date
+    if((rDateFrom || rDateTo) && !(document.getElementById('dq-referrals-search')?.value||'').trim()){
       list = list.filter(c => {
         const d = (c.created_at || '').split(' ')[0].split('T')[0];
         if(rDateFrom && d < rDateFrom) return false;
@@ -1107,7 +1295,7 @@ async function dqLoadReferrals(){
         <td style="padding:10px 12px;text-align:center;"><span style="padding:3px 10px;border-radius:20px;font-size:11px;font-weight:600;background:${statusColors[qStatus]||'#f3f4f6'};color:${statusTextColors[qStatus]||'#6b7280'};">${(qStatus||'sent').replace('_',' ')}</span></td>
       </tr>`;
     }).join('');
-    dqFilterTab('referrals');
+    // no row-text filter here: the server already searched (name, no, phone, visit, dept, diagnosis) over all dates
   }catch(e){
     tbody.innerHTML='<tr><td colspan="7" style="padding:30px;text-align:center;color:#dc2626;">Error: '+e.message+'</td></tr>';
   }
@@ -1130,7 +1318,7 @@ function dqOpenOrderMenu(visitId, patientId, visitNo, patientName, queueNo, rowD
 function dqAgeFromDob(dob){ return patAge(dob); }
 
 // ---- Add procedures to billing from the details modal (same flow as consultation Step 2) ----
-const DQ_PROC_EXCLUDED = ['bacteriology','biochemistry','hematology','immuno-serology','parasitology','molecular','anatomical pathology','blood transfusion'];
+const DQ_PROC_EXCLUDED = ['bacteriology','biochemistry','hematology','immuno-serology','parasitology','molecular','anatomical pathology','blood transfusion','laboratory'];
 let dqProcServices = [], dqProcPicked = [], dqProcMatches = [];
 function dqProcCardHtml(allPaid){
   dqProcPicked = [];
@@ -1165,7 +1353,7 @@ function dqProcRemoveRow(btn){
 async function dqProcLoad(){
   if(dqProcServices.length) return;
   try{
-    const j = await (await fetch(window.location.origin + _deptBase + '/api.php?endpoint=service-catalog&category=procedure&visit_id=' + dqCurrentPatient.visitId)).json();
+    const j = await (await fetch(window.location.origin + _deptBase + '/api.php?endpoint=service-catalog&priced=1&category=procedure&visit_id=' + dqCurrentPatient.visitId)).json();
     dqProcServices = (j.data || []).filter(s => { const sp = (s.speciality||'').toLowerCase(); return !sp.startsWith('imaging') && !DQ_PROC_EXCLUDED.some(e => sp.includes(e)); });
   }catch(e){ dqProcServices = []; }
 }
@@ -1183,7 +1371,6 @@ async function dqProcSearch(inp){
 function dqProcPick(el, k){
   const s = dqProcMatches[k]; if(!s) return;
   const row = el.closest('.dq-proc-row');
-  if(dqProcPicked.some(p => p && String(p.id) === String(s.id))){ alert('"' + s.procedure_name + '" is already selected.'); el.closest('.dq-proc-dd').style.display = 'none'; return; }
   Object.assign(dqProcPicked[row.dataset.pi], {id:s.id, name:s.procedure_name});
   row.querySelector('input').value = s.procedure_name;
   el.closest('.dq-proc-dd').style.display = 'none';
@@ -1199,6 +1386,7 @@ async function dqProcSave(){
     const j = await (await fetch(window.location.origin + _deptBase + '/api.php?endpoint=patients/billing', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
       visit_id: p.visitId, patient_id: p.patientId, department_id: deptId || 0,
       payment_type: hasIns ? v.payment_type : 'self_pay', insurance_id: hasIns ? v.insurance_id : null,
+      allow_repeat: true, // the same procedure again on purpose: billing.php skips its duplicate-procedure block
       notes: document.getElementById('dq-proc-notes').value.trim(),
       items: picked.map(x => ({service_id:x.id, description:x.name + (x.note ? ' — ' + x.note : ''), category:'procedure', quantity:x.qty||1, unit_price:0, discount:0, total:0}))
     })})).json();
@@ -1424,7 +1612,7 @@ async function dqOpenDetails(visitId, patientId, visitNo, patientName, queueNo, 
       html += `<div style="margin-bottom:16px;">
         <h4 style="font-size:13px;font-weight:600;color:var(--gray-700);margin-bottom:8px;border-bottom:1px solid var(--gray-200);padding-bottom:6px;">
           <i class="fas fa-heartbeat" style="color:#dc2626;"></i> Vital Signs
-          <button onclick="dqEditAllVitals()" style="margin-left:8px;padding:3px 10px;background:#2563eb;color:white;border:none;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;"><i class="fas fa-pen"></i> Edit all vitals</button>
+          <button onclick="dqEditAllVitals()" style="margin-left:8px;padding:3px 10px;background:${latest ? '#2563eb' : '#dc2626'};color:white;border:none;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;" title="Saving vital signs here also takes the patient off the nurse queue"><i class="fas ${latest ? 'fa-pen' : 'fa-plus'}"></i> ${latest ? 'Edit all vitals' : 'Record vital signs'}</button>
         </h4>
         <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px;">
           ${rows.map(([l, v, rec], ri) => '<div style="background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;padding:8px 12px;"><div style="font-size:11px;color:var(--gray-500);display:flex;justify-content:space-between;">' + l + (rec ? '<i class="fas fa-pen" title="Correct (needs admin approval)" style="cursor:pointer;color:#2563eb;" onclick="dqEditVital(' + rec.id + ')"></i>' : (ri < 8 && l !== 'BMI' ? '<i class="fas fa-plus" title="Fill this vital sign" style="cursor:pointer;color:#059669;" onclick="dqEditAllVitals()"></i>' : '')) + '</div><div style="font-size:14px;font-weight:700;color:var(--gray-900);">' + v + '</div></div>').join('')}
@@ -1447,6 +1635,7 @@ async function dqOpenDetails(visitId, patientId, visitNo, patientName, queueNo, 
         if(c.chief_complaint) html += `<div style="padding:5px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:var(--gray-600);min-width:140px;display:inline-block;">Chief Complaint:</span> ${dqEsc(c.chief_complaint)}</div>`;
         if(c.history) html += `<div style="padding:5px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:var(--gray-600);min-width:140px;display:inline-block;">History:</span> ${dqEsc(c.history)}</div>`;
         if(c.examination) html += `<div style="padding:5px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:var(--gray-600);min-width:140px;display:inline-block;">Physical Examination:</span> ${dqEsc(c.examination)}</div>`;
+        if(c.echographic) html += `<div style="padding:5px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:var(--gray-600);min-width:140px;display:inline-block;">Echographic:</span> ${dqEsc(c.echographic)}</div>`;
         if(c.differential_diagnosis) html += `<div style="padding:5px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:#d97706;min-width:140px;display:inline-block;">Differential Diagnosis:</span> ${dqEsc(c.differential_diagnosis)}</div>`;
         if(c.diagnosis) html += `<div style="padding:5px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:#7c3aed;min-width:140px;display:inline-block;">Final Diagnosis:</span> <strong>${dqEsc(c.diagnosis)}</strong></div>`;
         if(c.treatment_plan) html += `<div style="padding:5px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:#0891b2;min-width:140px;display:inline-block;">Management & Follow Up:</span> ${dqEsc(c.treatment_plan)}</div>`;
@@ -1813,8 +2002,8 @@ async function pvShow(i){
   const vid=c.visit_id, get=u=>fetch(u).then(r=>r.json()).then(r=>r.data||null).catch(()=>null);
   const [cons,vit,ord,lab,img]=await Promise.all([
     get(consultAPI+'&action=consultation&visit_id='+vid), get(vitalsAPI+'&action=records&visit_id='+vid),
-    get(consultAPI+'&action=visit_orders_summary&visit_id='+vid), get(consultAPI+'&action=lab_results&visit_id='+vid),
-    get(consultAPI+'&action=imaging_results&visit_id='+vid)]);
+    get(consultAPI+'&action=visit_orders_summary&hist=1&visit_id='+vid), get(consultAPI+'&action=lab_results&hist=1&visit_id='+vid),
+    get(consultAPI+'&action=imaging_results&hist=1&visit_id='+vid)]);
   if(_pvSel!==i) return; // user switched card meanwhile
   const k=(cons&&cons[0])||{};
   const txt=t=>dqEsc(t).replace(/\n/g,'<br>');
@@ -1824,7 +2013,7 @@ async function pvShow(i){
   let rx=[]; try{ rx=JSON.parse(k.prescription||'[]'); }catch(e){}
   det.innerHTML=
     `<div style="font-size:13px;color:var(--gray-600);margin-bottom:14px;"><strong>${dqEsc(c.visit_no||'')}</strong> · ${dqEsc(String(c.visit_date||c.created_at||'').substring(0,10))} · ${dqEsc(c.department_name||'')} · Dr. ${dqEsc(c.doctor_name||'—')}</div>`+
-    sec('Chief complaints',txt(k.chief_complaint))+sec('Past history',txt(k.history))+sec('Physical examination',txt(k.examination))+
+    sec('Chief complaints',txt(k.chief_complaint))+sec('Past history',txt(k.history))+sec('Antecedents',txt(k.antecedents))+sec('Complement d’anamnèse',txt(k.complement_anamnese))+sec('Physical examination',txt(k.examination))+sec('Echographic',txt(k.echographic))+
     sec('Vital signs',(Array.isArray(vit)?vit:[]).map(v=>`<span style="display:inline-block;margin:0 14px 4px 0;"><strong>${dqEsc(v.sign_name||'')}</strong>: ${dqEsc(v.value)} ${dqEsc(v.unit||'')}</span>`).join(''))+
     sec('Differential diagnosis',txt(k.differential_diagnosis))+sec('Final diagnosis',txt(k.diagnosis))+
     sec('Lab tests & results',ul((Array.isArray(lab)?lab:[]).map(l=>dqEsc(strip(l.test_name))+(l.result?' — '+pvLabResult(l.result):' <em style="color:var(--gray-400);">(no result)</em>'))))+
@@ -2083,7 +2272,7 @@ let labServices = [];
 
 async function labLoadServices(){
   try{
-    const r = await fetch(getAPIPath(window.location.origin + _deptBase + '/api.php?endpoint=patients/billing&action=services&category=lab,radiology&visit_id='+dqCurrentVisitId));
+    const r = await fetch(getAPIPath(window.location.origin + _deptBase + '/api.php?endpoint=patients/billing&action=services&priced=1&category=lab,radiology&visit_id='+dqCurrentVisitId));
     const j = await r.json();
     if(j.success && j.data) labServices = j.data;
   } catch(e){ console.error('Failed to load lab services:', e); }
@@ -2109,7 +2298,7 @@ async function showLabModal(type){
       document.getElementById('lab-apply-insurance').checked = true;
       // Fetch services with patient's agreed insurance prices
       try{
-        const r = await fetch(getAPIPath(window.location.origin + _deptBase + '/api.php?endpoint=patients/billing&action=services&category=lab,radiology&visit_id='+dqCurrentVisitId+'&insurance_id='+window._labInsId));
+        const r = await fetch(getAPIPath(window.location.origin + _deptBase + '/api.php?endpoint=patients/billing&action=services&priced=1&category=lab,radiology&visit_id='+dqCurrentVisitId+'&insurance_id='+window._labInsId));
         const j = await r.json();
         if(j.success && j.data) labServices = j.data;
       }catch(e){}
@@ -2127,7 +2316,7 @@ async function showLabModal(type){
 function labLoadTests(){
   const type = document.getElementById('mo-lab-type').value;
   const container = document.getElementById('lab-tests-list');
-  const labSpecialities = ['bacteriology','biochemistry','hematology','immuno-serology','parasitology','molecular','anatomical pathology','blood transfusion'];
+  const labSpecialities = ['bacteriology','biochemistry','hematology','immuno-serology','parasitology','molecular','anatomical pathology','blood transfusion','laboratory'];
   const filtered = labServices.filter(s => {
     const cat = (s.category||'').toLowerCase();
     if(type === 'lab') return labSpecialities.some(ls => cat.includes(ls));
@@ -2243,52 +2432,226 @@ async function labSubmitOrder(){
 // ============================================================
 // 1. QUEUE MANAGEMENT
 // ============================================================
-// Tab switching
+// View switching. The Patient Board shows Waiting, In Consultation, Completed today and Lab Results one under the other; a tab scrolls to its list.
+// Completed, closed-visit results and
+// My Referrals open the full history lists below. Old tab names still work: labpending / results = lab.
+let dqHistory = '';   // '' = on the board, else the history list shown
 function dqSwitchTab(tab){
-  const waitingPanel = document.getElementById('dq-panel-waiting');
-  const consultPanel = document.getElementById('dq-panel-consulting');
-  const completedPanel = document.getElementById('dq-panel-completed');
-  const referralsPanel = document.getElementById('dq-panel-referrals');
-  const waitingTab = document.getElementById('dq-tab-waiting');
-  const consultTab = document.getElementById('dq-tab-consulting');
-  const completedTab = document.getElementById('dq-tab-completed');
-  const referralsTab = document.getElementById('dq-tab-referrals');
-  const labPanel = document.getElementById('dq-panel-labpending');
-  const labTab = document.getElementById('dq-tab-labpending');
-
-  // Hide all
-  waitingPanel.style.display='none'; consultPanel.style.display='none'; completedPanel.style.display='none'; referralsPanel.style.display='none'; labPanel.style.display='none';
-  labTab.style.background='var(--gray-100)'; labTab.style.color='var(--gray-600)';
-  const resPanel = document.getElementById('dq-panel-results'), resTab = document.getElementById('dq-tab-results');
-  resPanel.style.display='none'; resTab.style.background='var(--gray-100)'; resTab.style.color='var(--gray-600)';
-  waitingTab.style.background='var(--gray-100)'; waitingTab.style.color='var(--gray-600)';
-  consultTab.style.background='var(--gray-100)'; consultTab.style.color='var(--gray-600)';
-  completedTab.style.background='var(--gray-100)'; completedTab.style.color='var(--gray-600)';
-  referralsTab.style.background='var(--gray-100)'; referralsTab.style.color='var(--gray-600)';
-  
-  if(tab === 'waiting'){
-    waitingPanel.style.display='block';
-    waitingTab.style.background='var(--primary-color)'; waitingTab.style.color='white';
-  } else if(tab === 'consulting'){
-    consultPanel.style.display='block';
-    consultTab.style.background='var(--primary-color)'; consultTab.style.color='white';
-  } else if(tab === 'labpending'){
-    labPanel.style.display='block';
-    labTab.style.background='#d97706'; labTab.style.color='white';
-    dqLoadLabPending();
-  } else if(tab === 'results'){
-    resPanel.style.display='block';
-    resTab.style.background='#0891b2'; resTab.style.color='white';
+  tab = {labpending:'lab', results:'lab'}[tab] || tab;
+  const onBoard = ['board','waiting','consulting','done','lab'].includes(tab);
+  ['board','waiting','consulting','labpending','results','completed','referrals'].forEach(p => {
+    const el = document.getElementById('dq-panel-'+p); if(el) el.style.display = 'none';
+  });
+  const state = document.getElementById('dq-results-state');
+  dqHistory = onBoard ? '' : tab;
+  document.getElementById('dq-day-bar').style.display = onBoard ? '' : 'none';   // the other lists have their own dates
+  if(onBoard){
+    document.getElementById('dq-panel-board').style.display = 'block';
+    if(state && state.value !== 'open'){ state.value = 'open'; dqLoadResults(); } // the board shows results of open visits
+    dqRenderBoard();
+    if(tab !== 'board'){ // jump to that list
+      dqBoardStage = tab;
+      const card = document.getElementById({waiting:'dq-col-waiting', consulting:'dq-col-consult', done:'dq-col-done', lab:'dq-col-lab'}[tab]);
+      if(card) card.scrollIntoView({behavior:'smooth', block:'start'});
+    }
+  } else if(tab === 'closedresults'){
+    document.getElementById('dq-panel-results').style.display = 'block';
+    if(state) state.value = 'closed';
     dqLoadResults();
   } else if(tab === 'completed'){
-    completedPanel.style.display='block';
-    completedTab.style.background='var(--primary-color)'; completedTab.style.color='white';
+    document.getElementById('dq-panel-completed').style.display = 'block';
     dqLoadCompleted();
   } else if(tab === 'referrals'){
-    referralsPanel.style.display='block';
-    referralsTab.style.background='#7c3aed'; referralsTab.style.color='white';
+    document.getElementById('dq-panel-referrals').style.display = 'block';
     dqLoadReferrals();
   }
+  dqMarkTabs();
+}
+function dqMarkTabs(){
+  const cur = dqHistory === 'completed' ? 'done' : (dqHistory || dqBoardStage);
+  document.querySelectorAll('#dq-stage button').forEach(b => b.classList.toggle('on', b.dataset.s === cur));
+}
+// all lists are on the page, one under the other; a tab scrolls to its list
+function dqStage(s){ dqSwitchTab(s); }
+const dqToday = () => new Date(Date.now() - new Date().getTimezoneOffset()*60000).toISOString().slice(0,10);
+const dqDayShown = () => document.getElementById('dq-waiting-date-from')?.value || dqToday();
+const dqDayToShown = () => document.getElementById('dq-waiting-date-to')?.value || dqDayShown();
+const dqRangeDays = () => Math.round((Date.parse(dqDayToShown()) - Date.parse(dqDayShown())) / 86400000) + 1;
+// from / to = YYYY-MM-DD; no from (Today button) = today; no to = that single day
+function dqSetDay(from, to){
+  from = from || dqToday(); to = to || from;
+  ['dq-waiting-date-from', 'dq-day'].forEach(id => document.getElementById(id).value = from);
+  ['dq-waiting-date-to', 'dq-day-to'].forEach(id => document.getElementById(id).value = to);
+  dqLoad();
+}
+// From or To was changed: a cleared date takes the other one, and From after To moves the other date along
+function dqPickRange(changed){
+  let from = document.getElementById('dq-day').value, to = document.getElementById('dq-day-to').value;
+  from = from || to; to = to || from;
+  if(from > to){ if(changed === 'from') to = from; else from = to; }
+  dqSetDay(from, to);
+}
+// arrows: move by the length of the period shown (1 day, 7 days...)
+function dqMoveDay(n){
+  const step = n * dqRangeDays();
+  const move = s => { const d = new Date(s + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + step); return d.toISOString().slice(0,10); };
+  dqSetDay(move(dqDayShown()), move(dqDayToShown()));
+}
+
+// ============================================================
+// PATIENT BOARD — same data as before: department_queue (waiting, in consultation, done today),
+// lab_pending and lab_results (open visits). Rows show only what the doctor needs to pick a patient.
+// ============================================================
+const dqBoardData = {waiting:[], consult:[], current:null, lab:[], res:[]};
+let dqBoardStage = 'waiting', dqBoardShown = {w:[], c:[], d:[], l:[]};
+let dqDoneQ = '', _dqSearchT;   // dqDoneQ = search the Completed list was last loaded with (lowercase)
+// each card has its own search. Typing filters that card at once; the Completed search is also sent to the
+// server (after a pause) so it looks through every date.
+function dqBoardSearch(el){
+  dqRenderBoard();
+  if(el && el.id === 'dq-s-d'){ clearTimeout(_dqSearchT); _dqSearchT = setTimeout(dqLoad, 400); }
+}
+const dqTerm = id => (document.getElementById(id)?.value || '').toLowerCase().trim();
+// Waiting card: '' = all, 'pending' = vital signs not recorded yet, 'done' = vital signs recorded (remembered on this computer)
+let dqVitalsFilter = localStorage.getItem('dq_vitals_filter') || '';
+function dqSetVitalsFilter(f){ dqVitalsFilter = f; localStorage.setItem('dq_vitals_filter', f); dqRenderBoard(); }
+function dqRenderBoard(){
+  const tbW = document.getElementById('dq-board-tbody-w'), tbC = document.getElementById('dq-board-tbody');
+  if(!tbW || !tbC) return;
+  const tw = dqTerm('dq-s-w'), tc = dqTerm('dq-s-c'), td = dqTerm('dq-s-d'), tl = dqTerm('dq-s-l');
+  const matcher = term => (...f) => !term || f.join(' ').toLowerCase().includes(term);
+  const inDept = v => !dqDept || String(v.department_id || '') === dqDept;   // department filter, as before (lab lists come per department already)
+  // By default every list shows the patients of the chosen dates (visit date from From to To, today unless changed).
+  // A card's search looks through every date: waiting, in consultation and lab lists hold all active visits,
+  // and Completed is searched by the server over all dates (done_q, see dqLoad).
+  const day = dqDayShown(), dayTo = dqDayToShown(), isRange = day !== dayTo, isToday = !isRange && day === dqToday();
+  const longDate = (s, o) => new Date(s + 'T00:00:00').toLocaleDateString('en-GB', {day:'numeric', month:'long', year:'numeric', ...o}), dmy = s => s.split('-').reverse().join('/');
+  const dayText = isRange ? longDate(day) + ' – ' + longDate(dayTo) : longDate(day, {weekday:'long'}), period = isRange ? 'in this period' : 'of this day';
+  document.getElementById('dq-day-label').textContent = (isToday ? 'Today, ' : '') + dayText;
+  document.getElementById('dq-day-today').style.display = isToday ? 'none' : '';
+  const onDay = term => v => { if(term) return true; const d = String(v.visit_date || v.created_at || '').slice(0,10); return d >= day && d <= dayTo; };
+  const W = dqBoardData.waiting.filter(v => inDept(v) && onDay(tw)(v)), C = dqBoardData.consult.filter(v => inDept(v) && onDay(tc)(v)), D = (dqDoneToday || []).filter(inDept);
+  const L = dqBoardData.res.map(v => ({v, ready:true})).concat(dqBoardData.lab.map(v => ({v, ready:false}))).filter(r => onDay(tl)(r.v));
+  const doneLabel = document.getElementById('dq-col-done-label'); if(doneLabel) doneLabel.textContent = td ? 'Completed (all dates)' : isToday ? 'Completed Today' : isRange ? 'Completed ' + dmy(day) + ' – ' + dmy(dayTo) : 'Completed on ' + dmy(day);
+
+  // count cards and tabs
+  const set = (id, n) => { const el = document.getElementById(id); if(el) el.textContent = n; };
+  set('dq-lab-card', dqBoardData.lab.length);
+  set('dq-tab-lab-count', L.length);
+  set('dq-today-card', new Set(W.concat(C).map(v => +v.id).concat(D.map(v => +(v.visit_id || v.id)))).size);
+  set('dq-bc-total', W.length + C.length);
+
+  const wAll = W.filter(v => matcher(tw)(v.patient_name, v.patient_no, v.visit_no, v.chief_complaint, v.department_name, v.company_name, v.phone));
+  // Vital signs: pending (nurse not finished) / done; the filter buttons in the Waiting card choose which to show
+  const hasVitals = v => parseInt(v.vitals_count) > 0;
+  set('dq-vf-all', wAll.length); set('dq-vf-pending', wAll.filter(v => !hasVitals(v)).length); set('dq-vf-done', wAll.filter(hasVitals).length);
+  document.querySelectorAll('#dq-vf button').forEach(b => { const on = b.dataset.vf === dqVitalsFilter; b.style.background = on ? 'white' : 'transparent'; b.style.color = on ? 'var(--gray-900)' : 'white'; });
+  const w = wAll.filter(v => !dqVitalsFilter || (dqVitalsFilter === 'done') === hasVitals(v));
+  const c = C.filter(v => matcher(tc)(v.patient_name, v.patient_no, v.visit_no, v.doctor_name, v.department_name, v.company_name, v.phone));
+  // Completed already searched by the server for this term: keep its hits (it also matches phone, reason...)
+  const d = td && dqDoneQ === td ? D : D.filter(v => matcher(td)(v.patient_name, v.patient_no, v.visit_no, v.doctor_name, v.diagnosis, v.department_name, v.patient_phone, v.chief_complaint));
+  const l = L.filter(r => matcher(tl)(r.v.patient_name, r.v.patient_no, r.v.visit_no, r.v.tests, r.v.department_name));
+  dqBoardShown = {w, c, d, l};
+  set('dq-col-waiting-n', w.length); set('dq-col-consult-n', c.length); set('dq-col-done-n', d.length); set('dq-col-lab-n', l.length);
+  // tab counts = what each list shows
+  set('dq-tab-waiting-count', w.length); set('dq-tab-consult-count', c.length); set('dq-tab-completed-count', d.length); set('dq-tab-lab-count', l.length);
+
+  // the four lists one under the other, every row (scroll down for more)
+  document.getElementById('dq-lab-closed-link').style.display = 'block';
+  const max = Infinity;
+
+  const q = s => dqEsc(s || '').replace(/'/g, "\\'");
+  const empty = (msg, term) => `<tr><td colspan="5" style="padding:34px;text-align:center;color:var(--gray-400);">${term ? 'No patient matches.' : msg}</td></tr>`;
+  const no = i => `<td style="color:var(--gray-700);">${i+1}</td>`;
+  const name = v => `<td style="font-weight:600;color:var(--gray-900);">${dqEsc(v.patient_name || 'Unknown')}</td>`;
+
+  const vitalsTag = v => hasVitals(v)
+    ? '<div><span class="pb-tag" style="background:#d1fae5;color:#065f46;font-size:11px;padding:2px 8px;margin-top:3px;"><i class="fas fa-heartbeat"></i> Vitals done</span></div>'
+    : '<div><span class="pb-tag" style="background:#fef3c7;color:#92400e;font-size:11px;padding:2px 8px;margin-top:3px;"><i class="fas fa-hourglass-half"></i> Vitals pending</span></div>';
+  tbW.innerHTML = w.length ? w.slice(0, max).map((v, i) => `<tr style="${hasVitals(v) ? '' : 'background:#fffbeb;'}">${no(i)}<td style="font-weight:600;color:var(--gray-900);">${dqEsc(v.patient_name || 'Unknown')}${vitalsTag(v)}</td>
+      <td class="vno">${dqEsc(v.visit_no || '')}</td>
+      <td style="color:var(--gray-700);">${dqEsc(v.chief_complaint || v.department_name || '—')}</td>
+      <td style="text-align:center;"><button class="pb-act" style="background:var(--primary-color);color:white;" onclick="dqStartConsult(${v.id},${v.patient_id},${v.department_id||0})"><i class="fas fa-stethoscope"></i> Consult</button></td>
+    </tr>`).join('') : (wAll.length && dqVitalsFilter) // patients there, but hidden by the Vitals pending / done filter (remembered in this browser)
+      ? `<tr><td colspan="5" style="padding:34px;text-align:center;color:#92400e;background:#fffbeb;"><i class="fas fa-filter"></i> ${wAll.length} waiting patient${wAll.length>1?'s are':' is'} hidden by the <strong>${dqVitalsFilter==='done'?'Vitals done':'Vitals pending'}</strong> filter. <button type="button" onclick="dqSetVitalsFilter('')" style="margin-left:8px;padding:4px 12px;border:none;border-radius:6px;background:#2563eb;color:white;font-weight:600;cursor:pointer;">Show all</button></td></tr>`
+      : empty(isToday ? 'No patients waiting. All clear!' : 'No patient ' + period + ' is waiting.', tw);
+
+  tbC.innerHTML = c.length ? c.slice(0, max).map((v, i) => {
+    const cur = (dqBoardData.current && +v.id === +dqBoardData.current.id) || v.consultation_status === 'now_serving';
+    const url = dqConsultUrl(v.id, v.patient_id, v.department_id || 0);
+    return `<tr style="${cur ? 'background:#f0fdf4;' : ''}">${no(i)}${name(v)}
+      <td><a class="vno" href="${url}" title="Continue consultation">${dqEsc(v.visit_no || '')}</a></td>
+      <td style="color:var(--gray-700);">${dqEsc(v.doctor_name || '—')}</td>
+      <td style="text-align:center;white-space:nowrap;">
+        <button class="pb-act" style="background:#6b21a8;color:white;margin-right:4px;" title="View details" onclick="dqOpenDetails(${v.id},${v.patient_id},'${q(v.visit_no)}','${q(v.patient_name)}','${q(v.queue_no)}',${v.department_id||0})"><i class="fas fa-eye"></i></button>
+        <button class="pb-act" style="background:#16a34a;color:white;" title="Continue the consultation (services not finished yet)" onclick="window.location.href='${url}'"><i class="fas fa-clipboard-list"></i> Continue</button>${window.DSW ? DSW.btn(v.id, 'dqLoad') : ''}</td>
+    </tr>`;
+  }).join('') : empty(isToday ? 'No patient in consultation.' : 'No patient ' + period + ' is in consultation.', tc);
+
+  // one row per completed consultation, newest first (server: done_flat) — a patient who came several times has a row per visit
+  document.getElementById('dq-board-tbody-d').innerHTML = d.length ? d.slice(0, max).map((v, i) => {
+    const vid = v.visit_id || v.id;
+    const at = v.done_at ? new Date(String(v.done_at).replace(' ','T')).toLocaleString('en-GB', {day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit'}).replace(',', '') : '—';
+    // Close Visit (Visit Closure rules) while the visit is open; Reopen = reopen the consultation, or for a closed
+    // visit reopen it / request it (Approvals > Visit Requests), the same buttons as the Completed history list
+    const actions = v.closed_at
+      ? `<span class="pb-tag" style="background:#f3f4f6;color:#6b7280;" title="Visit closed ${dqEsc(v.closed_at)}"><i class="fas fa-lock"></i> Closed</span> ${dqReopenVisitBtn(v, vid)}`
+      : (DQ_CAN_CLOSE ? (parseInt(v.unpaid_count) > 0
+          // not paid yet: the button stays disabled until every invoice of the visit is paid
+          ? `<button class="pb-act" disabled style="background:#e5e7eb;color:#9ca3af;cursor:not-allowed;" title="Waiting for payment: ${parseInt(v.unpaid_count)} invoice(s) not paid. The visit can be closed once the patient has paid."><i class="fas fa-lock"></i> Close Visit</button> `
+          : `<button class="pb-act" style="background:#16a34a;color:white;" onclick="dqCloseVisit(${vid},'${q(v.visit_no)}','${q(v.patient_name)}')" title="Close the visit: nothing more can be added"><i class="fas fa-check"></i> Close Visit</button> `) : '')
+        + dqReopenConsultBtn(vid, v.patient_id, v.patient_name, v.department_id, true);
+    return `<tr>${no(i)}${name(v)}
+      <td class="vno">${dqEsc(v.visit_no || '')}</td>
+      <td style="color:var(--gray-700);white-space:nowrap;">${dqEsc(at)}</td>
+      <td style="text-align:center;white-space:nowrap;"><button class="pb-act" style="background:var(--gray-100);color:var(--gray-800);" onclick="dqOpenDetails(${vid},${v.patient_id},'${q(v.visit_no)}','${q(v.patient_name)}','',${v.department_id||0})"><i class="fas fa-eye"></i> View</button> ${actions}${window.DSW ? DSW.btn(vid, 'dqLoad') : ''}</td>
+    </tr>`;
+  }).join('') : empty(isToday ? 'No visit completed today.' : isRange ? 'No visit completed in this period.' : 'No visit completed on this day.', td);
+
+  document.getElementById('dq-board-tbody-l').innerHTML = l.length ? l.slice(0, max).map((r, i) => {
+    const v = r.v;
+    const open = r.ready ? `consultation.php?visit_id=${v.id}&patient_id=${v.patient_id}` : `consultation.php?visit_id=${v.id}&patient_id=${v.patient_id}&department_id=${v.department_id||0}`;
+    return `<tr>${no(i)}${name(v)}
+      <td title="${dqEsc(v.tests || '')}" style="color:var(--gray-700);max-width:220px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${dqEsc(v.tests || '—')}</td>
+      <td>${r.ready ? `<span class="pb-tag" style="background:#dcfce7;color:#15803d;">${parseInt(v.result_count)} ready</span>` : `<span class="pb-tag" style="background:#fef3c7;color:#92400e;">${parseInt(v.pending_count)} pending</span>`}</td>
+      <td style="text-align:center;"><button class="pb-tag" style="cursor:pointer;background:white;${r.ready ? 'border:1px solid #93c5fd;color:#1d4ed8;' : 'border:1px solid var(--gray-200);color:var(--gray-500);'}" onclick="window.location.href='${open}'" title="Open the consultation">${r.ready ? 'Available' : 'Pending'}</button></td>
+    </tr>`;
+  }).join('') : empty('No lab results.', tl);
+
+  dqMarkTabs();
+}
+
+// "Close Visit" (Completed card): the Visit Closure rules (unpaid bill, patient in a bed, unfinished orders) are checked by the server
+async function dqCloseVisit(id, visitNo, patientName, confirmPending){
+  if(!confirmPending && !confirm('Close visit ' + visitNo + ' for ' + patientName + '?\n\nThe visit is locked: nobody can add or change anything in it. Only an administrator can reopen it.')) return;
+  try{
+    const r = await fetch(wfAPI + 'closure_close', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({visit_id:id, confirm_pending:!!confirmPending})});
+    const j = await r.json();
+    if(!j.success){
+      if(j.code === 'confirm_pending'){ if(confirm(j.message)) dqCloseVisit(id, visitNo, patientName, true); return; }
+      alert(j.message || 'Could not close the visit'); return;
+    }
+    dqLoad();
+  }catch(e){ alert('Error: ' + e.message); }
+}
+
+
+// Excel: the four lists as shown (search applied), one sheet each
+function dqBoardExcel(){
+  const s = dqBoardShown;
+  if(!s.w.length && !s.c.length && !s.d.length && !s.l.length) return alert('Nothing to export.');
+  const pay = v => (v.payment_type === 'insurance' || v.payment_type === 'mixed') && v.company_name ? v.company_name + ' (' + (v.copayment_percentage ?? 15) + '% Copay)' : (v.payment_type ? 'Self-Pay' : '');
+  const sheet = (head, rows) => XLSX.utils.aoa_to_sheet([head].concat(rows.map(r => r.map(x => x ?? ''))));
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, sheet(['#','Patient','Patient No','Visit No','Reason','Payment','Department','Vitals'],
+    s.w.map((v,i) => [i+1, v.patient_name, v.patient_no, v.visit_no, v.chief_complaint, pay(v), v.department_name, parseInt(v.vitals_count) ? 'Recorded' : 'None'])), 'Waiting');
+  XLSX.utils.book_append_sheet(wb, sheet(['#','Patient','Patient No','Visit No','With','Payment','Department'],
+    s.c.map((v,i) => [i+1, v.patient_name, v.patient_no, v.visit_no, v.doctor_name, pay(v), v.department_name])), 'In Consultation');
+  XLSX.utils.book_append_sheet(wb, sheet(['#','Patient','Patient No','Visit No','Completed At','Doctor','Diagnosis','Department'],
+    s.d.map((v,i) => [i+1, v.patient_name, v.patient_no, v.visit_no, v.done_at, v.doctor_name, v.diagnosis, v.department_name])), 'Completed');
+  XLSX.utils.book_append_sheet(wb, sheet(['#','Patient','Patient No','Visit No','Tests','Result','Status'],
+    s.l.map((r,i) => [i+1, r.v.patient_name, r.v.patient_no, r.v.visit_no, r.v.tests, r.ready ? r.v.result_count + ' ready' : r.v.pending_count + ' pending', r.ready ? 'Available' : 'Pending'])), 'Lab Results');
+  XLSX.writeFile(wb, 'patient_board_' + dqDayShown() + (dqDayToShown() !== dqDayShown() ? '_to_' + dqDayToShown() : '') + '.xlsx');
 }
 
 async function dqLoadLabPending(){
@@ -2298,6 +2661,7 @@ async function dqLoadLabPending(){
     const j = await (await fetch(visitsAPI+'&action=lab_pending&department_id='+((deptAll && (window._isAdminUser || !ownDeptId))?'all':(ownDeptId||deptId)))).json();
     const list = j.success ? (j.data||[]) : [];
     document.getElementById('dq-tab-labpending-count').textContent = list.length;
+    dqBoardData.lab = list; dqRenderBoard();
     if(!list.length){
       tb.innerHTML = '<tr><td colspan="7" style="padding:60px;text-align:center;color:var(--gray-400);"><i class="fas fa-check-circle" style="font-size:36px;display:block;margin-bottom:8px;color:var(--success-color);"></i>No pending lab results.</td></tr>';
       return;
@@ -2321,7 +2685,10 @@ async function dqLoadResults(){
   try{
     const j = await (await fetch(visitsAPI+'&action=lab_results&state='+(document.getElementById('dq-results-state')?.value||'open')+'&department_id='+((deptAll && (window._isAdminUser || !ownDeptId))?'all':(ownDeptId||deptId)))).json();
     const list = j.success ? (j.data||[]) : [];
-    if(!document.getElementById('dq-results-state') || document.getElementById('dq-results-state').value==='open') document.getElementById('dq-tab-results-count').textContent = list.length;
+    if(!document.getElementById('dq-results-state') || document.getElementById('dq-results-state').value==='open'){
+      document.getElementById('dq-tab-results-count').textContent = list.length;
+      dqBoardData.res = list; dqRenderBoard(); // the board shows results of open visits only
+    }
     if(!list.length){
       tb.innerHTML = '<tr><td colspan="8" style="padding:60px;text-align:center;color:var(--gray-400);">No results found.</td></tr>';
       return;
@@ -2340,29 +2707,45 @@ async function dqLoadResults(){
   }catch(e){ tb.innerHTML = '<tr><td colspan="7" style="padding:40px;text-align:center;color:var(--gray-400);">Failed to load.</td></tr>'; }
 }
 
+// queue message (error, no department) in the hidden waiting list and on the Patient Board
+function dqQueueMsg(h){
+  document.getElementById('dq-tbody').innerHTML = h;
+  const w = document.getElementById('dq-board-tbody-w'); if(w) w.innerHTML = h.replace('colspan="7"', 'colspan="5"');
+  const b = document.getElementById('dq-board-tbody'); if(b) b.innerHTML = h.replace('colspan="7"', 'colspan="5"');
+}
 async function dqLoad(){
   dqLoadLabPending();
   dqLoadResults();
   if(!deptId && !deptAll) {
-    document.getElementById('dq-tbody').innerHTML = '<tr><td colspan="7" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-exclamation-triangle" style="font-size:36px;display:block;margin-bottom:8px;"></i>No department assigned.</td></tr>';
+    dqQueueMsg('<tr><td colspan="7" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-exclamation-triangle" style="font-size:36px;display:block;margin-bottom:8px;"></i>No department assigned. Ask an administrator to assign your department.</td></tr>');
     return;
   }
   try{
     // Build URL with date range params
-    let queueUrl = visitsAPI+'&action=department_queue&department_id='+(deptAll?'all':deptId);
+    let queueUrl = visitsAPI+'&action=department_queue&department_id='+(deptAll?'all':deptId)+'&consult_queue=1';   // no Minor Surgery / Nursing patients here
     const wDateFrom = document.getElementById('dq-waiting-date-from')?.value || '';
     const wDateTo = document.getElementById('dq-waiting-date-to')?.value || '';
     if(wDateFrom) queueUrl += '&date_from='+wDateFrom;
     if(wDateTo) queueUrl += '&date_to='+wDateTo;
+    // the Completed card's search goes to the server, over ALL dates (done_q), not only the day
+    const boardQ = (document.getElementById('dq-s-d')?.value || '').trim();
+    if(boardQ) queueUrl += '&done_q='+encodeURIComponent(boardQ);
+    else if(wDateFrom !== wDateTo) queueUrl += '&done_per=all';   // a period: every completed patient, not only the newest 300
+    queueUrl += '&done_flat=1';   // Completed card: every time a patient came is its own row, newest first
     const r=await fetch(queueUrl);
     const j=await r.json();
-    if(!j.success){ document.getElementById('dq-tbody').innerHTML = '<tr><td colspan="7" style="padding:40px;text-align:center;color:var(--gray-400);">Error: '+dqEsc(j.message)+'</td></tr>'; return; }
+    if(wDateFrom !== (document.getElementById('dq-waiting-date-from')?.value || '') || wDateTo !== (document.getElementById('dq-waiting-date-to')?.value || '')) return;   // another day / period was chosen meanwhile: its own answer fills the lists
+    dqDoneQ = boardQ.toLowerCase();
+    if(!j.success){ dqQueueMsg('<tr><td colspan="7" style="padding:40px;text-align:center;color:var(--gray-400);">Error: '+dqEsc(j.message)+'</td></tr>'); return; }
     const {waiting, in_consultation, done, current_serving, stats} = j.data;
     [].concat(waiting||[], in_consultation||[]).forEach(v => { if(v.department_id) dqVisitDept[v.id+':'+v.department_id] = parseInt(v.department_id); });
 
     document.getElementById('dq-waiting').textContent = stats?.waiting || 0;
     document.getElementById('dq-consulting').textContent = stats?.in_consultation || 0;
     dqDoneToday = done || [];
+    if(!DQ_CAN_REOPEN && dqDoneToday.length){ // visits / consultations I already asked to reopen (Completed card)
+      try{ const rq = await (await fetch(wfAPI+'reopen_requests')).json(); dqMyReopenReq = dqReqMap(rq.success ? rq.data : []); }catch(e){}
+    }
     document.getElementById('dq-current').textContent = current_serving ? ('#'+current_serving.queue_no) : '—';
 
     // Update tab counts
@@ -2441,7 +2824,9 @@ async function dqLoad(){
     }
     dqFillDeptSelects();
     dqFilterTab('consulting');
-  } catch(e){ document.getElementById('dq-tbody').innerHTML = '<tr><td colspan="7" style="padding:40px;text-align:center;color:var(--gray-400);">Error: '+e.message+'</td></tr>'; }
+    dqBoardData.waiting = waitingList; dqBoardData.consult = consultList; dqBoardData.current = current_serving || null;
+    dqRenderBoard();
+  } catch(e){ dqQueueMsg('<tr><td colspan="7" style="padding:40px;text-align:center;color:var(--gray-400);">Error: '+e.message+'</td></tr>'); }
 }
 
 async function dqCallNext(){
@@ -2649,7 +3034,7 @@ let rxMedications = [];
 
 async function rxLoadMedications(){
   try{
-    const r = await fetch(getAPIPath(window.location.origin + _deptBase + '/api.php?endpoint=pharmacy/items&is_medication=1&limit=500'));
+    const r = await fetch(getAPIPath(window.location.origin + _deptBase + '/api.php?endpoint=pharmacy/items&priced=1&is_medication=1&limit=500'));
     const j = await r.json();
     if(j.success && j.data) rxMedications = j.data;
   } catch(e){ console.error('Failed to load medications:', e); }
@@ -3182,17 +3567,47 @@ async function mfSaveForm(){
 // ============================================================
 // 15. LOAD PREVIOUSLY FILLED FORM DATA
 // ============================================================
+// Forms other people filled on this visit: read-only, with their name. Only their author can change them.
+function mfShowOthersForms(list){
+  let box = document.getElementById('mf-others');
+  if(!box){
+    box = document.createElement('div');
+    box.id = 'mf-others';
+    const fields = document.getElementById('mf-form-fields');
+    fields.parentNode.insertBefore(box, fields);
+  }
+  const label = k => String(k).replace(/_/g,' ').replace(/^./, c => c.toUpperCase());
+  const val = v => Array.isArray(v) ? v.join(', ') : (v === true ? 'Yes' : v === false ? 'No' : String(v ?? ''));
+  box.innerHTML = list.length ? list.map(f => {
+    let d = f.form_data; if(typeof d === 'string'){ try{ d = JSON.parse(d); }catch(e){ d = {}; } }
+    const rows = Object.entries(d || {}).filter(([k,v]) => val(v).trim() !== '');
+    const who = ((f.filled_by_first||'')+' '+(f.filled_by_last||'')).trim() || 'another user';
+    return `<div style="background:#f9fafb;border:1px solid var(--gray-200);border-radius:6px;padding:10px 12px;margin-bottom:10px;font-size:12px;">
+      <div style="font-weight:600;color:var(--gray-700);margin-bottom:6px;"><i class="fas fa-lock" style="color:var(--gray-400);"></i> ${dqEsc(f.template_name||'Form')} — filled by ${dqEsc(who)} <span style="font-weight:400;color:var(--gray-500);">(read-only)</span></div>
+      ${rows.length ? rows.map(([k,v]) => `<div><span style="color:var(--gray-500);">${dqEsc(label(k))}:</span> ${dqEsc(val(v))}</div>`).join('') : '<div style="color:var(--gray-400);">No answers.</div>'}
+    </div>`;
+  }).join('') + '<div style="font-size:12px;color:#1e40af;margin-bottom:10px;"><i class="fas fa-plus-circle"></i> What you fill below is saved as your own form.</div>' : '';
+}
+
 async function mfLoadPreviousFormData(){
   if(!dqCurrentVisitId) return;
   
   try{
     const r = await fetch(getAPIPath(window.location.origin + _deptBase + '/api.php?endpoint=departments/department-forms&action=submitted&visit_id='+dqCurrentVisitId));
     const j = await r.json();
-    
-    if(j.success && j.data && j.data.length > 0){
-      // Get the first submitted form for this visit
-      const submittedForm = j.data[0];
-      
+
+    // Forms filled by others are theirs: shown read-only; what this user fills is saved as their own form ("Add new")
+    const all = (j.success && j.data) ? j.data : [];
+    const mine = all.find(f => +f.filled_by === +loggedUserId);
+    mfShowOthersForms(all.filter(f => f !== mine));
+    if(!mine && all.length){
+      document.getElementById('mf-form-select').value = all[0].template_id;
+      await mfLoadFormFields();
+      return;
+    }
+    if(mine){
+      const submittedForm = mine;
+
       // Pre-select the form
       document.getElementById('mf-form-select').value = submittedForm.template_id;
       
@@ -3244,7 +3659,7 @@ async function mfLoadPreviousFormData(){
         const notice = document.createElement('div');
         notice.className = 'form-submitted-notice';
         notice.style.cssText = 'background:#dbeafe;border-left:4px solid #2563eb;padding:10px;border-radius:4px;margin-bottom:12px;font-size:12px;color:#1e40af;';
-        notice.innerHTML = '<i class="fas fa-info-circle"></i> Form previously filled on this visit. Showing saved data.';
+        notice.innerHTML = '<i class="fas fa-info-circle"></i> Your form for this visit. Showing your saved data.';
         fieldsDiv.parentNode.insertBefore(notice, fieldsDiv);
       }
     }

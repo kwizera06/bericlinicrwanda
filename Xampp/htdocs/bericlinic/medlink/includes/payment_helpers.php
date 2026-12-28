@@ -58,8 +58,9 @@ function updateInvoiceBalance(PDO $pdo, int $invoiceId): void {
 
     // Get invoice details and resolved copayment percentage
     $invStmt = $pdo->prepare("
-        SELECT i.total,
+        SELECT i.total, i.status,
                COALESCE(
+                   " . rateSql('i.visit_id', 'i.insurance_id', 'i.patient_id') . ",
                    (SELECT ip.copayment_percentage FROM patient_insurance pi JOIN insurance_packages ip ON ip.id = pi.package_id WHERE pi.patient_id = p.id AND (pi.id = i.insurance_id OR pi.id = v.insurance_id OR pi.company_id = i.insurance_id OR pi.company_id = v.insurance_id) ORDER BY pi.is_primary DESC LIMIT 1),
                    (SELECT ip.copayment_percentage FROM patient_insurance pi JOIN insurance_packages ip ON ip.id = pi.package_id WHERE pi.patient_id = p.id AND pi.is_primary = 1 LIMIT 1),
                    100
@@ -75,11 +76,11 @@ function updateInvoiceBalance(PDO $pdo, int $invoiceId): void {
     $total = (float)$inv['total'];
     $copayPct = (float)$inv['copayment_percentage'];
 
-    $patientDue = fin_split($total, $copayPct)['patient'];
+    $patientDue = beri_patient_due($pdo, $invoiceId, fin_split($total, $copayPct)['patient']);
     // balance stays >= 0; a surplus is never lost: paid_amount keeps the full total and paid - patient due is the overpayment
     $balance = max(0, $patientDue - $totalPaid);
     if ($balance <= 1.05 && $totalPaid > 0) $balance = 0; // rounding tolerance, same as billing.php
-    $status = $balance <= 0 && $total > 0 ? 'paid' : ($totalPaid > 0 ? 'partial' : 'issued');
+    $status = inv_keep_paid($pdo, $invoiceId, $inv['status'], $balance, $balance <= 0 && $total > 0 ? 'paid' : ($totalPaid > 0 ? 'partial' : 'issued'));
 
     $pmStmt = $pdo->prepare("SELECT payment_method FROM payment_records WHERE invoice_id = ? AND status = 'completed' ORDER BY id DESC LIMIT 1");
     $pmStmt->execute([$invoiceId]);

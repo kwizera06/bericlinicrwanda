@@ -7,6 +7,8 @@ require_once __DIR__ . '/../../includes/lab_rules.php';
 lab_ensure_schema($pdo);
 require_once __DIR__ . '/../../includes/activity_log.php';
 require_once __DIR__ . '/../../includes/record_lock.php';
+require_once __DIR__ . '/../../includes/consult_events.php';
+require_once __DIR__ . '/../../includes/clinical_guard.php'; // closed visits: a result already entered changes only with an approved correction
 if (!$pdo->inTransaction()) record_lock_schema($pdo);
 
 function jsonResponse($d, $s = 200) { http_response_code($s); echo json_encode($d); exit(); }
@@ -23,6 +25,30 @@ try {
 // GET
 // ============================================================
 if ($method === 'GET') {
+
+    // GET ?action=params_bulk&names=["GLUCOSE",...] — parameters of several exams in one request (Test Requests lines)
+    if ($action === 'params_bulk') {
+        $names = json_decode($_GET['names'] ?? '[]', true);
+        $out = [];
+        $exact = $pdo->prepare("SELECT id FROM service_catalog WHERE LOWER(TRIM(procedure_name)) = ? ORDER BY id LIMIT 1");
+        $like  = $pdo->prepare("SELECT id FROM service_catalog WHERE procedure_name LIKE ? ORDER BY id LIMIT 1");
+        $par   = $pdo->prepare("SELECT * FROM lab_test_parameters WHERE service_id = ? ORDER BY sort_order, id");
+        foreach (array_slice(is_array($names) ? $names : [], 0, 300) as $n) {
+            $k = mb_strtolower(trim((string)$n)); if ($k === '' || isset($out[$k])) continue;
+            $exact->execute([$k]); $sid = $exact->fetchColumn();
+            if (!$sid) { $like->execute(['%' . trim((string)$n) . '%']); $sid = $like->fetchColumn(); }
+            $rows = [];
+            if ($sid) { $par->execute([$sid]); $rows = $par->fetchAll(PDO::FETCH_ASSOC); }
+            $out[$k] = $rows;
+        }
+        success($out);
+    }
+    // GET ?action=value_memory — words typed before, per exam + parameter (suggestions on the Test Requests lines)
+    if ($action === 'value_memory') {
+        lab_memory_schema($pdo);
+        $rows = $pdo->query("SELECT test_key, param_key, value FROM lab_value_memory ORDER BY uses DESC, last_used DESC LIMIT 5000")->fetchAll(PDO::FETCH_ASSOC);
+        success($rows);
+    }
 
     // GET ?action=activity_log — fetch activity log for lab module
     if ($action === 'activity_log') {
@@ -60,7 +86,7 @@ if ($method === 'GET') {
         $offset   = ($page - 1) * $limit;
 
         $where  = [
-            "mo.order_type = 'lab'",
+            "mo.order_type = 'lab'", "p.id IS NOT NULL AND (mo.visit_id IS NULL OR v.status <> 'cancelled')",
             "mo.ordered_at >= ? AND mo.ordered_at < DATE_ADD(?, INTERVAL 1 DAY)"
         ];
         $params = [$dateFrom, $dateTo];
@@ -74,7 +100,7 @@ if ($method === 'GET') {
         }
 
         $ws  = 'WHERE ' . implode(' AND ', $where);
-        $cnt = $pdo->prepare("SELECT COUNT(*) FROM medical_orders mo LEFT JOIN patients p ON p.id=mo.patient_id $ws");
+        $cnt = $pdo->prepare("SELECT COUNT(*) FROM medical_orders mo LEFT JOIN patients p ON p.id=mo.patient_id LEFT JOIN visits v ON v.id=mo.visit_id $ws");
         $cnt->execute($params);
         $total = (int)$cnt->fetchColumn();
 
@@ -164,7 +190,52 @@ if ($method === 'GET') {
             WHERE mo.order_type = 'lab' AND mo.ordered_at >= ? AND mo.ordered_at < DATE_ADD(?, INTERVAL 1 DAY)
             GROUP BY label ORDER BY " . ($group === 'test' ? 'total DESC, label' : 'label'));
         $st->execute([$from, $to]);
-        success($st->fetchAll());
+        $rows = $st->fetchAll();
+        if ($group === 'test') {   // what came out: Positive / Negative, or how many were outside the normal range
+            $rs = $pdo->prepare("SELECT description, result FROM medical_orders WHERE order_type = 'lab' AND status = 'completed' AND result <> ''
+                AND ordered_at >= ? AND ordered_at < DATE_ADD(?, INTERVAL 1 DAY)");
+            $rs->execute([$from, $to]);
+            $by = [];
+            foreach ($rs->fetchAll() as $r) $by[mb_strtolower(trim($r['description']))][] = $r['result'];
+            foreach ($rows as &$r) $r['outcome'] = lab_outcome_summary($by[mb_strtolower(trim((string)$r['label']))] ?? [], (string)$r['label']);
+            unset($r);
+        }
+        // Patients by age on the day of the order and sex; a patient counts once per row, cancelled / no-sample orders are left out
+        $ps = $pdo->prepare("SELECT label, gender, CASE WHEN age IS NULL OR age < 0 THEN '' WHEN age <= 4 THEN 'a1' WHEN age <= 15 THEN 'a2' ELSE 'a3' END AS band, COUNT(*) AS n
+            FROM (SELECT $expr AS label, mo.patient_id, MIN(p.gender) AS gender, TIMESTAMPDIFF(YEAR, MIN(p.date_of_birth), MIN(mo.ordered_at)) AS age
+                FROM medical_orders mo LEFT JOIN patients p ON p.id = mo.patient_id
+                WHERE mo.order_type = 'lab' AND mo.status NOT IN ('cancelled','no_sample') AND mo.ordered_at >= ? AND mo.ordered_at < DATE_ADD(?, INTERVAL 1 DAY)
+                GROUP BY label, mo.patient_id) x GROUP BY label, gender, band");
+        $ps->execute([$from, $to]);
+        $pat = []; $key = fn($l) => mb_strtolower(trim((string)$l));
+        foreach ($ps->fetchAll() as $x) {
+            $sex = ['male' => 'm', 'female' => 'f'][$x['gender']] ?? '';
+            $c = $x['band'] !== '' && $sex !== '' ? $x['band'] . $sex : 'unknown';
+            $k = $key($x['label']);
+            $pat[$k][$c] = ($pat[$k][$c] ?? 0) + (int)$x['n'];
+        }
+        foreach ($rows as &$r) $r['patients'] = ($pat[$key($r['label'])] ?? []) + ['a1m' => 0, 'a1f' => 0, 'a2m' => 0, 'a2f' => 0, 'a3m' => 0, 'a3f' => 0, 'unknown' => 0];
+        unset($r);
+        success($rows);
+    }
+
+    // GET ?action=results_report&date_from&date_to[&test=] — every completed examination of the period with all its parameters and results
+    if ($action === 'results_report') {
+        $test = trim((string)($_GET['test'] ?? ''));
+        $st = $pdo->prepare("SELECT mo.id, mo.description AS test, mo.result, mo.ordered_at, mo.completed_at, v.visit_no, p.patient_no, p.gender, p.date_of_birth,
+                TIMESTAMPDIFF(YEAR, p.date_of_birth, mo.ordered_at) AS age_at_order,
+                CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
+                COALESCE(CONCAT(u.first_name, ' ', u.last_name), u.username) AS ordered_by_name,
+                COALESCE(CONCAT(cb.first_name, ' ', cb.last_name), cb.username) AS completed_by_name
+            FROM medical_orders mo LEFT JOIN patients p ON p.id = mo.patient_id LEFT JOIN visits v ON v.id = mo.visit_id
+            LEFT JOIN users u ON u.id = mo.ordered_by LEFT JOIN users cb ON cb.id = mo.completed_by
+            WHERE mo.order_type = 'lab' AND mo.status = 'completed' AND mo.ordered_at >= ? AND mo.ordered_at < DATE_ADD(?, INTERVAL 1 DAY)"
+            . ($test !== '' ? ' AND mo.description = ?' : '') . " ORDER BY mo.ordered_at DESC, mo.id DESC");
+        $st->execute(array_merge([$_GET['date_from'] ?? date('Y-m-01'), $_GET['date_to'] ?? date('Y-m-d')], $test !== '' ? [$test] : []));
+        $rows = $st->fetchAll();
+        foreach ($rows as &$r) { $r['results'] = lab_result_rows((string)$r['result'], (string)$r['test']); $r['outcome'] = lab_exam_outcome($r['results'], (string)$r['test']); unset($r['result']); }
+        unset($r);
+        success($rows);
     }
 
     // GET ?action=test_usage&date_from&date_to[&test=] — all lab test names + (if test given) each order's date/time in period
@@ -231,7 +302,7 @@ if ($method === 'POST') {
         if (!$patientId) error('patient_id is required', 422);
         if (!$testName)  error('Test name is required', 422);
 
-        $labSpecialities = ['Bacteriology','BIOCHEMISTRY','Hematology','Immuno-Serology','SEROLOGY','Parasitology','Molecular','Anatomical Pathology','Blood Transfusion'];
+        $labSpecialities = ['Bacteriology','BIOCHEMISTRY','Hematology','Immuno-Serology','SEROLOGY','Parasitology','Molecular','Anatomical Pathology','Blood Transfusion','Laboratory'];
         $chkStmt = $pdo->prepare("SELECT speciality FROM service_catalog WHERE LOWER(TRIM(procedure_name)) = LOWER(TRIM(?)) LIMIT 1");
         $chkStmt->execute([$testName]);
         $spec = $chkStmt->fetchColumn();
@@ -294,7 +365,7 @@ if ($method === 'POST') {
         success(['id' => $orderId], 'Sample marked as collected');
     }
 
-    // POST ?action=submit_all — body {orders:[{order_id, result}]}: each order is validated like a single submit and saved in its own transaction;
+    // POST ?action=submit_all — body {orders:[{order_id, result, sample_collected}]}: each order is validated like a single submit and saved in its own transaction;
     // one order failing never blocks the others. Returns [{order_id, success, message}].
     if ($action === 'submit_all') {
         $orders = is_array($input['orders'] ?? null) ? $input['orders'] : [];
@@ -306,11 +377,17 @@ if ($method === 'POST') {
             $result  = trim((string)($o['result'] ?? ''));
             try {
                 if (!$orderId) throw new RuntimeException('order_id required');
-                if ($result === '') throw new RuntimeException('Result text required');
-                lab_result_guard($pdo, $orderId, 'completed', false);
+                if ($result === '' || lab_is_placeholder($result)) throw new RuntimeException('No result was filled in');
+                $cur = $pdo->prepare("SELECT status FROM medical_orders WHERE id = ? AND order_type = 'lab'");
+                $cur->execute([$orderId]);
+                if ($cur->fetchColumn() === 'completed') throw new RuntimeException('A result was already saved for this test. Open the patient to see or edit it.');
+                lab_result_guard($pdo, $orderId, 'completed', !empty($o['sample_collected']));
+                $cgR = cg_result_guard($pdo, $orderId);
                 $pdo->beginTransaction();
-                $pdo->prepare("UPDATE medical_orders SET result = ?, status = 'completed', completed_at = NOW(), completed_by = ? WHERE id = ?")
-                    ->execute([$result, $_SESSION['user_id'] ?? null, $orderId]);
+                $pdo->prepare("UPDATE medical_orders SET result = ?, status = 'completed', completed_at = NOW(), completed_by = ?,
+                        collected_at = COALESCE(NULLIF(collected_at,''), NOW()), collected_by = COALESCE(NULLIF(collected_by,''), ?) WHERE id = ?")
+                    ->execute([$result, $_SESSION['user_id'] ?? null, $_SESSION['user_id'] ?? null, $orderId]);
+                cg_result_done($pdo, $cgR, $orderId, $result);
                 $info = $pdo->prepare("SELECT mo.description, mo.visit_id, mo.patient_id, CONCAT(p.first_name,' ',p.last_name) AS patient_name FROM medical_orders mo LEFT JOIN patients p ON p.id = mo.patient_id WHERE mo.id = ?");
                 $info->execute([$orderId]);
                 $i = $info->fetch();
@@ -330,6 +407,8 @@ if ($method === 'POST') {
                     }
                 }
                 $pdo->commit();
+                if (!empty($i['visit_id'])) consult_event($pdo, (int)$i['visit_id'], 'Lab result entered', $i['description'] ?? 'Order #' . $orderId);
+                lab_remember_values($pdo, $orderId);
                 $res[] = ['order_id' => $orderId, 'success' => true, 'message' => 'Saved'];
             } catch (Throwable $e) {
                 if ($pdo->inTransaction()) $pdo->rollBack();
@@ -355,8 +434,12 @@ if ($method === 'POST') {
         $order = $chk->fetch();
         if (!$order) error('Lab order not found', 404);
 
+        $cgR = cg_result_guard($pdo, $orderId);
+        $labBefore = $pdo->prepare("SELECT result FROM medical_orders WHERE id = ?"); $labBefore->execute([$orderId]); $labBefore = (string)$labBefore->fetchColumn();
         $pdo->prepare("UPDATE medical_orders SET result=?, status=?, completed_at=NOW(), completed_by=? WHERE id=?")
             ->execute([$result, $status, $_SESSION['user_id'] ?? null, $orderId]);
+        cg_result_done($pdo, $cgR, $orderId, $result);
+        lab_edit_done($pdo, $orderId, $labBefore, $result); // approved edit of a result already sent: logged, request used up
 
         log_activity($pdo, 'UPDATE', 'lab',
             'Lab result entered: "' . $order['description'] . '" for ' . $order['first_name'] . ' ' . $order['last_name'] .
@@ -548,6 +631,7 @@ if ($method === 'PUT') {
     $chk->execute([$id]);
     $order = $chk->fetch();
     if (!$order) error('Lab order not found', 404);
+    cg_boot($pdo); cg_guard($pdo, 'order_item_lab', (int)$id); // only the one who ordered it may change it (results go through enter_result)
     if (record_is_locked($pdo, 'lab_order', $id) && !empty($input['result'])) error('Completed laboratory results are locked; use an approved edit request', 409);
 
     $fields = []; $params = [];
@@ -585,6 +669,7 @@ if ($method === 'DELETE') {
     $chk->execute([$id]);
     $order = $chk->fetch();
     if (!$order) error('Lab order not found', 404);
+    cg_boot($pdo); cg_guard($pdo, 'order_item_lab', (int)$id, true); // only the one who ordered it may delete it
     if (record_is_locked($pdo, 'lab_order', $id)) error('Completed laboratory orders are locked; use an approved deletion or edit request', 409);
 
     $pdo->prepare("DELETE FROM medical_orders WHERE id = ?")->execute([$id]);

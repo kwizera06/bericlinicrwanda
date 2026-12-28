@@ -3,6 +3,50 @@
 // Settings (hospital_settings): diag_recurrence_threshold (default 4), diag_recurrence_window_days (default 30).
 // Idempotent; call outside a transaction (DDL commits).
 
+// Dental notes: ONE row per visit + department. The table had no unique key, so every autosaved field was inserted as a
+// new row and the page reloaded the first (oldest) one: fields seemed lost. Once: merge the rows of each visit (latest
+// non-empty value of every field wins), add the unique key, and give the short columns room for long notes.
+function consult_fix_dental_notes(PDO $pdo): void {
+    if ($pdo->inTransaction()) return;
+    schema_once('dental_notes_unique', function () use ($pdo) {
+        if (!$pdo->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='dental_consultations'")->fetchColumn()) return;
+        $cols = ['history_present_illness', 'family_social', 'extra_oral', 'intra_oral', 'investigation', 'medical_notes'];
+        $groups = $pdo->query("SELECT visit_id, department_id FROM dental_consultations GROUP BY visit_id, department_id HAVING COUNT(*) > 1")->fetchAll(PDO::FETCH_ASSOC);
+        $rows = $pdo->prepare("SELECT * FROM dental_consultations WHERE visit_id <=> ? AND department_id <=> ? ORDER BY id");
+        foreach ($groups as $g) {
+            $rows->execute([$g['visit_id'], $g['department_id']]);
+            $all = $rows->fetchAll(PDO::FETCH_ASSOC);
+            if (count($all) < 2) continue;
+            $keep = $all[0]; $merged = [];
+            foreach ($all as $r) foreach ($cols as $c) if (array_key_exists($c, $r) && trim((string)$r[$c]) !== '') $merged[$c] = $r[$c];
+            $pdo->beginTransaction();
+            if ($merged) $pdo->prepare("UPDATE dental_consultations SET " . implode(', ', array_map(fn($c) => "`$c` = ?", array_keys($merged))) . " WHERE id = ?")
+                ->execute(array_merge(array_values($merged), [(int)$keep['id']]));
+            $pdo->prepare("DELETE FROM dental_consultations WHERE visit_id <=> ? AND department_id <=> ? AND id <> ?")->execute([$g['visit_id'], $g['department_id'], (int)$keep['id']]);
+            $pdo->commit();
+        }
+        $have = $pdo->query("SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='dental_consultations'")->fetchAll(PDO::FETCH_KEY_PAIR);
+        foreach (['extra_oral', 'intra_oral', 'investigation'] as $c) if (isset($have[$c]) && strtolower($have[$c]) === 'varchar') $pdo->exec("ALTER TABLE dental_consultations MODIFY `$c` TEXT NULL");
+        $uq = $pdo->query("SELECT COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='dental_consultations' AND INDEX_NAME='uq_dental_visit_dept'")->fetchColumn();
+        if (!$uq) $pdo->exec("ALTER TABLE dental_consultations ADD UNIQUE KEY uq_dental_visit_dept (visit_id, department_id)");
+    });
+}
+// Consultation notes: Antecedents and Complement d'anamnese (after Past medical history). Added once.
+function consult_ensure_anamnesis_columns(PDO $pdo): void {
+    if ($pdo->inTransaction()) return;
+    schema_once('consult_anamnesis_cols', function () use ($pdo) {
+        foreach (['antecedents', 'complement_anamnese'] as $col) {
+            $has = $pdo->prepare("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='consultations' AND COLUMN_NAME=?");
+            $has->execute([$col]);
+            if (!$has->fetchColumn()) $pdo->exec("ALTER TABLE consultations ADD COLUMN `$col` TEXT NULL AFTER `history`");
+        }
+    });
+    // Echographic (after Physical examination): its own marker, the one above is already done on installed systems
+    schema_once('consult_echographic_col', function () use ($pdo) {
+        if (!$pdo->query("SHOW COLUMNS FROM consultations LIKE 'echographic'")->fetch()) $pdo->exec("ALTER TABLE consultations ADD COLUMN echographic TEXT NULL AFTER examination");
+    });
+}
+
 function consult_ensure_schema(PDO $pdo): void {
     static $done = false;
     if ($done) return;

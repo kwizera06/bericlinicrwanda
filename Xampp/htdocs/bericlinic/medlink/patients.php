@@ -133,6 +133,11 @@ function ptNidLabel(nid){
             <i class="fas fa-user-plus"></i> New Patient
         </button>
         <?php endif; ?>
+        <?php require_once __DIR__ . '/includes/auth.php'; if ($subModule == 'open-visit' && canUsePage($pdo, 'workflow.php?module=workflow&sub=closure')): ?>
+        <button onclick="document.getElementById('visit-closure')?.scrollIntoView({behavior:'smooth'})" style="padding: 10px 20px; background: #16a34a; color: white; border: none; border-radius: 8px; font-weight: 500; cursor: pointer; display: flex; align-items: center; gap: 8px;">
+            <i class="fas fa-clipboard-check"></i> Visit Closure
+        </button>
+        <?php endif; ?>
         <?php if ($subModule == 'registration' || $subModule == 'open-visit'): ?>
         <button onclick="window.location.href='patients.php?module=receptionist&sub=manage'" style="padding: 10px 20px; background: white; color: var(--gray-700); border: 1px solid var(--gray-200); border-radius: 8px; font-weight: 500; cursor: pointer; display: flex; align-items: center; gap: 8px;">
             <i class="fas fa-arrow-left"></i> Back to List
@@ -714,7 +719,7 @@ MANAGE PATIENTS
 <div id="pt-list-section">
 <!-- Toolbar -->
 <div style="background:white;border-radius:var(--radius);padding:16px 20px;box-shadow:var(--shadow);margin-bottom:16px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
-  <input id="pt-search" type="text" placeholder="Search name, patient no, phone, location…" value="<?php echo htmlspecialchars((string)($_GET['search'] ?? ''), ENT_QUOTES, 'UTF-8'); ?>"
+  <input id="pt-search" type="text" placeholder="Search name, patient no, phone, location (all dates)…" value="<?php echo htmlspecialchars((string)($_GET['search'] ?? ''), ENT_QUOTES, 'UTF-8'); ?>"
     style="flex:1;min-width:200px;padding:9px 14px;border:1px solid var(--gray-200);border-radius:8px;font-size:14px;">
   <select id="pt-filter-status" style="padding:9px 14px;border:1px solid var(--gray-200);border-radius:8px;font-size:14px;background:white;">
     <option value="">All Statuses</option>
@@ -954,6 +959,8 @@ MANAGE PATIENTS
 <script>
 const ptIsReception = <?php echo $currentModule === 'receptionist' ? 'true' : 'false'; ?>;
 const ptIsAdmin = <?php echo (isset($_SESSION['user_data']['is_admin']) && $_SESSION['user_data']['is_admin']) ? 'true' : 'false'; ?>;
+// Reception may delete a patient directly while the visits are still open (the server checks); otherwise it becomes a request
+const ptCanDelete = ptIsAdmin || ptIsReception || <?php echo array_intersect(array_map('strtolower', (array)($_SESSION['user_data']['role_slugs'] ?? [])), ['receptionist','cashier','admin','administrator']) ? 'true' : 'false'; ?>;
 const ptCanOverrideEdit = <?php echo (isset($_SESSION['user_data']['is_admin']) && $_SESSION['user_data']['is_admin']) || (isset($_SESSION['user_data']['role_slugs']) && in_array('admin', $_SESSION['user_data']['role_slugs'])) ? 'true' : 'false'; ?>;
 const _ptBase = (typeof window.appBasePath !== 'undefined' && window.appBasePath !== null) ? window.appBasePath : (window.location.pathname.substring(0, window.location.pathname.lastIndexOf('/')) || '');
 const ptAPI = window.location.origin + _ptBase + '/api.php?endpoint=patients/patients';
@@ -971,8 +978,9 @@ async function ptLoad(){
   const secVal=document.getElementById('pt-filter-sector')?.value||'';
 
   const p=new URLSearchParams({page:ptPage,limit:pgSize('pt',25),search:ptSearch,status:ptFilterStatus});
-  if(dateFrom) p.append('date_from',dateFrom);
-  if(dateTo) p.append('date_to',dateTo);
+  const ptAllDates=!!String(ptSearch||'').trim(); // a search looks through every date, back to the first patient
+  if(dateFrom && !ptAllDates) p.append('date_from',dateFrom);
+  if(dateTo && !ptAllDates) p.append('date_to',dateTo);
   if(provVal){
     if(['catchment','outside','international'].includes(provVal)){
       p.append('zone',provVal);
@@ -984,7 +992,7 @@ async function ptLoad(){
   if(secVal) p.append('sector_id',secVal);
 
   try{
-    const r=await fetch(ptAPI+'&'+p);
+    const r=await fetch(ptAPI+'&own_dept=1&'+p);
     const j=await r.json();
     if(!j.success){document.getElementById('pt-tbody').innerHTML=`<tr><td colspan="11" style="padding:40px;text-align:center;color:var(--gray-400);">Failed to load</td></tr>`;return;}
     const {patients,stats,pagination}=j.data;
@@ -1051,7 +1059,7 @@ async function ptLoad(){
             ${(!ptCanOverrideEdit && (+p.edits_used||0)>=3)
               ?`<button onclick="alert('Edit limit reached: this patient was already edited 3 times. Only an administrator can edit it now.')" style="background:none;border:none;color:var(--gray-400);cursor:not-allowed;font-size:15px;padding:4px 6px;" title="Edit limit reached (3/3)"><i class="fas fa-lock"></i></button>`
               :`<button onclick="ptEdit(${p.id})" style="background:none;border:none;color:var(--warning-color);cursor:pointer;font-size:15px;padding:4px 6px;" title="Edit${ptCanOverrideEdit?'':' ('+(3-(+p.edits_used||0))+' left)'}"><i class="fas fa-edit"></i></button>`}
-            ${ptIsAdmin?`<button onclick="ptDelete(${p.id},'${ptEsc(p.first_name+' '+p.last_name)}')" style="background:none;border:none;color:var(--danger-color);cursor:pointer;font-size:15px;padding:4px 6px;" title="Request Deletion"><i class="fas fa-trash"></i></button>`:''}
+            ${ptCanDelete?`<button onclick="ptDelete(${p.id},'${ptEsc(p.first_name+' '+p.last_name)}')" style="background:none;border:none;color:var(--danger-color);cursor:pointer;font-size:15px;padding:4px 6px;" title="Delete patient"><i class="fas fa-trash"></i></button>`:''}
           </td>
         </tr>`;
       }).join('');
@@ -1236,7 +1244,7 @@ async function ptViewVisitDetails(visitId, patientId, visitNo, patientName){
         </div>
         <div>
           <span style="color:var(--gray-500);font-size:11px;text-transform:uppercase;font-weight:600;display:block;">Doctor</span>
-          <strong style="color:var(--gray-800);">${ptEsc(visitData.doctor_name || '—')}</strong>
+          <strong style="color:var(--gray-800);">${ptEsc(visitData.doctor_name || '—')}</strong>${window.DSW ? DSW.btn(visitData.id) : ''}
         </div>
         <div>
           <span style="color:var(--gray-500);font-size:11px;text-transform:uppercase;font-weight:600;display:block;">Payment / Insurance</span>
@@ -1294,6 +1302,7 @@ async function ptViewVisitDetails(visitId, patientId, visitNo, patientName){
           if(c.chief_complaint) html+=`<div style="padding:6px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:var(--gray-600);">Chief Complaint:</span> ${ptEsc(c.chief_complaint)}</div>`;
           if(c.history) html+=`<div style="padding:6px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:var(--gray-600);">History:</span> ${ptEsc(c.history)}</div>`;
           if(c.examination) html+=`<div style="padding:6px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:var(--gray-600);">Physical Examination:</span> ${ptEsc(c.examination)}</div>`;
+          if(c.echographic) html+=`<div style="padding:6px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:var(--gray-600);">Echographic:</span> ${ptEsc(c.echographic)}</div>`;
           if(c.differential_diagnosis) html+=`<div style="padding:6px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:#d97706;">Differential Diagnosis:</span> ${ptEsc(c.differential_diagnosis)}</div>`;
           if(c.diagnosis) html+=`<div style="padding:6px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:#7c3aed;">Final Diagnosis:</span> <strong>${ptEsc(c.diagnosis)}</strong></div>`;
           if(c.treatment_plan) html+=`<div style="padding:6px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:#0891b2;">Management & Follow Up:</span> ${ptEsc(c.treatment_plan)}</div>`;
@@ -1616,12 +1625,12 @@ async function ptDelete(id,name){
   const modal=document.createElement('div');modal.id='pt-del-modal';modal.style.cssText='position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.5);display:flex;align-items:center;justify-content:center;padding:16px;';
   modal.innerHTML=`<div style="background:white;border-radius:12px;width:550px;max-width:95vw;max-height:85vh;overflow-y:auto;padding:24px;">
     <div style="display:flex;justify-content:space-between;margin-bottom:16px;">
-      <h3 style="font-size:16px;font-weight:600;color:#dc2626;"><i class="fas fa-exclamation-triangle" style="margin-right:6px;"></i>Request Deletion</h3>
+      <h3 style="font-size:16px;font-weight:600;color:#dc2626;"><i class="fas fa-exclamation-triangle" style="margin-right:6px;"></i>Delete Patient</h3>
       <button onclick="document.getElementById('pt-del-modal').remove()" style="border:none;background:none;font-size:22px;cursor:pointer;">&times;</button>
     </div>
     <div style="background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:12px;margin-bottom:16px;font-size:13px;color:#991b1b;">
       <strong>Patient:</strong> ${ptEsc(name)} (ID: ${id})<br>
-      <small>This request will be sent to an administrator for review. The record will only be deleted after approval.</small>
+      <small>If the patient's visits are still open (nothing completed, no money received) the patient is deleted now and removed from every queue. Otherwise this becomes a request for an administrator to approve.</small>
     </div>
     <div style="margin-bottom:14px;">
       <label style="font-size:13px;font-weight:600;display:block;margin-bottom:4px;color:var(--gray-700);">Reason / Remarks <span style="color:#dc2626;">*</span></label>
@@ -1632,7 +1641,7 @@ async function ptDelete(id,name){
       <input type="file" id="del-proof" accept=".pdf,.jpg,.jpeg,.png,.doc,.docx" style="width:100%;padding:8px;border:1px solid var(--gray-200);border-radius:8px;font-size:12px;">
     </div>
     <div id="del-alert" style="display:none;margin-bottom:12px;padding:10px;border-radius:8px;font-size:13px;background:#fef2f2;color:#991b1b;border:1px solid #fecaca;"></div>
-    <button id="del-submit-btn" onclick="ptSubmitDeleteRequest(${id},'${ptEsc(name).replace(/'/g,"\\'")}')" style="width:100%;padding:12px;background:#dc2626;color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;font-size:14px;"><i class="fas fa-paper-plane"></i> Submit Deletion Request</button>
+    <button id="del-submit-btn" onclick="ptSubmitDeleteRequest(${id},'${ptEsc(name).replace(/'/g,"\\'")}')" style="width:100%;padding:12px;background:#dc2626;color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;font-size:14px;"><i class="fas fa-trash"></i> Delete</button>
   </div>`;
   document.body.appendChild(modal);
 }
@@ -1644,7 +1653,16 @@ async function ptSubmitDeleteRequest(id, name){
   const btn=document.getElementById('del-submit-btn');
   alert_el.style.display='none';
   if(!remarks||remarks.length<10){alert_el.textContent='Please provide detailed remarks (at least 10 characters).';alert_el.style.display='block';return;}
-  btn.disabled=true;btn.innerHTML='<i class="fas fa-spinner fa-spin"></i> Submitting...';
+  btn.disabled=true;btn.innerHTML='<i class="fas fa-spinner fa-spin"></i> Deleting...';
+  // Open visits only: deleted at once, no approval. The server answers 409 when it needs an administrator.
+  try{
+    const dr=await fetch(ptAPI+'&action=delete_open',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,reason:remarks})});
+    const dj=await dr.json();
+    if(dj.success){ document.getElementById('pt-del-modal').remove(); alert('✓ Patient deleted.'); ptLoad(); return; }
+    if(dr.status!==409){ alert_el.textContent=dj.message||'Delete failed'; alert_el.style.display='block'; btn.disabled=false; btn.innerHTML='<i class="fas fa-trash"></i> Delete'; return; }
+    if(!confirm((dj.message||'This patient cannot be deleted directly.')+'\n\nSend a deletion request to an administrator instead?')){ btn.disabled=false; btn.innerHTML='<i class="fas fa-trash"></i> Delete'; return; }
+  }catch(e){}
+  btn.innerHTML='<i class="fas fa-spinner fa-spin"></i> Submitting...';
   const fd=new FormData();
   fd.append('entity_type','patient');
   fd.append('entity_id',id);
@@ -1660,7 +1678,7 @@ async function ptSubmitDeleteRequest(id, name){
       alert('✓ Deletion request submitted successfully!\nAn administrator will review your request.');
     }else{alert_el.textContent=j.message;alert_el.style.display='block';}
   }catch(e){alert_el.textContent='Request failed. Try again.';alert_el.style.display='block';}
-  finally{btn.disabled=false;btn.innerHTML='<i class="fas fa-paper-plane"></i> Submit Deletion Request';}
+  finally{const b=document.getElementById('del-submit-btn'); if(b){b.disabled=false;b.innerHTML='<i class="fas fa-trash"></i> Delete';}}
 }
 
 async function ptExecuteDelete(requestId){
@@ -1694,8 +1712,9 @@ async function ptExportExcel(){
   const secVal=document.getElementById('pt-filter-sector')?.value||'';
 
   const p=new URLSearchParams({limit:99999,search:ptSearch,status:ptFilterStatus});
-  if(dateFrom) p.append('date_from',dateFrom);
-  if(dateTo) p.append('date_to',dateTo);
+  const ptAllDates=!!String(ptSearch||'').trim(); // a search looks through every date, back to the first patient
+  if(dateFrom && !ptAllDates) p.append('date_from',dateFrom);
+  if(dateTo && !ptAllDates) p.append('date_to',dateTo);
   if(provVal){
     if(['catchment','outside','international'].includes(provVal)){
       p.append('zone',provVal);
@@ -1707,7 +1726,7 @@ async function ptExportExcel(){
   if(secVal) p.append('sector_id',secVal);
 
   try{
-    const r=await fetch(ptAPI+'&'+p);
+    const r=await fetch(ptAPI+'&own_dept=1&'+p);
     const j=await r.json();
     if(!j.success){alert('Failed to load patient data');return;}
     const patients=j.data.patients||[];
@@ -1862,7 +1881,7 @@ ptLoad();
 </script>
 
 <?php elseif ($subModule == 'open-visit'): ?>
-<?php require_once __DIR__ . '/includes/visit_tabs.php'; visit_tabs($pdo, 'open'); ?>
+<?php require_once __DIR__ . '/includes/beri_employee.php'; $ovCanBeri = beri_can_mark($pdo); ?>
 
 <!-- ============================================
 OPEN VISIT — Step 1: Search Patient
@@ -1964,6 +1983,12 @@ OPEN VISIT — Step 1: Search Patient
               <option value="insurance">Insurance</option>
             </select>
           </div>
+          <div>
+            <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">BERI Employee</label>
+            <label style="display:flex;align-items:center;gap:8px;padding:10px 14px;border:1px solid var(--gray-200);border-radius:8px;font-size:14px;background:white;cursor:pointer;">
+              <input type="checkbox" id="ov-beri" onchange="ovBeriChanged()" <?php echo $ovCanBeri ? '' : 'disabled title="Only the receptionist can mark a BERI employee"'; ?>> Works at BERI Clinic
+            </label>
+          </div>
         </div>
         <!-- Insurance Selection (shown when insurance or mixed selected) -->
         <div id="ov-ins-selection" style="display:none;background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:14px;margin-bottom:14px;">
@@ -1976,7 +2001,17 @@ OPEN VISIT — Step 1: Search Patient
             </div>
             <div>
               <label style="display:block;font-size:12px;font-weight:600;color:#1e40af;margin-bottom:4px;">Insurance covers (%) <span style="color:var(--danger-color);">*</span></label>
-              <input id="ov-insurance-plan" type="number" min="0" max="100" step="any" required placeholder="e.g. 80" oninput="ovShowRate()" style="width:100%;padding:8px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;background:white;box-sizing:border-box;">
+              <!-- Fixed coverage rates only: staff pick one, no free typing -->
+              <select id="ov-insurance-plan" required onchange="ovShowRate()" style="width:100%;padding:8px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;background:white;box-sizing:border-box;">
+                <option value="">Select coverage...</option>
+                <option value="70">70%</option>
+                <option value="75">75%</option>
+                <option value="80">80%</option>
+                <option value="85">85%</option>
+                <option value="90">90%</option>
+                <option value="95">95%</option>
+                <option value="100">100%</option>
+              </select>
             </div>
           </div>
           <div style="margin-top:10px;display:grid;grid-template-columns:1fr 1fr;gap:12px;align-items:flex-end;">
@@ -2017,14 +2052,14 @@ OPEN VISIT — Step 1: Search Patient
           </div>
           <div style="grid-column:1/-1;">
             <div id="ov-svc-rows"></div>
-            <button type="button" onclick="ovAddService()" style="width:100%;padding:8px;background:var(--gray-50);border:1px dashed var(--gray-300,#d1d5db);border-radius:8px;cursor:pointer;font-size:12px;color:var(--gray-600);"><i class="fas fa-plus"></i> Add more service</button>
+            <button type="button" id="ov-add-svc-btn" onclick="ovAddService()" style="width:100%;padding:8px;background:var(--gray-50);border:1px dashed var(--gray-300,#d1d5db);border-radius:8px;cursor:pointer;font-size:12px;color:var(--gray-600);"><i class="fas fa-plus"></i> Add more service</button>
           </div>
           <div style="grid-column:1/-1;display:none;">
             <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Chief Complaint</label>
             <input id="ov-complaint" type="text" placeholder="e.g. Headache, Chest pain, Routine checkup…"
               style="width:100%;padding:10px 14px;border:1px solid var(--gray-200);border-radius:8px;font-size:14px;">
           </div>
-          <div>
+          <div style="display:none;"><!-- Referred from: removed from Open Visit -->
             <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Referred from <span style="color:var(--gray-400);font-weight:400;">(optional, for the HMIS report)</span></label>
             <select id="ov-referred-from" onchange="document.getElementById('ov-referred-from-name').style.display=this.value?'block':'none'" style="width:100%;padding:10px 14px;border:1px solid var(--gray-200);border-radius:8px;font-size:14px;background:white;">
               <option value="">Not referred</option>
@@ -2032,21 +2067,13 @@ OPEN VISIT — Step 1: Search Patient
               <option value="school_counselor">School counselor</option>
             </select>
           </div>
-          <div>
+          <div style="display:none;">
             <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Referring facility / counselor name</label>
             <input id="ov-referred-from-name" type="text" maxlength="150" placeholder="e.g. Nyamata District Hospital" style="display:none;width:100%;padding:10px 14px;border:1px solid var(--gray-200);border-radius:8px;font-size:14px;">
           </div>
         </div>
         <!-- Additional (moved here from registration) -->
-        <div style="display:grid;grid-template-columns:1fr 2fr;gap:14px;margin-bottom:16px;">
-          <div>
-            <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Patient Status</label>
-            <select id="ov-patient-status" style="width:100%;padding:10px 14px;border:1px solid var(--gray-200);border-radius:8px;font-size:14px;background:white;">
-              <option value="active">Active (Outpatient)</option>
-              <option value="admitted">Admitted</option>
-              <option value="critical">Critical</option>
-            </select>
-          </div>
+        <div style="display:none;"><!-- Notes: removed from Open Visit -->
           <div>
             <label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">Notes</label>
             <textarea id="ov-notes" rows="1" placeholder="Any additional notes" style="width:100%;padding:10px 14px;border:1px solid var(--gray-200);border-radius:8px;font-size:14px;resize:vertical;box-sizing:border-box;"></textarea>
@@ -2086,6 +2113,7 @@ OPEN VISIT — Step 1: Search Patient
 <?php endif; ?>
 
 <?php if ($subModule == 'open-visit'): ?>
+<script src="js/beri-employee.js?v=3"></script>
 <!-- Today's Visits -->
 <div style="background:white;border-radius:var(--radius);padding:20px;box-shadow:var(--shadow);margin-top:20px;">
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:10px;">
@@ -2181,7 +2209,11 @@ OPEN VISIT — Step 1: Search Patient
 const ovPatAPI = window.location.origin + _pBase + '/api.php?endpoint=patients/patients';
 const ovVisAPI = window.location.origin + _pBase + '/api.php?endpoint=patients/visits';
 let ovSelectedPatient = null;
+const ovCanClose = <?php require_once __DIR__ . '/includes/auth.php'; echo canUsePage($pdo, 'workflow.php?module=workflow&sub=closure') ? 'true' : 'false'; ?>; // Visit Closure rights
+const ovCanBeri = <?php echo $ovCanBeri ? 'true' : 'false'; ?>, ovBeriInsurer = '<?php echo beri_insurer_id($pdo); ?>'; // BERI CLINIC (Staff)
 let ovInsuranceData   = null;
+// Nobody may put two services on one visit (also enforced by the server)
+const ovOneService = true;
 const ovIsAdmin = <?php echo (isset($_SESSION['user_data']['is_admin']) && $_SESSION['user_data']['is_admin']) || (isset($_SESSION['user_data']['role_slugs']) && in_array('admin', $_SESSION['user_data']['role_slugs'])) ? 'true' : 'false'; ?>;
 
 function ovEsc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
@@ -2287,7 +2319,6 @@ async function ovSelectPatient(id){
   document.getElementById('ov-principal-phone').value = primaryInsurance.principal_phone || '';
   document.getElementById('ov-principal-member-number').value = primaryInsurance.principal_member_number || '';
   document.getElementById('ov-employer-name').value = primaryInsurance.employer_name || '';
-  document.getElementById('ov-patient-status').value = ['active','admitted','critical'].includes(p.status) ? p.status : 'active';
   document.getElementById('ov-notes').value = '';
 
   const compName = p.insurance_company || p.insurance?.[0]?.company_name || '';
@@ -2303,6 +2334,7 @@ async function ovSelectPatient(id){
     }
   }
 
+  document.getElementById('ov-beri').checked=parseInt(p.beri_employee||0)===1;
   const tn=document.getElementById('ov-tariff-note');
   if(TARIFF_LABELS[p.tariff_category]){
     tn.innerHTML=`<i class="fas fa-globe-africa"></i> <strong>Foreign patient (${TARIFF_LABELS[p.tariff_category]}).</strong> If insured, the insurer's price applies. If not insured, the ${TARIFF_LABELS[p.tariff_category]} price list is used.`;
@@ -2475,7 +2507,9 @@ async function ovLoadDepartments(){
 ovLoadDepartments();
 // Extra services on Open Visit: each one is sent to its department once the visit exists
 const ovSvcRows = () => [...document.querySelectorAll('#ov-svc-rows .ov-svc-row')];
+document.addEventListener('DOMContentLoaded',()=>{ if(ovOneService){ const b=document.getElementById('ov-add-svc-btn'); if(b) b.style.display='none'; } });
 function ovAddService(){
+  if(ovOneService) return alert('A visit can only have one service. Open a new visit for the other service.');
   const row = document.createElement('div'), st = 'padding:9px 10px;border:1px solid var(--gray-200);border-radius:8px;font-size:13px;background:white;width:100%;';
   row.className = 'ov-svc-row';
   row.style.cssText = 'display:grid;grid-template-columns:1fr 1fr auto;gap:8px;margin-bottom:8px;align-items:start;';
@@ -2503,6 +2537,7 @@ async function ovRowFees(row){
 ['ov-payment-type','ov-insurance-company'].forEach(id=>document.getElementById(id).addEventListener('change',()=>ovSvcRows().forEach(ovRowFees)));
 // Rows -> [{department_id, service_id, name}]; throws Error with a user message
 function ovCollectServices(mainDept){
+  if(ovOneService && ovSvcRows().length) throw new Error('A visit can only have one service. Open a new visit for the other service.');
   const seen = new Set([String(mainDept)]);
   return ovSvcRows().map(row=>{
     const ds = row.querySelector('.ov-svc-dept');
@@ -2681,16 +2716,31 @@ async function ovLoadPlansAndPreselect(targetPkgId, targetPkgName){
     const p=(targetPkgId&&packages.find(x=>String(x.id)===String(targetPkgId)))
       ||(pkgName&&packages.find(x=>(x.name||'').toLowerCase().includes(pkgName)))
       ||(packages.length===1&&packages[0]);
-    if(p) inp.value=100-parseFloat(p.copayment_percentage||0);
+    // Preselect the saved plan's rate when it is one of the allowed choices; otherwise staff must pick one
+    if(p){ const pct=String(Math.round((100-parseFloat(p.copayment_percentage||0))*100)/100); if([...inp.options].some(o=>o.value===pct)) inp.value=pct; }
     ovShowRate();
   }catch(e){}
+}
+
+// BERI employee set to Self Pay: BERI insurance (85%) is the default; the receptionist can still pick another insurer
+async function ovBeriChanged(){
+  const on=document.getElementById('ov-beri').checked, pay=document.getElementById('ov-payment-type'), comp=document.getElementById('ov-insurance-company');
+  if(on && pay.value==='self_pay'){
+    pay.value='insurance';
+    document.getElementById('ov-ins-selection').style.display='block';
+    await ovLoadInsCompanies();
+    if([...comp.options].some(o=>o.value===ovBeriInsurer)){ comp.value=ovBeriInsurer; await ovLoadPlans(); }
+    comp.dispatchEvent(new Event('change')); // price lists follow the payer
+  }
+  ovShowRate();
 }
 
 function ovShowRate(){
   const v=document.getElementById('ov-insurance-plan').value, el=document.getElementById('ov-ins-rate-info');
   if(v===''||isNaN(v)){ el.style.display='none'; return; }
   el.style.display='block';
-  el.innerHTML='<i class="fas fa-info-circle"></i> Coverage: <strong>'+v+'%</strong> | Patient pays: <strong>'+Math.round((100-v)*100)/100+'%</strong>';
+  const rest=Math.round((100-v)*100)/100, beri=document.getElementById('ov-beri').checked && document.getElementById('ov-insurance-company').value!==ovBeriInsurer && rest>0;
+  el.innerHTML='<i class="fas fa-info-circle"></i> Coverage: <strong>'+v+'%</strong> | '+(beri?'BERI covers: <strong>'+rest+'%</strong> | Patient pays: <strong>0%</strong> (15% of items not covered)':'Patient pays: <strong>'+rest+'%</strong>');
 }
 
 // Wrapper for company dropdown onchange
@@ -2708,22 +2758,28 @@ async function ovAddExtraIns(target, srcId, pre){
   row.style.cssText='margin-top:10px;padding:10px;background:white;border:1px solid #bfdbfe;border-radius:8px;display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:8px;align-items:center;';
   const st='padding:8px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;background:white;width:100%;box-sizing:border-box;';
   row.innerHTML='<select class="ovx-company" style="'+st+'">'+document.getElementById(srcId).innerHTML+'</select>'
-    +'<select class="ovx-plan" style="'+st+'"><option value="">Select plan...</option></select>'
+    +'<select class="ovx-plan" style="'+st+'">'+ovCoverageOptions()+'</select>'
     +'<input class="ovx-member" type="text" placeholder="Member Number / Card No." style="'+st+'">'
     +'<button type="button" onclick="this.parentNode.remove()" style="background:none;border:none;color:var(--gray-400);cursor:pointer;font-size:16px;" title="Remove"><i class="fas fa-times"></i></button>';
   const co=row.querySelector('.ovx-company');
   co.value='';
-  co.onchange=async function(){
-    const pl=row.querySelector('.ovx-plan');
-    pl.innerHTML='<option value="">Select plan...</option>';
-    if(!co.value) return;
-    try{
-      const j=await (await fetch(window.location.origin + _pBase + '/api.php?endpoint=insurance/packages&company_id='+co.value)).json();
-      (j.data?.packages||j.data||[]).forEach(p=>{ pl.innerHTML+='<option value="'+p.id+'">'+ovEsc(p.name)+' ('+(100-parseFloat(p.copayment_percentage||0))+'% coverage)</option>'; });
-    }catch(e){}
-  };
+  co.onchange=()=>{ row.querySelector('.ovx-plan').value=''; };
   document.getElementById(target).appendChild(row);
-  if(pre){ co.value=String(pre.company_id); await co.onchange(); row.querySelector('.ovx-plan').value=String(pre.package_id||''); row.querySelector('.ovx-member').value=pre.member_number||''; }
+  if(pre){ co.value=String(pre.company_id); row.querySelector('.ovx-plan').value=await ovPackageCoverage(pre.company_id, pre.package_id); row.querySelector('.ovx-member').value=pre.member_number||''; }
+}
+// Coverage is picked from the same fixed rates as Open Visit (70%-100%) for every insurer, BRITAM included:
+// the server reuses or creates the insurer's "Custom N% coverage" plan, so no plan has to exist beforehand.
+const OV_COVERAGES=[70,75,80,85,90,95,100];
+function ovCoverageOptions(){ return '<option value="">Insurance covers (%)...</option>'+OV_COVERAGES.map(c=>'<option value="'+c+'">'+c+'%</option>').join(''); }
+// Coverage % of a saved plan ('' when unknown or not one of the fixed rates)
+async function ovPackageCoverage(companyId, packageId){
+  if(!companyId||!packageId) return '';
+  try{
+    const j=await (await fetch(window.location.origin + _pBase + '/api.php?endpoint=insurance/packages&company_id='+companyId)).json();
+    const p=(j.data?.packages||j.data||[]).find(x=>String(x.id)===String(packageId));
+    const c=p?String(Math.round((100-parseFloat(p.copayment_percentage||0))*100)/100):'';
+    return OV_COVERAGES.map(String).includes(c)?c:'';
+  }catch(e){ return ''; }
 }
 // Reads the extra-insurance rows of a container; null (after alerting) when a row is half filled
 function ovCollectExtras(sel){
@@ -2732,7 +2788,7 @@ function ovCollectExtras(sel){
     const c=row.querySelector('.ovx-company').value, pl=row.querySelector('.ovx-plan').value;
     if(!c && !pl) continue;
     if(!c || !pl) return null;
-    out.push({insurance_id:parseInt(c), insurance_plan_id:parseInt(pl), member_number:row.querySelector('.ovx-member').value.trim()});
+    out.push({insurance_id:parseInt(c), coverage_percent:parseFloat(pl), member_number:row.querySelector('.ovx-member').value.trim()});
   }
   return out;
 }
@@ -2743,6 +2799,7 @@ function ovClearPatient(){
   ovLimitPending = false; ovDoctor = null;
   { const lb = document.getElementById('ov-limit-box'); if(lb) lb.style.display = 'none'; document.querySelectorAll('#ov-doctor-cards .ov-doc').forEach(x=>{ x.classList.remove('sel'); x.setAttribute('aria-pressed','false'); }); }
   ovSelectedPatient=null; ovInsuranceData=null;
+  document.getElementById('ov-beri').checked=false;
   { const w=document.getElementById('ov-walkin'); if(w){ w.checked=false; document.getElementById('ov-department').value=''; ovLoadFees(); } }
   document.getElementById('ov-placeholder').style.display ='block';
   document.getElementById('ov-patient-card').style.display='none';
@@ -2800,7 +2857,7 @@ async function ovOpenVisit(){
       return;
     }
     if(insPlan===''||isNaN(insPlan)||insPlan<0||insPlan>100){
-      al.innerHTML = '<i class="fas fa-exclamation-circle" style="margin-right:6px;"></i>Please enter the <strong>coverage %</strong> (0 to 100). It is mandatory for insurance visits.';
+      al.innerHTML = '<i class="fas fa-exclamation-circle" style="margin-right:6px;"></i>Please select the <strong>coverage %</strong>. It is mandatory for insurance visits.';
       al.style.display = 'block';
       document.getElementById('ov-insurance-plan').focus();
       return;
@@ -2839,6 +2896,7 @@ async function ovOpenVisit(){
   const body={
     patient_id:        ovSelectedPatient.id,
     payment_type:      payType,
+    beri_employee:     ovCanBeri ? (document.getElementById('ov-beri').checked?1:0) : undefined,
     insurance_id:      insCompany ? parseInt(insCompany) : null,
     coverage_percent:  insPlan,
     member_number:     memNoEl ? memNoEl.value.trim() : '',
@@ -2849,7 +2907,7 @@ async function ovOpenVisit(){
     department_id:     parseInt(deptSel.value),
     consultation_service_id: (!walkIn && feeVal && feeVal!=='none') ? parseInt(feeVal) : null,
     consultation_price: (!walkIn && feeVal && feeVal!=='none' && document.getElementById('ov-fee-price').value!==document.getElementById('ov-fee-price').dataset.def) ? parseFloat(document.getElementById('ov-fee-price').value) : null,
-    patient_status:    document.getElementById('ov-patient-status').value,
+    patient_status:    'active', // every visit opens as outpatient (admission is done on the ward)
     notes:             document.getElementById('ov-notes').value.trim(),
     doctor_id:         ovDoctor ? ovDoctor.id : null,
     doctor_name:       ovDoctor ? (ovDoctor.first_name+' '+ovDoctor.last_name) : null,
@@ -2979,18 +3037,19 @@ async function ovLoadTodayVisits(){
       const visitDT=ovEsc(v.visit_date||'')+(v.visit_time?'<div style="font-size:11px;color:var(--gray-500);">'+ovEsc(String(v.visit_time).slice(0,5))+'</div>':'');
       return `<tr style="border-bottom:1px solid var(--gray-100);">
         <td style="padding:8px 10px;font-size:12px;white-space:nowrap;">${visitDT}</td>
-        <td style="padding:8px 10px;"><div style="font-weight:600;">${ovEsc(name)}${tariffBadge(v.tariff_category)}</div><div style="font-size:11px;color:var(--gray-500);">${ovEsc(v.patient_no||'')}</div></td>
+        <td style="padding:8px 10px;"><div style="font-weight:600;">${ovEsc(name)}${tariffBadge(v.tariff_category)}</div><div style="font-size:11px;color:var(--gray-500);">${ovEsc(v.patient_no||'')}</div>${+v.beri_employee?`<span style="display:inline-block;margin-top:2px;background:#fef3c7;color:#92400e;border:1px solid #fde68a;padding:1px 7px;border-radius:6px;font-size:10px;font-weight:600;"><i class="fas fa-id-badge"></i> BERI employee</span>`:''}</td>
         <td style="padding:8px 10px;font-family:monospace;font-size:12px;color:var(--primary-color);">${ovEsc(v.visit_no||'')}</td>
         <td style="padding:8px 10px;font-size:12px;">${(v.departments&&v.departments.length?v.departments:(v.department_name?[v.department_name]:[])).map(n=>`<span style="display:inline-block;background:#ecfeff;color:#0e7490;border:1px solid #a5f3fc;padding:1px 7px;border-radius:6px;font-size:11px;font-weight:600;margin:1px 2px 1px 0;">${ovEsc(n)}</span>`).join('')||'—'}</td>
         <td style="padding:8px 10px;font-size:12px;">${insColHtml}</td>
         <td style="padding:8px 10px;text-align:center;font-size:12px;">${ovEsc(v.visit_type||'outpatient')}</td>
         <td style="padding:8px 10px;text-align:center;">
           <span style="padding:2px 8px;border-radius:10px;font-size:10px;font-weight:600;background:${statusBg[st]||'#f3f4f6'};color:${statusColors[st]||'#666'};">${st}</span>
+          ${v.closed_at?`<div style="margin-top:3px;"><span style="background:#f3f4f6;color:#374151;border:1px solid #e5e7eb;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:600;display:inline-flex;align-items:center;gap:3px;" title="Closed ${ovEsc(v.closed_at)}"><i class="fas fa-lock"></i> Closed</span></div>`:''}
           ${hasPrescription ? `<div style="margin-top:3px;"><span style="background:#dcfce7;color:#15803d;border:1px solid #bbf7d0;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:600;display:inline-flex;align-items:center;gap:3px;" title="External prescription available"><i class="fas fa-file-prescription"></i> Has Rx</span></div>` : ''}
         </td>
         <td style="padding:8px 10px;">${(()=>{const tot=pendingAmt+paidAmt;const b=(bg,c,t,x)=>`<span style="background:${bg};color:${c};padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600;white-space:nowrap;">${t}</span>${x?`<div style="font-size:10px;color:var(--gray-500);margin-top:2px;">${x}</div>`:''}`;if(invoiceCount===0)return b('#f3f4f6','#6b7280','Not billed','');if(pendingAmt<=0)return b('#d1fae5','#059669','Paid','');return b('#fef3c7','#b45309','Billed',paidAmt>0?'Paid '+Math.round(paidAmt/tot*100)+'%':'Unpaid');})()}</td>
         <td style="padding:8px 10px;text-align:center;white-space:nowrap;">
-          <button onclick="openPatientFile(${v.patient_id})" style="padding:4px 8px;background:#0d9488;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;margin-right:4px;" title="Full patient file"><i class="fas fa-folder-open"></i> File</button>${canAct?`<button onclick="ovEditInsurance(${v.id})" style="padding:4px 8px;background:#2563eb;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;margin-right:4px;" title="Change insurance"><i class="fas fa-edit"></i> Edit</button><button onclick="ovDepOpen(${v.id})" style="padding:4px 8px;background:#0891b2;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;margin-right:4px;" title="Change / add services (departments)"><i class="fas fa-random"></i> Dep</button>`:''}${canComplete?`<button onclick="ovChangeStatus(${v.id},'completed')" style="padding:4px 8px;background:#059669;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;margin-right:4px;" title="Mark Complete"><i class="fas fa-check"></i> Complete</button>`:''}${canCancel?`<button onclick="ovChangeStatus(${v.id},'cancelled')" style="padding:4px 8px;background:#dc2626;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;margin-right:4px;" title="Cancel"><i class="fas fa-times"></i> Cancel</button>`:''}${!canComplete&&!canCancel&&canAct?'<span style="font-size:10px;color:var(--gray-400);margin-right:4px;">Pay first</span>':''}${invoiceCount>0&&canAct?`<button onclick="ovRecalcVisit(${v.id},${v.patient_id})" style="padding:4px 8px;background:#7c3aed;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;margin-right:4px;" title="Recalculate insurance prices"><i class="fas fa-calculator"></i> Recalc</button>`:''}${`<button onclick="ovConsent(${v.id},${v.patient_id})" style="padding:4px 8px;background:#0d9488;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;margin-right:4px;" title="Consent form"><i class="fas fa-file-signature"></i> Consent Form</button>`}${hasPrescription?`<button onclick="ovPrintExternalRx(${v.id},'${ovEsc(name).replace(/'/g,"\\'")}','${ovEsc(v.visit_no||'').replace(/'/g,"\\'")}')" style="padding:4px 8px;background:#16a34a;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;display:inline-flex;align-items:center;gap:3px;" title="Print External Prescription"><i class="fas fa-file-prescription"></i> Print Rx</button>`:''}${!canAct&&!hasPrescription?'<span style="font-size:11px;color:var(--gray-400);">—</span>':''}
+          <button onclick="openPatientFile(${v.patient_id})" style="padding:4px 8px;background:#0d9488;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;margin-right:4px;" title="Full patient file"><i class="fas fa-folder-open"></i> File</button>${ovCanBeri&&st!=='cancelled'?`<button onclick="ovBeriMark(${v.id})" style="padding:4px 8px;background:${+v.beri_employee?'white':'#b45309'};color:${+v.beri_employee?'#b45309':'white'};border:1px solid #b45309;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;margin-right:4px;" title="${+v.beri_employee?'Remove the BERI employee mark':'Mark as BERI employee: BERI covers what the other insurance leaves'}"><i class="fas fa-id-badge"></i> ${+v.beri_employee?'Remove BERI':'BERI'}</button>`:''}${canAct?`<button onclick="ovEditInsurance(${v.id})" style="padding:4px 8px;background:#2563eb;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;margin-right:4px;" title="Change insurance"><i class="fas fa-edit"></i> Edit</button><button onclick="ovDepOpen(${v.id})" style="padding:4px 8px;background:#0891b2;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;margin-right:4px;" title="Change / add services (departments)"><i class="fas fa-random"></i> Dep</button><button onclick="ovResendOpen(${v.id})" style="padding:4px 8px;background:#ea580c;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;margin-right:4px;" title="Send to another service as a new, separate visit"><i class="fas fa-share"></i> Resend</button>`:''}${canComplete?`<button onclick="ovChangeStatus(${v.id},'completed')" style="padding:4px 8px;background:#059669;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;margin-right:4px;" title="Mark Complete"><i class="fas fa-check"></i> Complete</button>`:''}${canCancel?`<button onclick="ovChangeStatus(${v.id},'cancelled')" style="padding:4px 8px;background:#dc2626;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;margin-right:4px;" title="Cancel"><i class="fas fa-times"></i> Cancel</button>`:''}${ovCanClose&&!v.closed_at&&st!=='cancelled'?`<button onclick="ovCloseVisit(${v.id})" style="padding:4px 8px;background:#15803d;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;margin-right:4px;" title="Close the visit once the patient has left (locks it)"><i class="fas fa-clipboard-check"></i> Close</button>`:''}${!canComplete&&!canCancel&&canAct?'<span style="font-size:10px;color:var(--gray-400);margin-right:4px;">Pay first</span>':''}${invoiceCount>0&&canAct?`<button onclick="ovRecalcVisit(${v.id},${v.patient_id})" style="padding:4px 8px;background:#7c3aed;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;margin-right:4px;" title="Recalculate insurance prices"><i class="fas fa-calculator"></i> Recalc</button>`:''}${`<button onclick="ovConsent(${v.id},${v.patient_id})" style="padding:4px 8px;background:#0d9488;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;margin-right:4px;" title="Consent form"><i class="fas fa-file-signature"></i> Consent Form</button>`}${hasPrescription?`<button onclick="ovPrintExternalRx(${v.id},'${ovEsc(name).replace(/'/g,"\\'")}','${ovEsc(v.visit_no||'').replace(/'/g,"\\'")}')" style="padding:4px 8px;background:#16a34a;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;font-weight:600;display:inline-flex;align-items:center;gap:3px;" title="Print External Prescription"><i class="fas fa-file-prescription"></i> Print Rx</button>`:''}${!canAct&&!hasPrescription?'<span style="font-size:11px;color:var(--gray-400);">—</span>':''}
         </td>
       </tr>`;
     }).join('');
@@ -2998,6 +3057,25 @@ async function ovLoadTodayVisits(){
     tbody.innerHTML='<tr><td colspan="9" style="padding:20px;text-align:center;color:#dc2626;">Error: '+e.message+'</td></tr>';
   }
 }
+
+// "Close" button: close (lock) the visit, same rules as the Visit Closure section below
+async function ovCloseVisit(id, confirmPending){
+  const v=window._ovVisits[id]||{};
+  const who=v.patient_name||((v.first_name||'')+' '+(v.last_name||''));
+  if(!confirmPending && !confirm('Close visit '+(v.visit_no||'')+' for '+who+'?\n\nOnce closed, nobody can add or change anything in this visit. Only an administrator can reopen it.')) return;
+  try{
+    const r=await fetch(window.location.origin+_pBase+'/api.php?endpoint=workflow/workflow&action=closure_close',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({visit_id:id,confirm_pending:!!confirmPending})});
+    const j=await r.json();
+    if(!j.success){
+      if(j.code==='confirm_pending'){ if(confirm(j.message)) ovCloseVisit(id,true); return; }
+      alert(j.message||'Could not close the visit'); return;
+    }
+    ovLoadTodayVisits();
+    if(typeof clLoad==='function') clLoad(); // refresh the Visit Closure section
+  }catch(e){alert('Error: '+e.message);}
+}
+
+function ovBeriMark(id){ const v=window._ovVisits[id]; beriMark(id, !+v.beri_employee, (v.patient_name||'')+' ('+(v.visit_no||'')+')', ovLoadTodayVisits); }
 
 // "Dep" button: change / add the services (departments) of an open visit
 let ovDepVisit=0, ovDepOpts='';
@@ -3016,7 +3094,7 @@ async function ovDepOpen(visitId){
       <div style="font-size:12px;color:var(--gray-500);margin-bottom:12px;">The first row is the main service (the waiting list follows it).</div>
       <div id="ovdep-alert" style="display:none;margin-bottom:12px;padding:10px 12px;border-radius:8px;font-size:13px;background:#fef2f2;color:#991b1b;border:1px solid #fecaca;"></div>
       <div id="ovdep-rows"></div>
-      <button type="button" onclick="ovDepAddRow()" style="margin:4px 0 16px;padding:7px 14px;background:white;color:var(--primary-color);border:1px dashed var(--primary-color);border-radius:8px;font-size:13px;cursor:pointer;"><i class="fas fa-plus"></i> Add service</button>
+      <button type="button" onclick="ovDepAddRow()" style="${ovOneService?'display:none;':''}margin:4px 0 16px;padding:7px 14px;background:white;color:var(--primary-color);border:1px dashed var(--primary-color);border-radius:8px;font-size:13px;cursor:pointer;"><i class="fas fa-plus"></i> Add service</button>
       <div style="display:flex;gap:10px;"><button id="ovdep-save" onclick="ovDepSave()" style="padding:9px 22px;background:var(--primary-color);color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;">Save</button>
       <button onclick="document.getElementById('ovdep-modal').remove()" style="padding:9px 22px;background:white;color:var(--gray-700);border:1px solid var(--gray-200);border-radius:8px;cursor:pointer;">Cancel</button></div></div>`;
     document.body.appendChild(m);
@@ -3053,6 +3131,7 @@ async function ovDepSave(){
   const fail=t=>{ al.textContent=t; al.style.display='block'; };
   al.style.display='none';
   if(!rows.length) return fail('Add at least one service.');
+  if(ovOneService && rows.length>1) return fail('A visit can only have one service: remove the extra row (open a new visit for the other service).');
   const departments=[], seen=new Set();
   for(const r of rows){
     const ds=r.querySelector('.ovdep-dept'), fs=r.querySelector('.ovdep-fee');
@@ -3068,6 +3147,99 @@ async function ovDepSave(){
     const j=await crPost(ovVisAPI+'&id='+ovDepVisit,'PUT',{action:'change_departments',departments});
     if(!j.success){ btn.disabled=false; return fail(j.message||'Failed'); }
     document.getElementById('ovdep-modal').remove(); ovLoadTodayVisits();
+  }catch(e){ btn.disabled=false; fail('Request failed: '+e.message); }
+}
+
+// "Resend": a patient whose visit is not completed goes to another service as a NEW visit (own visit no., own invoice, separate in reports)
+async function ovResendOpen(visitId){
+  const v=(window._ovVisits||{})[visitId]||{};
+  try{
+    const dj=await (await fetch(ovVisAPI+'&action=departments')).json();
+    if(!dj.success) return alert(dj.message||'Could not load services');
+    document.getElementById('ovrs-modal')?.remove();
+    const st='padding:9px 10px;border:1px solid var(--gray-200);border-radius:8px;font-size:13px;background:white;width:100%;box-sizing:border-box;';
+    const m=document.createElement('div'); m.id='ovrs-modal';
+    m.style.cssText='position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:20px;';
+    m.innerHTML=`<div style="background:white;border-radius:12px;width:560px;max-width:96vw;padding:22px;">
+      <div style="display:flex;justify-content:space-between;margin-bottom:4px;"><h3 style="font-size:16px;font-weight:600;margin:0;"><i class="fas fa-share" style="color:#ea580c;"></i> Resend — ${ovEsc(v.patient_name||'')} · ${ovEsc(v.visit_no||'')}</h3><button onclick="document.getElementById('ovrs-modal').remove()" style="border:none;background:none;font-size:20px;cursor:pointer;color:var(--gray-500);">&times;</button></div>
+      <div style="font-size:12px;color:var(--gray-500);margin-bottom:12px;">Opens a <b>new visit</b> for the new service: its own visit number and its own invoice, counted separately in the reports. Same payment / insurance. The current visit stays as it is.</div>
+      <div id="ovrs-alert" style="display:none;margin-bottom:12px;padding:10px 12px;border-radius:8px;font-size:13px;background:#fef2f2;color:#991b1b;border:1px solid #fecaca;"></div>
+      <div style="border:1px solid var(--gray-200);border-radius:10px;padding:12px;margin-bottom:12px;background:var(--gray-50,#f9fafb);">
+        <div style="font-size:12px;font-weight:600;color:var(--gray-700);margin-bottom:8px;">Payment method <span style="font-weight:400;color:var(--gray-500);">(same as the current visit unless changed)</span></div>
+        <select id="ovrs-pay" onchange="ovRsPayChanged()" style="${st}margin-bottom:8px;"><option value="self_pay">Self Pay</option><option value="insurance">Insurance</option></select>
+        <div id="ovrs-ins" style="display:none;">
+          <select id="ovrs-company" onchange="ovRsLoadPlans(); ovResendFees(${visitId})" style="${st}margin-bottom:8px;"><option value="">Select insurance...</option></select>
+          <select id="ovrs-plan" style="${st}margin-bottom:8px;"><option value="">Insurance covers (%)...</option>${[70,75,80,85,90,95,100].map(c=>`<option value="${c}">${c}%</option>`).join('')}</select>
+          <input id="ovrs-member" type="text" placeholder="Member number / card no. (optional)" value="${ovEsc(v.member_number||'')}" style="${st}">
+          <div id="ovrs-extra"></div>
+          <button type="button" onclick="ovAddExtraIns('ovrs-extra','ovrs-company')" style="margin-top:8px;padding:6px 12px;background:white;color:var(--primary-color);border:1px dashed var(--primary-color);border-radius:8px;font-size:12px;cursor:pointer;"><i class="fas fa-plus"></i> Add another insurance</button>
+        </div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:16px;">
+        <select id="ovrs-dept" style="${st}"><option value="">— Select new service —</option>${dj.data.map(d=>`<option value="${d.id}">${ovEsc(d.name)}</option>`).join('')}</select>
+        <select id="ovrs-fee" disabled style="${st}"><option value="">— Select a service first —</option></select>
+      </div>
+      <div style="display:flex;gap:10px;"><button id="ovrs-save" onclick="ovResendSave(${visitId})" style="padding:9px 22px;background:#ea580c;color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;">Resend</button>
+      <button onclick="document.getElementById('ovrs-modal').remove()" style="padding:9px 22px;background:white;color:var(--gray-700);border:1px solid var(--gray-200);border-radius:8px;cursor:pointer;">Cancel</button></div></div>`;
+    document.body.appendChild(m);
+    document.getElementById('ovrs-dept').onchange=()=>ovResendFees(visitId);
+    document.getElementById('ovrs-pay').value=(v.payment_type==='insurance'||v.payment_type==='mixed')?'insurance':'self_pay';
+    document.getElementById('ovrs-ins').style.display=document.getElementById('ovrs-pay').value==='insurance'?'block':'none';
+    try{
+      const cj=await (await fetch(window.location.origin+_pBase+'/api.php?endpoint=insurance/companies')).json();
+      const sel=document.getElementById('ovrs-company');
+      (cj.data?.companies||cj.data||[]).forEach(c=>{sel.insertAdjacentHTML('beforeend',`<option value="${c.id}">${ovEsc(c.name)}</option>`);});
+      if(v.insurance_id){ sel.value=v.insurance_id; await ovRsLoadPlans(v.insurance_plan_id||v.package_id||''); }
+      const x=await (await fetch(ovVisAPI+'&action=extra_insurers&visit_id='+visitId)).json();
+      for(const e of (x.data||[])) await ovAddExtraIns('ovrs-extra','ovrs-company',e);
+    }catch(e){}
+  }catch(e){ alert('Failed: '+e.message); }
+}
+async function ovResendFees(visitId){
+  const fee=document.getElementById('ovrs-fee'), dept=document.getElementById('ovrs-dept').value;
+  if(!dept){ fee.disabled=true; fee.innerHTML='<option value="">— Select a service first —</option>'; return; }
+  fee.disabled=true; fee.innerHTML='<option value="">Loading…</option>';
+  try{
+    const pv=(window._ovVisits||{})[visitId]||{}, ins=document.getElementById('ovrs-pay').value==='insurance'?(document.getElementById('ovrs-company').value||0):0, keep=fee.value;
+    const j=await (await fetch(ovVisAPI+'&action=consult_rule&department_id='+dept+'&patient_id='+pv.patient_id+'&insurance_id='+ins)).json();
+    if(!j.success) throw new Error();
+    fee.innerHTML='<option value="">— No consultation fee —</option>'+(j.data.services||[]).map(s=>`<option value="${s.id}">${ovEsc(s.name)} — ${Number(s.eff_price).toLocaleString()}</option>`).join('');
+    if(keep) fee.value=keep;
+    fee.disabled=false;
+  }catch(e){ fee.innerHTML='<option value="">— could not load fees —</option>'; }
+}
+function ovRsPayChanged(){
+  document.getElementById('ovrs-ins').style.display=document.getElementById('ovrs-pay').value==='insurance'?'block':'none';
+  const m=document.getElementById('ovrs-save'); if(m) ovResendFees(parseInt(m.getAttribute('onclick').match(/\d+/)[0]));
+}
+// Coverage of the new visit: fixed rates 70%-100%, as in Open Visit. Pre-selected from the current visit's plan when it is one of them.
+async function ovRsLoadPlans(selectId){
+  const sel=document.getElementById('ovrs-plan'); sel.value='';
+  const cid=document.getElementById('ovrs-company').value; if(!cid||!selectId) return;
+  try{
+    const j=await (await fetch(window.location.origin+_pBase+'/api.php?endpoint=insurance/packages&company_id='+cid)).json();
+    const p=(j.data?.packages||j.data||[]).find(x=>String(x.id)===String(selectId));
+    if(p){ const c=String(Math.round(100-parseFloat(p.copayment_percentage||0))); if([...sel.options].some(o=>o.value===c)) sel.value=c; }
+  }catch(e){}
+}
+async function ovResendSave(visitId){
+  const al=document.getElementById('ovrs-alert'), btn=document.getElementById('ovrs-save'), ds=document.getElementById('ovrs-dept'), fs=document.getElementById('ovrs-fee');
+  const fail=t=>{ al.textContent=t; al.style.display='block'; };
+  al.style.display='none';
+  if(!ds.value) return fail('Select the new service.');
+  if(fs.disabled) return fail('Wait for the consultation fees to load.');
+  const pay=document.getElementById('ovrs-pay').value, company=document.getElementById('ovrs-company').value, plan=document.getElementById('ovrs-plan').value;
+  if(pay==='insurance' && (!company||!plan)) return fail('Select the insurance company and the coverage % (or choose Self Pay).');
+  const extras=pay==='self_pay'?[]:ovCollectExtras('#ovrs-extra');
+  if(extras===null) return fail('Each extra insurance needs a company and a plan (or remove the row).');
+  btn.disabled=true;
+  try{
+    const j=await crPost(ovVisAPI+'&id='+visitId,'PUT',{action:'resend',department_id:parseInt(ds.value),service_id:parseInt(fs.value)||null,
+      payment_type:pay, insurance_id:company?parseInt(company):null, coverage_percent:plan||null,
+      member_number:document.getElementById('ovrs-member').value.trim(), extra_insurances:extras});
+    if(!j.success){ btn.disabled=false; return fail(j.message||'Failed'); }
+    document.getElementById('ovrs-modal').remove(); ovLoadTodayVisits();
+    alert(j.message||'New visit opened');
   }catch(e){ btn.disabled=false; fail('Request failed: '+e.message); }
 }
 
@@ -3090,7 +3262,7 @@ async function ovEditInsurance(visitId){
       </select></div>
     <div id="ovei-ins" style="display:none;">
       <div style="margin-bottom:12px;"><label style="${lbl}">Insurance Company</label><select id="ovei-company" onchange="ovEiLoadPlans()" style="${inp}"><option value="">Select insurance...</option></select></div>
-      <div style="margin-bottom:12px;"><label style="${lbl}">Plan / Package</label><select id="ovei-plan" style="${inp}"><option value="">Select plan...</option></select></div>
+      <div style="margin-bottom:12px;"><label style="${lbl}">Insurance covers (%)</label><select id="ovei-plan" style="${inp}">${ovCoverageOptions()}</select></div>
       <div style="margin-bottom:12px;"><label style="${lbl}">Member Number / Card No. <span style="font-weight:400;color:var(--gray-500);">(optional)</span></label><input id="ovei-member" type="text" value="${ovEsc(v.member_number||'')}" style="${inp}"></div>
       <div id="ovei-extra"></div>
       <button type="button" onclick="ovAddExtraIns('ovei-extra','ovei-company')" style="margin-top:10px;padding:7px 14px;background:white;color:var(--primary-color);border:1px dashed var(--primary-color);border-radius:8px;font-size:13px;cursor:pointer;"><i class="fas fa-plus"></i> Add another insurance</button>
@@ -3106,35 +3278,34 @@ async function ovEditInsurance(visitId){
     const j=await (await fetch(window.location.origin+_pBase+'/api.php?endpoint=insurance/companies')).json();
     const sel=document.getElementById('ovei-company');
     (j.data?.companies||j.data||[]).forEach(c=>{sel.innerHTML+=`<option value="${c.id}">${ovEsc(c.name)}</option>`;});
-    if(v.insurance_id){ sel.value=v.insurance_id; await ovEiLoadPlans(); }
+    if(v.insurance_id){ sel.value=v.insurance_id; await ovEiLoadPlans(visitId); }
     const x=await (await fetch(ovVisAPI+'&action=extra_insurers&visit_id='+visitId)).json();
     for(const e of (x.data||[])) await ovAddExtraIns('ovei-extra','ovei-company',e);
   }catch(e){}
 }
 
-async function ovEiLoadPlans(){
+// Coverage % for the chosen insurer: the fixed rates 70%-100% (any insurer); pre-selected from the visit's current plan when unchanged
+async function ovEiLoadPlans(visitId){
   const sel=document.getElementById('ovei-plan');
-  sel.innerHTML='<option value="">Select plan...</option>';
+  sel.value='';
   const cid=document.getElementById('ovei-company').value;
-  if(!cid) return;
-  try{
-    const j=await (await fetch(window.location.origin+_pBase+'/api.php?endpoint=insurance/packages&company_id='+cid)).json();
-    (j.data?.packages||j.data||[]).forEach(p=>{sel.innerHTML+=`<option value="${p.id}">${ovEsc(p.name)} (${100-parseFloat(p.copayment_percentage||0)}% coverage)</option>`;});
-  }catch(e){}
+  const v=visitId?(window._ovVisits||{})[visitId]:null;
+  if(!cid||!v||String(v.insurance_id)!==String(cid)) return;
+  sel.value=await ovPackageCoverage(cid, v.insurance_plan_id||v.package_id);
 }
 
 async function ovEiSave(visitId){
   const v=window._ovVisits[visitId], al=document.getElementById('ovei-alert'), btn=document.getElementById('ovei-save');
   const pay=document.getElementById('ovei-pay').value, company=document.getElementById('ovei-company').value, plan=document.getElementById('ovei-plan').value;
   al.style.display='none';
-  if(pay!=='self_pay' && (!company||!plan)){ al.textContent='Select the insurance company and the plan / package.'; al.style.display='block'; return; }
+  if(pay!=='self_pay' && (!company||!plan)){ al.textContent='Select the insurance company and the coverage %.'; al.style.display='block'; return; }
   const extras=pay==='self_pay'?[]:ovCollectExtras('#ovei-extra');
-  if(extras===null){ al.textContent='Each extra insurance needs a company and a plan (or remove the row).'; al.style.display='block'; return; }
+  if(extras===null){ al.textContent='Each extra insurance needs a company and a coverage % (or remove the row).'; al.style.display='block'; return; }
   btn.disabled=true;
   try{
     const r=await fetch(ovVisAPI+'&id='+visitId,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({
       action:'change_insurance', payment_type:pay,
-      insurance_id:company?parseInt(company):null, insurance_plan_id:plan?parseInt(plan):null,
+      insurance_id:company?parseInt(company):null, coverage_percent:(pay!=='self_pay'&&plan)?parseFloat(plan):null,
       member_number:document.getElementById('ovei-member').value.trim(), extra_insurances:extras
     })});
     const j=await r.json();
@@ -3674,6 +3845,14 @@ document.addEventListener('DOMContentLoaded', ()=>{
   }
 });
 </script>
+<?php endif; ?>
+<?php require_once __DIR__ . '/includes/auth.php'; if ($subModule == 'open-visit' && canUsePage($pdo, 'workflow.php?module=workflow&sub=closure')): ?>
+<!-- Visit Closure on the same page as Open Visit (same list as workflow.php?sub=closure) -->
+<div id="visit-closure" style="margin-top:28px;">
+  <h2 style="font-size:20px;font-weight:600;"><i class="fas fa-clipboard-check" style="color:#16a34a;"></i> Visit Closure</h2>
+  <p style="color:var(--gray-500);font-size:14px;margin:4px 0 14px;">Close a visit once the patient has left. A visit cannot be closed while the patient is still in a bed or an invoice is unpaid.</p>
+<?php require __DIR__ . '/includes/visit_closure_ui.php'; ?>
+</div>
 <?php endif; ?>
 
 <?php if ($subModule == 'patients-visit' && $currentModule != 'nurse'): ?>
@@ -4600,7 +4779,7 @@ let nqDoneToday = 0;
 async function nqLoad(){
   try{
     // Every department's active queue (waiting + in consultation), regardless of reception/payment status
-    const r = await fetch(nqAPI + '&action=department_queue&department_id=all');
+    const r = await fetch(nqAPI + '&action=department_queue&department_id=all&nurse=1');
     const j = await r.json();
     if(!j.success) return;
 
@@ -4626,15 +4805,23 @@ function nqPills(v){
   return h;
 }
 
+// Minor Surgery, Dental and Physiotherapy take the vital signs themselves when needed: their patients do not wait here.
+// Nursing patients do wait here: no nursing work is accepted before their vital signs (cg_require_vitals)
+const NQ_OWN_VITALS = /minor\s*surg|dental|dentist|physio/i;
+function nqOwnVitals(v){ return NQ_OWN_VITALS.test(v.department_name || ''); }
+
 function nqRenderTables(visits){
     // vitals are per visit: one row per visit, listing all its departments
     const pendMap = new Map();
-    visits.filter(v => !parseInt(v.vitals_count)).forEach(v => {
+    visits.filter(v => !parseInt(v.vitals_count) && !nqOwnVitals(v)).forEach(v => {
       const p = pendMap.get(v.id);
       if(!p) pendMap.set(v.id, {...v});
       else if(v.department_name && !(p.department_name||'').split(', ').includes(v.department_name)) p.department_name = p.department_name ? p.department_name + ', ' + v.department_name : v.department_name;
     });
-    const pending = [...pendMap.values()];
+    // Latest arrival first (Call Next opens the top row)
+    const nqArr = v => String(v.created_at || v.queued_at || v.visit_date || '');
+    const pending = [...pendMap.values()].sort((a, b) => nqArr(b).localeCompare(nqArr(a)) || (parseInt(b.id) || 0) - (parseInt(a.id) || 0));
+    window.nqPendingList = pending;
     const sent = visits.filter(v => parseInt(v.vitals_count));
     const inConsultation = visits.filter(v => ['in_consultation','now_serving'].includes(v.consultation_status));
 
@@ -4661,7 +4848,7 @@ function nqRenderTables(visits){
             <div style="font-weight:600;color:var(--gray-900);">${nqEsc(v.patient_name || (v.first_name+' '+v.last_name))}${nqPills(v)}</div>
           </td>
           <td style="padding:12px 16px;font-size:13px;color:var(--gray-600);">${nqDT(v.created_at || v.queued_at || v.visit_date)}</td>
-          <td style="padding:12px 16px;font-size:13px;">${nqEsc(v.department_name || '—')}</td>
+          <td style="padding:12px 16px;font-size:13px;">${nqEsc(v.department_name || '—')}${v.consultation_status==='done'||v.visit_status==='completed'?'<div style="font-size:11px;font-weight:600;color:#b91c1c;margin-top:2px;">Already seen, vital signs missing</div>':''}</td>
           <td style="padding:12px 16px;text-align:center;">
             <button onclick='nqOpenVitalsModal(${JSON.stringify(v).replace(/'/g,"&#39;")})' style="padding:6px 14px;background:var(--success-color);color:white;border:none;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;">
               <i class="fas fa-heartbeat"></i> Record Vital Signs
@@ -4712,7 +4899,7 @@ async function nqCallNext(){
   btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Loading...';
   try{
     await nqLoad();
-    const next = nqAllVisits.find(v => !parseInt(v.vitals_count));
+    const next = (window.nqPendingList || [])[0] || nqAllVisits.find(v => !parseInt(v.vitals_count));
     if(!next){ alert('No patients waiting in queue.'); return; }
     nqOpenVitalsModal(next);
   }catch(e){ alert('Error: ' + e.message); }
@@ -5008,7 +5195,7 @@ async function nrOpenNotes(visitId){
   try{
     const j = await (await fetch(window.location.origin+_pBase+'/api.php?endpoint=consultation/consult&action=consultation&visit_id='+visitId)).json();
     const list = (j.success && j.data) ? j.data : [];
-    const labels = [['chief_complaint','Chief complaint'],['history','Past medical history'],['examination','Examination'],['diagnosis','Diagnosis'],['differential_diagnosis','Differential diagnosis'],['treatment_plan','Treatment plan'],['notes','Notes'],['outcome','Outcome'],['follow_up_date','Follow-up date']];
+    const labels = [['chief_complaint','Chief complaint'],['history','Past medical history'],['antecedents','Antecedents'],['complement_anamnese','Complement d’anamnèse'],['examination','Examination'],['echographic','Echographic'],['diagnosis','Diagnosis'],['differential_diagnosis','Differential diagnosis'],['treatment_plan','Treatment plan'],['notes','Notes'],['outcome','Outcome'],['follow_up_date','Follow-up date']];
     document.getElementById('nr-notes-body').innerHTML = list.length ? list.map(c=>{
       const f = labels.filter(l=>c[l[0]]).map(l=>'<div style="margin-bottom:8px;"><div style="font-size:11px;font-weight:700;color:var(--gray-500);text-transform:uppercase;">'+l[1]+'</div><div style="white-space:pre-wrap;">'+nqEsc(c[l[0]])+'</div></div>').join('');
       return '<div style="margin-bottom:14px;padding:12px;background:var(--gray-50);border-radius:8px;"><div style="font-size:12px;color:var(--gray-500);margin-bottom:8px;">'+nqEsc(c.department_name||'')+(c.doctor_name?' · Dr. '+nqEsc(c.doctor_name):'')+' · '+nqEsc(c.status||'')+'</div>'+(f||'<div style="color:var(--gray-400);">No notes written yet.</div>')+'</div>';

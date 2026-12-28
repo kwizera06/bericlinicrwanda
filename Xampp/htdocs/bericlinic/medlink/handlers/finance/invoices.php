@@ -234,6 +234,8 @@ if ($method === 'POST') {
 
     // Update invoice paid_amount, balance, status
     $pdo->prepare("UPDATE invoices SET paid_amount=?, balance=?, status=? WHERE id=?")->execute([$newPaid, $newBal, $newStatus, $invoiceId]);
+    require_once __DIR__ . '/../../includes/billing-calc.php';
+    debtSync($pdo, $invoiceId);
 
     // === Assign queue number if not already queued ===
     $visitRow = $pdo->prepare("SELECT department_id, queue_no FROM visits WHERE id=?");

@@ -6,6 +6,7 @@ require_once __DIR__ . '/../../includes/database.php';
 require_once __DIR__ . '/../../includes/finance_posting.php';
 require_once __DIR__ . '/../../includes/activity_log.php';
 require_once __DIR__ . '/../../includes/record_lock.php';
+require_once __DIR__ . '/../../includes/clinical_guard.php'; // nothing new on a closed visit
 require_once __DIR__ . '/../../includes/stock.php';
 require_once __DIR__ . '/../../includes/billing-calc.php';
 require_once __DIR__ . '/../../includes/request_schema.php';
@@ -22,10 +23,21 @@ function syncInvoiceAndJournal(PDO $pdo, int $invoiceId): void {
     $sumStmt = $pdo->prepare("SELECT COALESCE(SUM(total), 0) FROM invoice_items WHERE invoice_id = ?");
     $sumStmt->execute([$invoiceId]);
     $subtotal = (float)$sumStmt->fetchColumn();
+    // Money already received on this invoice: lines may be added, never removed or reduced here (an emptied invoice used to be
+    // deleted together with its payment records). The cashier reverts the payment first, then the item can be changed.
+    $paidChk = $pdo->prepare("SELECT invoice_no, status, subtotal, paid_amount, (SELECT COUNT(*) FROM payment_records pr WHERE pr.invoice_id = invoices.id AND pr.status IN ('completed','written_off')) AS pays FROM invoices WHERE id = ?");
+    $paidChk->execute([$invoiceId]);
+    $paidRow = $paidChk->fetch(PDO::FETCH_ASSOC);
+    if ($paidRow && ($paidRow['status'] === 'paid' || (float)$paidRow['paid_amount'] > 0 || (int)$paidRow['pays'] > 0) && ($subtotal < (float)$paidRow['subtotal'] - 0.01 || $subtotal <= 0)) {
+        throw new RuntimeException((float)$paidRow['paid_amount'] > 0
+            ? 'this item is on invoice ' . $paidRow['invoice_no'] . ', which has ' . number_format((float)$paidRow['paid_amount']) . ' RWF already paid. Ask an administrator to revert invoice ' . $paidRow['invoice_no'] . ' to pending, then change the item.'
+            : 'this item is on invoice ' . $paidRow['invoice_no'] . ', which is already settled. Ask the cashier to correct invoice ' . $paidRow['invoice_no'] . ' first.');
+    }
 
     $invStmt = $pdo->prepare("
-        SELECT i.id, i.visit_id, i.patient_id, i.insurance_id, i.discount, i.tax, i.paid_amount,
+        SELECT i.id, i.visit_id, i.patient_id, i.insurance_id, i.discount, i.tax, i.paid_amount, i.status,
                COALESCE(
+                   " . rateSql('i.visit_id', 'i.insurance_id', 'i.patient_id') . ",
                    (SELECT ip.copayment_percentage FROM patient_insurance pi JOIN insurance_packages ip ON ip.id = pi.package_id WHERE pi.patient_id = p.id AND (pi.id = i.insurance_id OR pi.id = v.insurance_id OR pi.company_id = i.insurance_id OR pi.company_id = v.insurance_id) ORDER BY pi.is_primary DESC LIMIT 1),
                    (SELECT ip.copayment_percentage FROM patient_insurance pi JOIN insurance_packages ip ON ip.id = pi.package_id WHERE pi.patient_id = p.id AND pi.is_primary = 1 LIMIT 1),
                    (SELECT ip.copayment_percentage FROM insurance_packages ip WHERE (ip.company_id = i.insurance_id OR ip.company_id = v.insurance_id) AND ip.status = 'active' LIMIT 1),
@@ -55,16 +67,18 @@ function syncInvoiceAndJournal(PDO $pdo, int $invoiceId): void {
         $pdo->prepare("DELETE FROM payment_records WHERE invoice_id=?")->execute([$invoiceId]);
         $pdo->prepare("DELETE FROM invoice_items WHERE invoice_id=?")->execute([$invoiceId]);
         $pdo->prepare("DELETE FROM invoices WHERE id=?")->execute([$invoiceId]);
+        debtSync($pdo, $invoiceId);
         return;
     }
 
-    $patientDue = fin_split($total, $copayPct)['patient'];
+    $patientDue = beri_patient_due($pdo, $invoiceId, fin_split($total, $copayPct)['patient'], $total);
     $balance = max(0, $patientDue - $paidAmount);
     if ($balance <= 1.05 && $paidAmount > 0) $balance = 0; // rounding tolerance, same as billing.php
-    $status = $balance <= 0 && $total > 0 ? 'paid' : ($paidAmount > 0 ? 'partial' : 'issued');
+    $status = inv_keep_paid($pdo, $invoiceId, $inv['status'], $balance, $balance <= 0 && $total > 0 ? 'paid' : ($paidAmount > 0 ? 'partial' : 'issued'));
 
     $pdo->prepare("UPDATE invoices SET subtotal=?, total=?, balance=?, status=? WHERE id=?")
         ->execute([$subtotal, $total, $balance, $status, $invoiceId]);
+    debtSync($pdo, $invoiceId);
 
     fin_post_invoice_safe($pdo, $invoiceId);
 }
@@ -80,6 +94,15 @@ function nurseRecord(PDO $pdo, int $visitId, int $patientId, ?int $doctorId, str
     $pdo->prepare("INSERT INTO nurse_doctor_links (visit_id, patient_id, doctor_id, nurse_id, kind, summary) VALUES (?,?,?,?,?,?)")
         ->execute([$visitId, $patientId, $doctorId, $_SESSION['user_id'] ?? null, $kind, mb_substr($summary, 0, 2000)]);
     return (int)$pdo->lastInsertId();
+}
+
+// A deleted procedure also leaves the nurse's "what I did" list in the patient file (one line: the newest that names it)
+function nurseRecordRemove(PDO $pdo, int $visitId, string $desc): void {
+    if (!$visitId || trim($desc) === '') return;
+    try {
+        $pdo->prepare("DELETE FROM nurse_doctor_links WHERE visit_id = ? AND kind = 'procedure' AND summary LIKE ? ORDER BY (summary = ?) DESC, id DESC LIMIT 1")
+            ->execute([$visitId, '%' . $desc . '%', $desc]);
+    } catch (PDOException $e) { /* table not created yet: nothing recorded */ }
 }
 
 $method = $_SERVER['REQUEST_METHOD'];
@@ -145,7 +168,7 @@ if ($method === 'GET') {
         $limit    = min(100, max(10, (int)($_GET['limit'] ?? 20)));
         $offset   = ($page - 1) * $limit;
 
-        $where  = ["mo.order_type = 'procedure'", "mo.ordered_at >= ? AND mo.ordered_at < DATE_ADD(?, INTERVAL 1 DAY)"];
+        $where  = ["mo.order_type = 'procedure'", "p.id IS NOT NULL AND (mo.visit_id IS NULL OR v.status <> 'cancelled')", "mo.ordered_at >= ? AND mo.ordered_at < DATE_ADD(?, INTERVAL 1 DAY)"];
         $params = [$dateFrom, $dateTo];
 
         if ($visitId) { $where[] = "mo.visit_id = ?"; $params[] = $visitId; }
@@ -158,7 +181,7 @@ if ($method === 'GET') {
 
         $ws = 'WHERE ' . implode(' AND ', $where);
 
-        $cnt = $pdo->prepare("SELECT COUNT(*) FROM medical_orders mo LEFT JOIN patients p ON p.id=mo.patient_id $ws");
+        $cnt = $pdo->prepare("SELECT COUNT(*) FROM medical_orders mo LEFT JOIN patients p ON p.id=mo.patient_id LEFT JOIN visits v ON v.id=mo.visit_id $ws");
         $cnt->execute($params);
         $total = (int)$cnt->fetchColumn();
 
@@ -267,6 +290,7 @@ if ($method === 'POST') {
         if (!in_array($kind, ['procedure', 'prescription', 'sample', 'consumable'], true)) error('Invalid kind', 422);
         if (!$visitId || !$patientId) error('visit_id and patient_id are required', 422);
         if ($summary === '') error('Nothing to record', 422);
+        cg_require_vitals($pdo, $visitId); // nursing patients: vital signs first
         $vq = $pdo->prepare("SELECT 1 FROM visits WHERE id = ? AND patient_id = ?");
         $vq->execute([$visitId, $patientId]);
         if (!$vq->fetchColumn()) error('Visit not found for this patient', 404);
@@ -287,6 +311,8 @@ if ($method === 'POST') {
         $visit = $vq->fetch();
         if (!$visit) error('Visit not found for this patient', 404);
         if ($visit['status'] === 'cancelled') error('Visit is cancelled', 409);   // a completed visit is reopened below when new items are billed
+        cg_require_open($pdo, $visitId, 'record items used on it'); // but never a closed one
+        cg_require_vitals($pdo, $visitId); // nursing patients: vital signs first
         record_require_unlocked($pdo, 'visit', $visitId);
         $uid = $_SESSION['user_id'] ?? null;
         require_once __DIR__ . '/../../includes/finance_schema.php';
@@ -295,18 +321,20 @@ if ($method === 'POST') {
         $adm = $pdo->prepare("SELECT 1 FROM bed_assignments WHERE visit_id = ? AND status = 'active' LIMIT 1");
         $adm->execute([$visitId]);
         $reqDept = (int)($input['department_id'] ?? 0);
-        $storeId = dept_store_id($pdo, $adm->fetchColumn() ? 4 : ($reqDept ?: 53));   // 53 = Nursing Services store (nurse screen, no department), 4 = IPD; a doctor's visit department draws from its own store
-        if (!$storeId) { $pdo->rollBack(); error('Department store not found', 500); }
+        // The department in charge gives from its own store (4 = IPD while admitted; the nurse screen sends no department = Nursing).
+        // A department without an active store uses the Nursing store.
+        $storeId = patient_stock_store_id($pdo, $adm->fetchColumn() ? 4 : ($reqDept ?: NURSING_DEPT_ID));
+        if (!$storeId) { $pdo->rollBack(); error('No department store and no Nursing store is set up', 500); }
 
         $foreign = visitForeignTariff($pdo, $visitId);
         $company = (!$foreign && $visit['insurance_id'] && in_array($visit['payment_type'], ['insurance', 'mixed'], true)) ? (int)$visit['company_id'] : 0;
-        $copay = $company ? getPatientCopayPercentage($pdo, $patientId, $company) : 100.0;
+        $copay = $company ? (visitRate($pdo, $visitId, $company) ?? getPatientCopayPercentage($pdo, $patientId, $company)) : 100.0;
         if ($company && $copay >= 100 && $visit['payment_type'] !== 'insurance') $company = 0;
 
         $iq = $pdo->prepare("SELECT name, selling_price, is_medication FROM items WHERE id = ? AND is_active = 1");
         $invoiceNo = null; $invoiceId = 0;   // created with the first billable line; a line with bill=false only deducts stock
         $ii = $pdo->prepare("INSERT INTO invoice_items (invoice_id," . ($hasItemCol ? 'item_id' : 'service_id') . ",description,category,quantity,unit_price,insurance_price,patient_topup,apply_insurance,discount,total) VALUES (?,?,?,?,?,?,?,0,?,0,?)");
-        $names = [];
+        $names = []; $warnings = [];
         foreach ($lines as $l) {
             $itemId = (int)$l['item_id']; $qty = (int)$l['quantity'];
             $iq->execute([$itemId]);
@@ -315,6 +343,14 @@ if ($method === 'POST') {
             $price = (float)$it['selling_price'];
             $covered = false;   // insurer has no price (or 0) for it → not covered: patient pays the self-pay price in full
             if ($company && ($ins = insurerItemPrice($pdo, $itemId, $company)) !== null) { $price = $ins; $covered = true; }
+            elseif ($company && $company === beri_insurer_id($pdo)) $covered = true;   // BERI insurance covers it at the self-pay price
+            // Never blocks care: a shortfall is still recorded and the store goes negative ("owed"), shown in red in My Department Store
+            // and filled first by the next approved requisition. The nurse is told.
+            $have = stock_available($pdo, $itemId, $storeId);
+            if ($have + 0.0001 < $qty) {
+                if (!isset($storeName)) { $sn = $pdo->prepare('SELECT name FROM stores WHERE id = ?'); $sn->execute([$storeId]); $storeName = (string)$sn->fetchColumn(); }
+                $warnings[] = $it['name'] . ': only ' . (float)$have . ' in ' . $storeName . ', ' . (float)($qty - $have) . ' recorded as owed. Request it from the Main Store.';
+            }
             stock_consume($pdo, $itemId, $qty, $storeId, 'nurse_use', $visitId, 'Nurse use — visit #' . $visitId, $uid);
             if (array_key_exists('bill', $l) && !filter_var($l['bill'], FILTER_VALIDATE_BOOLEAN)) { $names[] = $it['name'] . ' x' . $qty . ' (not billed)'; continue; }
             if (!$invoiceId) {
@@ -328,7 +364,7 @@ if ($method === 'POST') {
             $names[] = $it['name'] . ' x' . $qty;
         }
         if ($invoiceId) { settleUncoveredDrugInvoice($pdo, $invoiceId); recalcInvoice($pdo, $invoiceId); }
-        if ($invoiceId && $visit['status'] === 'completed') $pdo->prepare("UPDATE visits SET status='in_progress', completed_at=NULL, completed_by=NULL WHERE id=?")->execute([$visitId]);
+        if ($invoiceId && $visit['status'] === 'completed') $pdo->prepare("UPDATE visits SET status='in_progress', completed_at=NULL, completed_by=NULL WHERE id=? AND closed_at IS NULL")->execute([$visitId]);
         // Same transaction: the stock, the bill and what the doctor sees in the patient file succeed or fail together
         $kind = ($input['kind'] ?? '') === 'consumable' ? 'consumable' : 'prescription';
         $summary = trim((string)($input['summary'] ?? '')) ?: implode(', ', $names);
@@ -337,7 +373,7 @@ if ($method === 'POST') {
         catch (RuntimeException $e) { $pdo->rollBack(); error($e->getMessage(), 422); }
         $pdo->commit();
         log_activity($pdo, 'CREATE', 'procedures', 'Nurse used: ' . implode(', ', $names) . " (Visit: $visitId, Invoice: " . ($invoiceNo ?: 'none') . ")", $invoiceId ?: null, $invoiceNo);
-        success(['invoice_no' => $invoiceNo], 'Recorded', 201);
+        success(['invoice_no' => $invoiceNo, 'warnings' => $warnings], $warnings ? 'Recorded. Not enough stock: ' . implode(' ', $warnings) : 'Recorded', 201);
     }
 
     // POST ?action=start — mark procedure as in_progress
@@ -345,10 +381,11 @@ if ($method === 'POST') {
         $orderId = (int)($input['order_id'] ?? $id ?? 0);
         if (!$orderId) error('order_id required', 422);
 
-        $chk = $pdo->prepare("SELECT mo.id, mo.status, mo.description, p.first_name, p.last_name, p.patient_no FROM medical_orders mo LEFT JOIN patients p ON p.id=mo.patient_id WHERE mo.id=? AND mo.order_type='procedure'");
+        $chk = $pdo->prepare("SELECT mo.id, mo.visit_id, mo.status, mo.description, p.first_name, p.last_name, p.patient_no FROM medical_orders mo LEFT JOIN patients p ON p.id=mo.patient_id WHERE mo.id=? AND mo.order_type='procedure'");
         $chk->execute([$orderId]);
         $order = $chk->fetch();
         if (!$order) error('Procedure order not found', 404);
+        cg_require_vitals($pdo, (int)$order['visit_id']); // nursing patients: vital signs first
         if ($order['status'] !== 'ordered') error('Only an ordered procedure can be started (current status: ' . $order['status'] . ').', 409);
 
         $pdo->prepare("UPDATE medical_orders SET status='in_progress' WHERE id=?")->execute([$orderId]);
@@ -412,6 +449,7 @@ if ($method === 'POST') {
 
     // POST ?action=direct_delete — delete order/item immediately without permission, sync invoice & GL journal
     if ($action === 'direct_delete') {
+        require_once __DIR__ . '/../../includes/clinical_guard.php'; cg_boot($pdo); // records can only be changed by their author
         // Everyone except admins and cashiers/finance must go through Deletion Requests; admin approval executes the removal
         $uid = (int)($_SESSION['user_id'] ?? 0);
         $rs = $pdo->prepare("SELECT GROUP_CONCAT(r.slug) FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ?");
@@ -423,7 +461,8 @@ if ($method === 'POST') {
         $visitId    = (int)($input['visit_id'] ?? 0);
 
         if (!$entityType || !$entityId) error('entity_type and entity_id required', 422);
-        if (in_array($entityType, ['lab','lab_order'], true) && in_array('nurse', $slugs, true) && !array_intersect($slugs, ['admin','administrator','accountant','cashier','finance']) && empty($_SESSION['user_data']['is_admin'])) error('Nurses cannot delete lab tests', 403);
+        // Lab orders: whoever ordered it (nurses included) may delete it while the lab has no result and the bill line is not paid
+        if (in_array($entityType, ['lab','lab_order'], true) && function_exists('ensureOrderInvoiceLink')) { try { ensureOrderInvoiceLink($pdo); } catch (Throwable $e) {} }
 
         $pdo->beginTransaction();
         try {
@@ -443,24 +482,28 @@ if ($method === 'POST') {
                 $invItem = $iiStmt->fetch();
 
                 if ($invItem) {
+                cg_guard($pdo, 'order_item_procedure', $entityId, true, null, cg_order_bill_open($pdo, 'procedure', $entityId)); // only the one who ordered / recorded it; a closed visit does not block an unpaid bill line
                     $invId = (int)$invItem['inv_id'];
                     $vId = (int)$invItem['visit_id'];
                     $deletedDesc = $invItem['description'];
                     $patientNo = $invItem['patient_no'];
 
+                    // A nurse's medicine / consumable goes back into the store it was taken from
+                    stock_return_nurse_line($pdo, $entityId);
                     // Delete invoice item
                     $pdo->prepare("DELETE FROM invoice_items WHERE id = ?")->execute([$entityId]);
 
                     // If it was a procedure/lab/radiology order, remove from medical_orders too
                     if ($invItem['category'] === 'procedure') {
-                        $pdo->prepare("DELETE FROM medical_orders WHERE visit_id = ? AND order_type = 'procedure' AND (description = ? OR description LIKE ?)")
-                            ->execute([$vId, $deletedDesc, '%' . $deletedDesc . '%']);
+                        $pdo->prepare("DELETE FROM medical_orders WHERE visit_id = ? AND order_type = 'procedure' AND (description = ? OR description LIKE ?) ORDER BY (description = ?) DESC, id DESC LIMIT 1")
+                            ->execute([$vId, $deletedDesc, '%' . $deletedDesc . '%', $deletedDesc]);
+                        nurseRecordRemove($pdo, $vId, $deletedDesc);
                     } elseif ($invItem['category'] === 'lab') {
-                        $pdo->prepare("DELETE FROM medical_orders WHERE visit_id = ? AND order_type = 'lab' AND (description = ? OR description LIKE ?)")
-                            ->execute([$vId, $deletedDesc, '%' . $deletedDesc . '%']);
+                        $pdo->prepare("DELETE FROM medical_orders WHERE visit_id = ? AND order_type = 'lab' AND (description = ? OR description LIKE ?) ORDER BY (description = ?) DESC, id DESC LIMIT 1")
+                            ->execute([$vId, $deletedDesc, '%' . $deletedDesc . '%', $deletedDesc]);
                     } elseif ($invItem['category'] === 'radiology') {
-                        $pdo->prepare("DELETE FROM medical_orders WHERE visit_id = ? AND order_type = 'radiology' AND (description = ? OR description LIKE ?)")
-                            ->execute([$vId, $deletedDesc, '%' . $deletedDesc . '%']);
+                        $pdo->prepare("DELETE FROM medical_orders WHERE visit_id = ? AND order_type = 'radiology' AND (description = ? OR description LIKE ?) ORDER BY (description = ?) DESC, id DESC LIMIT 1")
+                            ->execute([$vId, $deletedDesc, '%' . $deletedDesc . '%', $deletedDesc]);
                     }
 
                     // Recalculate invoice & sync journal entry
@@ -476,13 +519,14 @@ if ($method === 'POST') {
                         $vId = (int)$mo['visit_id'];
 
                         $pdo->prepare("DELETE FROM medical_orders WHERE id = ?")->execute([$entityId]);
+                        if (($mo['order_type'] ?? '') === 'procedure') nurseRecordRemove($pdo, $vId, $deletedDesc);
 
                         // Clean up matching invoice item if any
                         $invItemStmt = $pdo->prepare("
                             SELECT ii.id, ii.invoice_id 
                             FROM invoice_items ii 
                             JOIN invoices i ON i.id = ii.invoice_id 
-                            WHERE i.visit_id = ? AND (ii.description = ? OR ii.description LIKE ?)
+                            WHERE i.visit_id = ? AND (ii.description = ? OR ii.description LIKE ?) ORDER BY (i.status = 'paid' OR i.paid_amount > 0), ii.id DESC LIMIT 1
                         ");
                         $invItemStmt->execute([$vId, $deletedDesc, '%' . $deletedDesc . '%']);
                         $matched = $invItemStmt->fetchAll();
@@ -500,36 +544,34 @@ if ($method === 'POST') {
                 $rxStmt->execute([$entityId]);
                 $rx = $rxStmt->fetch();
                 if (!$rx) error('Prescription not found', 404);
-
-                $deletedDesc = $rx['prescription_no'];
-                $patientNo = $rx['patient_no'];
                 $vId = (int)$rx['visit_id'];
 
                 // Get prescription items to match drug names
                 $piStmt = $pdo->prepare("SELECT pi.*, i.name AS drug_name FROM pharmacy_prescription_items pi LEFT JOIN items i ON i.id = pi.item_id WHERE pi.prescription_id = ?");
                 $piStmt->execute([$entityId]);
                 $rxItems = $piStmt->fetchAll();
+                // Every item's bill line unpaid (pending / payment reverted): a closed visit does not block the prescriber
+                $rxOpen = (bool)$rxItems;
+                foreach ($rxItems as $rxi) if (!cg_order_bill_open($pdo, 'pharmacy', (int)$rxi['id'])) { $rxOpen = false; break; }
+                cg_guard($pdo, 'prescription', $entityId, true, null, $rxOpen); // only the prescriber may delete it
+
+                $deletedDesc = $rx['prescription_no'];
+                $patientNo = $rx['patient_no'];
+
+                // Each item's own bill line (linked line first): exact even when the same drug was prescribed twice on the visit
+                $rxLines = [];
+                foreach ($rxItems as $rxi) {
+                    $line = rx_item_invoice_line($pdo, $rxi + ['item_name' => $rxi['drug_name'], 'rx_created_at' => $rx['created_at']], $vId);
+                    if ($line) $rxLines[(int)$line['id']] = (int)$line['invoice_id'];
+                }
 
                 // Delete prescription items & prescription
                 $pdo->prepare("DELETE FROM pharmacy_prescription_items WHERE prescription_id = ?")->execute([$entityId]);
                 $pdo->prepare("DELETE FROM pharmacy_prescriptions WHERE id = ?")->execute([$entityId]);
 
-                // Find matching invoice items for this visit
-                foreach ($rxItems as $rxi) {
-                    $medName = $rxi['drug_name'] ?: $rxi['instructions'];
-                    $invItemStmt = $pdo->prepare("
-                        SELECT ii.id, ii.invoice_id 
-                        FROM invoice_items ii 
-                        JOIN invoices i ON i.id = ii.invoice_id 
-                        WHERE i.visit_id = ? AND ii.category IN ('medication', 'pharmacy', 'drug')
-                          AND (ii.service_id = ? OR ii.description = ? OR ii.description LIKE ?)
-                    ");
-                    $invItemStmt->execute([$vId, (int)$rxi['item_id'], $medName, '%' . $medName . '%']);
-                    $matched = $invItemStmt->fetchAll();
-                    foreach ($matched as $mi) {
-                        $pdo->prepare("DELETE FROM invoice_items WHERE id = ?")->execute([(int)$mi['id']]);
-                        syncInvoiceAndJournal($pdo, (int)$mi['invoice_id']);
-                    }
+                foreach ($rxLines as $lineId => $lineInv) {
+                    $pdo->prepare("DELETE FROM invoice_items WHERE id = ?")->execute([$lineId]);
+                    syncInvoiceAndJournal($pdo, $lineInv); // refuses (rolls back) if that invoice is paid
                 }
             } elseif ($entityType === 'lab' || $entityType === 'lab_order') {
                 // entityId is medical_orders.id
@@ -537,23 +579,32 @@ if ($method === 'POST') {
                 $moStmt->execute([$entityId]);
                 $mo = $moStmt->fetch();
                 if (!$mo) error('Lab order not found', 404);
+                cg_guard($pdo, 'order_item_lab', $entityId, true, null, cg_order_bill_open($pdo, 'lab', $entityId)); // only the one who ordered it; a closed visit does not block an unpaid bill line
 
                 $deletedDesc = $mo['description'];
                 $patientNo = $mo['patient_no'];
                 $vId = (int)$mo['visit_id'];
 
-                $pdo->prepare("DELETE FROM medical_orders WHERE id = ?")->execute([$entityId]);
+                if (trim((string)($mo['result'] ?? '')) !== '' || ($mo['status'] ?? '') === 'completed')
+                    throw new RuntimeException('The laboratory has already entered the result of "' . $deletedDesc . '", so it can no longer be deleted.');
 
-                // Find matching invoice item
+                // The bill line of this order: the linked one, else the newest matching lab line (unpaid invoices first)
                 $invItemStmt = $pdo->prepare("
-                    SELECT ii.id, ii.invoice_id 
-                    FROM invoice_items ii 
-                    JOIN invoices i ON i.id = ii.invoice_id 
-                    WHERE i.visit_id = ? AND ii.category = 'lab'
-                      AND (ii.description = ? OR ii.description LIKE ?)
+                    SELECT ii.id, ii.invoice_id, i.invoice_no, i.status AS inv_status, i.paid_amount
+                    FROM invoice_items ii
+                    JOIN invoices i ON i.id = ii.invoice_id
+                    WHERE i.visit_id = ? AND i.status <> 'cancelled' AND " . (!empty($mo['invoice_item_id']) ? "ii.id = " . (int)$mo['invoice_item_id'] : "ii.category IN ('lab','laboratory')
+                      AND (ii.description = ? OR ii.description LIKE ?)") . "
+                    ORDER BY (i.status = 'paid' OR i.paid_amount > 0), ii.id DESC LIMIT 1
                 ");
-                $invItemStmt->execute([$vId, $deletedDesc, '%' . $deletedDesc . '%']);
+                $invItemStmt->execute(!empty($mo['invoice_item_id']) ? [$vId] : [$vId, $deletedDesc, '%' . $deletedDesc . '%']);
                 $matched = $invItemStmt->fetchAll();
+                foreach ($matched as $mi) {
+                    if ($mi['inv_status'] === 'paid' || (float)$mi['paid_amount'] > 0)
+                        throw new RuntimeException('"' . $deletedDesc . '" is on invoice ' . $mi['invoice_no'] . ', which the patient has already paid. Ask reception to refund or correct the bill first.');
+                }
+
+                $pdo->prepare("DELETE FROM medical_orders WHERE id = ?")->execute([$entityId]);
                 foreach ($matched as $mi) {
                     $pdo->prepare("DELETE FROM invoice_items WHERE id = ?")->execute([(int)$mi['id']]);
                     syncInvoiceAndJournal($pdo, (int)$mi['invoice_id']);
@@ -570,20 +621,23 @@ if ($method === 'POST') {
             success(['id' => $entityId], 'Item deleted and invoice/journal synced successfully');
         } catch (Exception $e) {
             if ($pdo->inTransaction()) $pdo->rollBack();
+            if ($e instanceof RuntimeException && !$e instanceof PDOException) error($e->getMessage(), 409); // a reason the user can act on
             error('Failed to delete item: ' . $e->getMessage(), 500);
         }
     }
 
     // POST ?action=update_qty — change quantity of a billed item, recalculate invoice & journal. Blocked once the invoice has payments.
     if ($action === 'update_qty') {
+        require_once __DIR__ . '/../../includes/clinical_guard.php'; cg_boot($pdo); // records can only be changed by their author
         $entityType = $input['entity_type'] ?? '';
         $entityId   = (int)($input['entity_id'] ?? 0);
         $newQty     = (int)($input['quantity'] ?? 0);
         if (!$entityType || !$entityId || $newQty < 1) error('entity_type, entity_id and quantity (minimum 1) required', 422);
+        if ($entityType === 'prescription_item') inv_link_cols($pdo); // before the transaction (may ALTER)
 
         $pdo->beginTransaction();
         try {
-            $invItem = null; $rxItemId = 0; $delta = null; $patientNo = null; $label = '';
+            $invItem = null; $rxItemId = 0; $patientNo = null; $label = '';
 
             if ($entityType === 'procedure' || $entityType === 'item') {
                 // entityId = invoice_items.id
@@ -591,27 +645,31 @@ if ($method === 'POST') {
                 $s->execute([$entityId]);
                 $invItem = $s->fetch();
                 if (!$invItem) error('Item not found', 404);
+                cg_guard($pdo, 'order_item_procedure', $entityId, false, null, cg_order_bill_open($pdo, 'procedure', $entityId)); // only the one who ordered / recorded it; unpaid bill line = editable on a closed visit
             } elseif ($entityType === 'prescription_item') {
-                // entityId = pharmacy_prescription_items.id; change the prescribed qty and apply the same difference to the billed line
-                $s = $pdo->prepare("SELECT pi.*, pp.visit_id, pp.status AS rx_status, p.patient_no, i.name AS drug_name FROM pharmacy_prescription_items pi JOIN pharmacy_prescriptions pp ON pp.id = pi.prescription_id JOIN patients p ON p.id = pp.patient_id LEFT JOIN items i ON i.id = pi.item_id WHERE pi.id = ?");
+                // entityId = pharmacy_prescription_items.id; change the prescribed qty and the exact line it was billed on (the same medicine may be ordered more than once)
+                $s = $pdo->prepare("SELECT pi.*, pp.visit_id, pp.created_at AS rx_created_at, pp.status AS rx_status, p.patient_no, i.name AS item_name FROM pharmacy_prescription_items pi JOIN pharmacy_prescriptions pp ON pp.id = pi.prescription_id JOIN patients p ON p.id = pp.patient_id LEFT JOIN items i ON i.id = pi.item_id WHERE pi.id = ?");
                 $s->execute([$entityId]);
                 $rxi = $s->fetch();
                 if (!$rxi) error('Prescription item not found', 404);
+                cg_guard($pdo, 'order_item_pharmacy', $entityId, false, null, cg_order_bill_open($pdo, 'pharmacy', $entityId)); // only the prescriber; unpaid bill line = editable on a closed visit
                 if (in_array($rxi['rx_status'], ['dispensed_full', 'dispensed_partial'], true) || ($rxi['status'] ?? '') === 'dispensed') error('Already dispensed; quantity cannot be edited', 409);
                 $rxItemId = $entityId;
-                $delta = $newQty - (int)$rxi['quantity'];
-                $patientNo = $rxi['patient_no']; $label = $rxi['drug_name'] ?: 'Prescription item';
-                $m = $pdo->prepare("SELECT ii.*, i.visit_id FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE i.visit_id = ? AND ii.category IN ('medication','pharmacy','drug') AND (ii.service_id = ? OR ii.description = ? OR ii.description LIKE ?) ORDER BY ii.id DESC LIMIT 1");
-                $m->execute([(int)$rxi['visit_id'], (int)$rxi['item_id'], $label, '%' . $label . '%']);
-                $invItem = $m->fetch() ?: null;
+                $patientNo = $rxi['patient_no']; $label = $rxi['item_name'] ?: 'Prescription item';
+                $invItem = rx_item_invoice_line($pdo, $rxi, (int)$rxi['visit_id']);
+                if ($invItem) {
+                    $invItem['visit_id'] = (int)$rxi['visit_id'];
+                    if (inv_link_cols($pdo)) $pdo->prepare("UPDATE invoice_items SET source_type = 'rx_item', source_id = ? WHERE id = ?")->execute([$entityId, (int)$invItem['id']]); // matched once: linked from now on
+                }
             } elseif ($entityType === 'lab' || $entityType === 'lab_order') {
                 // entityId = medical_orders.id; quantity lives on the billed line only
                 $s = $pdo->prepare("SELECT mo.*, p.patient_no FROM medical_orders mo JOIN patients p ON p.id = mo.patient_id WHERE mo.id = ?");
                 $s->execute([$entityId]);
                 $mo = $s->fetch();
                 if (!$mo) error('Lab order not found', 404);
-                $m = $pdo->prepare("SELECT ii.*, i.visit_id FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE i.visit_id = ? AND ii.category = 'lab' AND (ii.description = ? OR ii.description LIKE ?) ORDER BY ii.id DESC LIMIT 1");
-                $m->execute([(int)$mo['visit_id'], $mo['description'], '%' . $mo['description'] . '%']);
+                cg_guard($pdo, 'order_item_lab', $entityId, false, null, cg_order_bill_open($pdo, 'lab', $entityId)); // only the one who ordered it; unpaid bill line = editable on a closed visit
+                $m = $pdo->prepare("SELECT ii.*, i.visit_id FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE i.visit_id = ? AND ii.category = 'lab' AND (ii.id = ? OR ii.description = ? OR ii.description LIKE ?) ORDER BY (ii.id = ?) DESC, ii.id DESC LIMIT 1");
+                $m->execute([(int)$mo['visit_id'], (int)($mo['invoice_item_id'] ?? 0), $mo['description'], '%' . $mo['description'] . '%', (int)($mo['invoice_item_id'] ?? 0)]); // its own line first: the same test may be ordered more than once
                 $invItem = $m->fetch();
                 if (!$invItem) error('This lab order has no billed item to edit', 404);
                 $patientNo = $mo['patient_no']; $label = $mo['description'];
@@ -624,13 +682,14 @@ if ($method === 'POST') {
                 $patientNo = $patientNo ?? ($invItem['patient_no'] ?? null);
                 $label = $label ?: $invItem['description'];
                 record_require_unlocked($pdo, 'visit', (int)$invItem['visit_id']);
-                $ist = $pdo->prepare("SELECT status, paid_amount FROM invoices WHERE id = ? FOR UPDATE");
+                $ist = $pdo->prepare("SELECT invoice_no, status, paid_amount FROM invoices WHERE id = ? FOR UPDATE");
                 $ist->execute([$invId]);
                 $inv = $ist->fetch();
-                if ($inv && ($inv['status'] === 'paid' || (float)$inv['paid_amount'] > 0)) error('Invoice already paid; item cannot be edited', 409);
+                if ($inv && ($inv['status'] === 'paid' || (float)$inv['paid_amount'] > 0)) error((float)$inv['paid_amount'] > 0
+                    ? 'This item is on invoice ' . $inv['invoice_no'] . ', which has ' . number_format((float)$inv['paid_amount']) . ' RWF already paid. Ask the cashier to revert invoice ' . $inv['invoice_no'] . ' to pending, then change the quantity.'
+                    : 'This item is on invoice ' . $inv['invoice_no'] . ', which is already settled. Ask the cashier to correct invoice ' . $inv['invoice_no'] . ' first.', 409);
 
-                $qty = $delta === null ? $newQty : (int)$invItem['quantity'] + $delta;
-                if ($qty < 1) error('Billed quantity would drop below 1', 422);
+                $qty = $newQty;
                 $pdo->prepare("UPDATE invoice_items SET quantity = ?, total = GREATEST(0, ROUND(? * unit_price - COALESCE(discount,0), 2)) WHERE id = ?")
                     ->execute([$qty, $qty, (int)$invItem['id']]);
                 $sum = $pdo->prepare("SELECT COALESCE(SUM(total),0) FROM invoice_items WHERE invoice_id = ?");
@@ -705,6 +764,7 @@ if ($method === 'DELETE') {
     $pdo->beginTransaction();
     try {
         $pdo->prepare("DELETE FROM medical_orders WHERE id = ?")->execute([$id]);
+        nurseRecordRemove($pdo, (int)$order['visit_id'], (string)$order['description']);
 
         // Clean up matching invoice items and sync
         if (!empty($order['visit_id'])) {
@@ -712,7 +772,7 @@ if ($method === 'DELETE') {
                 SELECT ii.id, ii.invoice_id 
                 FROM invoice_items ii 
                 JOIN invoices i ON i.id = ii.invoice_id 
-                WHERE i.visit_id = ? AND ii.category = 'procedure' AND (ii.description = ? OR ii.description LIKE ?)
+                WHERE i.visit_id = ? AND ii.category = 'procedure' AND (ii.description = ? OR ii.description LIKE ?) ORDER BY (i.status = 'paid' OR i.paid_amount > 0), ii.id DESC LIMIT 1
             ");
             $invItemStmt->execute([(int)$order['visit_id'], $order['description'], '%' . $order['description'] . '%']);
             $matched = $invItemStmt->fetchAll();

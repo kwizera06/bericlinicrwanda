@@ -108,6 +108,33 @@ function canUsePage(PDO $pdo, string ...$urlPrefixes): bool {
 }
 }
 
+// Stock officers: the only people who approve stock requests and issue from the store, whatever their department
+// (administrators and storekeepers; storekeper = the old spelling of the storekeeper role).
+if (!function_exists('isStockOfficer')) {
+function isStockOfficer(): bool {
+    $s = array_map('strtolower', (array)($_SESSION['user_data']['role_slugs'] ?? []));
+    return (bool)array_intersect($s, ['admin', 'storekeeper', 'storekeper']);
+}
+}
+
+// May this user see how much the stores hold? Stock officers, and roles given an inventory page in Roles & Access.
+// Everyone else (department staff) never sees the store balance.
+if (!function_exists('canSeeStoreStock')) {
+function canSeeStoreStock(PDO $pdo): bool {
+    static $memo = null;
+    return $memo ??= isStockOfficer() || canUsePage($pdo, 'inventory.php', 'inventory-opening.php', 'inventory-workspace.php');
+}
+}
+
+// Inventory reads that show store balances (quantities, values, movements)
+if (!function_exists('apiStockReadActions')) {
+function apiStockReadActions(): array {
+    return ['stock', 'stock_summary', 'stock_report', 'stock_batches_report', 'store_batches', 'item_stock_details', 'movements',
+            'dashboard_stats', 'other_stock', 'expired_items', 'stock_alerts', 'stock_issues', 'drug_performance', 'opening_stock',
+            'list_adjustments', 'preview_revert_consumption', 'ws_stock', 'ws_report', 'ws_where'];
+}
+}
+
 // Pages that allow a write (POST/PUT/DELETE) to a finance or stock endpoint — the user needs any one of them.
 // [] = no page check for this endpoint/action.
 if (!function_exists('apiWritePages')) {
@@ -121,6 +148,7 @@ function apiWritePages(string $endpoint, string $action): array {
     if ($endpoint === 'assets/asset-management') return ['assets.php'];
     if ($endpoint === 'insurance/settlement') return ['insurance.php?module=insurance&sub=receivables'];
     if ($endpoint === 'insurance/prices') return ['insurance.php?module=insurance&sub=insurance-prices'];
+    if ($endpoint === 'records/manage') return ['manage-records.php'];   // which record type exactly: rm_can() in includes/record_rights.php
     if ($endpoint === 'procedures/procedures' && $action === 'nurse_use') return ['nursing.php', 'ward.php', 'procedures.php'];
     if (strpos($endpoint, 'pharmacy/') === 0) {
         // Doctors write prescriptions from their own pages; everything else (dispense, POS, stock) is pharmacy work
@@ -135,6 +163,8 @@ function apiWritePages(string $endpoint, string $action): array {
         return ['inventory.php'];
     }
     if (strpos($endpoint, 'requests/') === 0) return ['requests.php', 'procurement.php', 'dashboard.php'];
+    if ($endpoint === 'procurement/procurement') return ['procurement.php'];
+    if ($endpoint === 'documents/archive') return ['digital-archive.php'];
     if (strpos($endpoint, 'procurement/') === 0) return ['procurement.php', 'inventory.php'];
     if ($endpoint === 'requisitions') return ['requisitions.php', 'internal-requisition.php', 'requests.php', 'procurement.php'];
     return [];
@@ -151,10 +181,13 @@ function canRerouteVisits(PDO $pdo): bool {
 }
 }
 
-// Every authenticated staff member (doctors included) may open any visit. Kept as a single choke point
+// Every authenticated staff member (doctors included) may open any visit, except a doctor whose patient an administrator gave to
+// another doctor (includes/doctor_switch.php). Kept as a single choke point
 // for the callers in api.php and consultation.php.
 if (!function_exists('canAccessVisit')) {
 function canAccessVisit(PDO $pdo, int $visitId): bool {
-    return true;
+    require_once __DIR__ . '/doctor_switch.php';
+    $uid = (int)($_SESSION['user_id'] ?? 0);
+    return !isset(dsw_lost($pdo, $uid)['visits'][$visitId]) || isUserAdmin($pdo);
 }
 }

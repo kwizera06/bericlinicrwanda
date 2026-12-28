@@ -43,9 +43,10 @@ function ins_invoice_rows(PDO $pdo, int $insuranceId, int $month = 0, int $year 
                                AND a.linked_insurance_id = i.insurance_id), 0) AS insurer_share,
                    COALESCE((SELECT SUM(l.settled_amount) FROM insurance_settlement_lines l
                              JOIN insurance_settlements s ON s.id = l.settlement_id AND s.status = 'posted'
-                             WHERE l.invoice_id = i.id), 0) AS insurer_settled
+                             WHERE l.invoice_id = i.id AND s.insurance_id = $insuranceId), 0) AS insurer_settled,
+                   NOT (i.insurance_id <=> $insuranceId) AS beri_part, i.beri_share
             FROM invoices i
-            WHERE i.insurance_id = ? AND i.payment_type IN ('insurance','mixed') AND i.status <> 'cancelled'";
+            WHERE ((i.insurance_id = ? AND i.payment_type IN ('insurance','mixed'))" . ($insuranceId === beri_insurer_id($pdo) ? " OR i.beri_share > 0" : '') . ") AND i.status <> 'cancelled'";
     $params = [$insuranceId];
     if ($month) { $sql .= " AND MONTH(i.created_at) = ?"; $params[] = $month; }
     if ($year)  { $sql .= " AND YEAR(i.created_at) = ?";  $params[] = $year; }
@@ -56,6 +57,8 @@ function ins_invoice_rows(PDO $pdo, int $insuranceId, int $month = 0, int $year 
     foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
         $r['total']         = round((float)$r['total'], 2);
         $r['insurer_share'] = round((float)$r['insurer_share'], 2);
+        // employee who used another insurer: BERI's bill is only the part it covers
+        if ($r['beri_part']) $r['total'] = $r['insurer_share'] = round((float)$r['beri_share'], 2);
         $r['insurer_settled'] = round((float)$r['insurer_settled'], 2);
         $r['patient_share'] = round($r['total'] - $r['insurer_share'], 2);
         $r['outstanding']   = round($r['insurer_share'] - $r['insurer_settled'], 2);
@@ -140,7 +143,7 @@ try {
                 LEFT JOIN patient_insurance pi ON pi.id = m.pid
                 LEFT JOIN insurance_packages ip ON ip.id = pi.package_id
                 WHERE m.pid IS NOT NULL
-                   OR EXISTS (SELECT 1 FROM invoices x WHERE x.patient_id = p.id AND x.insurance_id = ? AND x.payment_type IN ('insurance','mixed') AND x.status <> 'cancelled')
+                   OR EXISTS (SELECT 1 FROM invoices x WHERE x.patient_id = p.id AND ((x.insurance_id = ? AND x.payment_type IN ('insurance','mixed'))" . ($insuranceId === beri_insurer_id($pdo) ? " OR x.beri_share > 0" : '') . ") AND x.status <> 'cancelled')
                 ORDER BY p.first_name, p.last_name
             ");
             $stmt->execute([$insuranceId, $insuranceId]);
@@ -191,7 +194,8 @@ try {
             $isPrivate = ($insuranceId == 14 || strtolower($company['name']) === 'private');
             $whereClause = $isPrivate
                 ? "(i.payment_type = 'self_pay' OR v.payment_type = 'self_pay' OR i.insurance_id = 14 OR v.insurance_id = 14 OR pi_ins.company_id = 14)"
-                : "i.insurance_id = ? AND i.payment_type IN ('insurance','mixed') AND i.status <> 'cancelled'";
+                : "((i.insurance_id = ? AND i.payment_type IN ('insurance','mixed'))" . ($insuranceId === beri_insurer_id($pdo) ? " OR i.beri_share > 0" : '') . ") AND i.status <> 'cancelled'";
+            $beriPart = $isPrivate ? '0' : "NOT (i.insurance_id <=> $insuranceId)";   // BERI insurance: employees who used another insurer, kept on their own row
 
             // Group by visit_id so one row = one patient visit (a visit may have multiple invoices)
             $stmt = $pdo->prepare("
@@ -207,7 +211,7 @@ try {
                     pi_ins.member_number,
                     pi_ins.principal_member_number,
                     COALESCE(ip.copayment_percentage, " . ($isPrivate ? "100" : "15") . ") AS copayment_percentage,
-                    SUM(ii.total) AS gross_total
+                    SUM(ii.total) AS gross_total, $beriPart AS beri_part
                 FROM invoices i
                 JOIN invoice_items ii ON ii.invoice_id = i.id
                 LEFT JOIN service_catalog sc ON sc.id = ii.service_id
@@ -215,11 +219,11 @@ try {
                 LEFT JOIN visits v ON v.id = i.visit_id
                 LEFT JOIN patient_insurance pi_ins ON pi_ins.id = (SELECT MIN(px.id) FROM patient_insurance px WHERE px.patient_id = p.id AND px.company_id = ?)
                 LEFT JOIN insurance_packages ip ON ip.id = pi_ins.package_id
-                WHERE {$whereClause}
+                WHERE {$whereClause}" . ($isPrivate ? '' : " AND ii.is_private = 0") . "
                   AND MONTH(i.created_at) = ?
                   AND YEAR(i.created_at) = ?
                 GROUP BY i.visit_id, v.visit_no, p.id, p.first_name, p.last_name, p.date_of_birth, p.gender,
-                         pi_ins.member_number, pi_ins.principal_member_number, ip.copayment_percentage
+                         pi_ins.member_number, pi_ins.principal_member_number, ip.copayment_percentage, beri_part
                 ORDER BY visit_date ASC
             ");
             if ($isPrivate) {
@@ -230,34 +234,44 @@ try {
             $rows = $stmt->fetchAll();
 
             // Insurer share per visit comes from the ledger rows (same figure as Balance / Months / Patients)
-            $shareByVisit = [];
+            $shareByVisit = $beriLines = [];
             if (!$isPrivate) foreach (ins_invoice_rows($pdo, $insuranceId, $month, $year) as $ir) {
-                $k = (int)$ir['visit_id'] . '|' . (int)$ir['patient_id'];
+                $k = (int)$ir['visit_id'] . '|' . (int)$ir['patient_id'] . '|' . (int)$ir['beri_part'];
                 $shareByVisit[$k] = ($shareByVisit[$k] ?? 0) + $ir['insurer_share'];
+                if ($ir['beri_part']) $beriLines[$k] = ($beriLines[$k] ?? []) + (beri_split($pdo, (int)$ir['id'])['lines'] ?? []);   // BERI's part of each bill line
             }
 
             // Every invoice item lands in exactly ONE column, decided by the same rule the ledger uses for revenue
             // (fin_revenue_key), so the columns add up to the bill and nothing is counted twice.
             $itemStmt = $pdo->prepare("
-                SELECT i.visit_id, i.patient_id, LOWER(TRIM(COALESCE(ii.category,''))) AS c, LOWER(TRIM(COALESCE(sc.speciality,''))) AS s, SUM(ii.total) AS t
+                SELECT i.visit_id, i.patient_id, LOWER(TRIM(COALESCE(ii.category,''))) AS c, LOWER(TRIM(COALESCE(sc.speciality,''))) AS s, SUM(ii.total) AS t, $beriPart AS beri_part
                 FROM invoices i
                 JOIN invoice_items ii ON ii.invoice_id = i.id
                 LEFT JOIN service_catalog sc ON sc.id = ii.service_id
                 JOIN patients p ON p.id = i.patient_id
                 LEFT JOIN visits v ON v.id = i.visit_id
                 LEFT JOIN patient_insurance pi_ins ON pi_ins.id = (SELECT MIN(px.id) FROM patient_insurance px WHERE px.patient_id = p.id AND px.company_id = ?)
-                WHERE {$whereClause}
+                WHERE {$whereClause}" . ($isPrivate ? '' : " AND ii.is_private = 0") . "
                   AND MONTH(i.created_at) = ?
                   AND YEAR(i.created_at) = ?
-                GROUP BY i.visit_id, i.patient_id, c, s
+                GROUP BY i.visit_id, i.patient_id, c, s, beri_part
             ");
             $itemStmt->execute($isPrivate ? [$insuranceId, $month, $year] : [$insuranceId, $insuranceId, $month, $year]);
             $bucketOf = ['rev_consultation' => 'consult', 'rev_accommodation' => 'hosp', 'rev_lab' => 'lab', 'rev_radiology' => 'imaging', 'rev_pharmacy' => 'med'];
             $buckets = [];
             foreach ($itemStmt->fetchAll() as $it) {
                 $col = $bucketOf[fin_revenue_key($it['c'], $it['s'])] ?? 'proc'; // nursing, dentistry, surgery, emergency, physio, ... = procedures
-                $k = (int)$it['visit_id'] . '|' . (int)$it['patient_id'];
+                $k = (int)$it['visit_id'] . '|' . (int)$it['patient_id'] . '|' . (int)$it['beri_part'];
                 $buckets[$k][$col] = ($buckets[$k][$col] ?? 0) + (float)$it['t'];
+            }
+
+            if ($beriLines) {   // rows of employees who used another insurer: BERI's part only, each line in its column
+                $ids = implode(',', array_merge(...array_map('array_keys', array_values($beriLines))) ?: [0]);
+                $cat = $pdo->query("SELECT ii.id, LOWER(TRIM(COALESCE(ii.category,''))) AS c, LOWER(TRIM(COALESCE(sc.speciality,''))) AS s FROM invoice_items ii LEFT JOIN service_catalog sc ON sc.id = ii.service_id WHERE ii.id IN ($ids)")->fetchAll(PDO::FETCH_UNIQUE);
+                foreach ($beriLines as $k => $parts) {
+                    $buckets[$k] = [];
+                    foreach ($parts as $iid => $amt) { $col = $bucketOf[fin_revenue_key($cat[$iid]['c'], $cat[$iid]['s'])] ?? 'proc'; $buckets[$k][$col] = ($buckets[$k][$col] ?? 0) + $amt; }
+                }
             }
 
             $processedItems = [];
@@ -272,8 +286,9 @@ try {
                 $copayPct = (float)($row['copayment_percentage'] ?? 100);
 
                 // Columns are the FULL (100%) bill; patient pays copay%, insurer pays the rest.
-                $key     = (int)$row['visit_id'] . '|' . (int)$row['patient_id'];
+                $key     = (int)$row['visit_id'] . '|' . (int)$row['patient_id'] . '|' . (int)$row['beri_part'];
                 $bk      = $buckets[$key] ?? [];
+                if ($row['beri_part'] && ($grossBill = $shareByVisit[$key] ?? 0) <= 0) continue;   // the bill to BERI is its part only
                 $consult = round($bk['consult'] ?? 0, 0);
                 $hosp    = round($bk['hosp'] ?? 0, 0);
                 $lab     = round($bk['lab'] ?? 0, 0);
@@ -567,6 +582,7 @@ try {
                 'wht' => $lineWht,
                 'net' => $lineNet,
                 'settled' => $alloc,
+                'beri_part' => !empty($row['beri_part']),
             ];
             $remaining = round($remaining - $alloc, 2);
         }
@@ -594,11 +610,13 @@ try {
         $chkInvoice = $pdo->prepare("SELECT balance, insurer_paid_amount FROM invoices WHERE id = ?");
         $markPaid = $pdo->prepare("UPDATE invoices SET status = 'paid' WHERE id = ? AND balance <= 0.005");
 
+        $updBeri = $pdo->prepare("UPDATE invoices SET beri_paid = beri_paid + ? WHERE id = ?");   // BERI's part is followed apart from the insurer's
         foreach ($lines as $line) {
             $insLine->execute([
                 $settlementId, $line['invoice_id'], $line['insurer_share'], $line['patient_share'],
                 $line['writeoff'], $line['wht'], $line['net'], $line['settled']
             ]);
+            if ($line['beri_part']) { $updBeri->execute([$line['settled'], $line['invoice_id']]); continue; }
             $updInvoice->execute([$line['settled'], $line['invoice_id']]);
             $chkInvoice->execute([$line['invoice_id']]);
             $inv = $chkInvoice->fetch(PDO::FETCH_ASSOC);

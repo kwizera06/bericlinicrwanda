@@ -45,8 +45,9 @@ function claimInvoices(PDO $pdo, int $insuranceId, string $ym): array {
                         FROM invoices i
                         JOIN journal_entries je ON je.reference_type IN ('invoice','invoice_adj') AND je.reference_id = CAST(i.id AS CHAR)
                         JOIN journal_entry_lines jl ON jl.journal_entry_id = je.id AND jl.account_id IN (?, ?)
-                        WHERE COALESCE((SELECT px.company_id FROM patient_insurance px WHERE px.id = i.insurance_id AND px.patient_id = i.patient_id), i.insurance_id) = ?
-                          AND i.payment_type IN ('insurance','mixed') AND DATE_FORMAT(i.created_at, '%Y-%m') = ?
+                        WHERE ((i.payment_type IN ('insurance','mixed') AND COALESCE((SELECT px.company_id FROM patient_insurance px WHERE px.id = i.insurance_id AND px.patient_id = i.patient_id), i.insurance_id) = ?)
+                               " . ($insuranceId === beri_insurer_id($pdo) ? "OR (i.beri_share > 0 AND jl.account_id <> " . fin_acct($pdo, 'ar_general') . ")" : '') . ")
+                          AND DATE_FORMAT(i.created_at, '%Y-%m') = ?
                         GROUP BY i.id HAVING insurer_share > 0.005 ORDER BY i.id");
     $q->execute([fin_insurer_acct($pdo, $insuranceId), fin_acct($pdo, 'ar_general'), $insuranceId, $ym]);
     return $q->fetchAll();
@@ -60,7 +61,7 @@ function claimSummary(PDO $pdo, array $c): array {
     if ($ids) {
         $in = implode(',', $ids);
         $settled = round((float)$pdo->query("SELECT COALESCE(SUM(l.settled_amount), 0) FROM insurance_settlement_lines l
-                                             JOIN insurance_settlements s ON s.id = l.settlement_id AND s.status = 'posted' WHERE l.invoice_id IN ($in)")->fetchColumn(), 2);
+                                             JOIN insurance_settlements s ON s.id = l.settlement_id AND s.status = 'posted' AND s.insurance_id = " . (int)$c['insurance_id'] . " WHERE l.invoice_id IN ($in)")->fetchColumn(), 2);
     }
     $r = $pdo->prepare("SELECT status, COALESCE(SUM(amount), 0) AS amt, COUNT(*) AS n FROM insurance_claim_rejections WHERE claim_id = ? AND status <> 'voided' GROUP BY status");
     $r->execute([$c['id']]);

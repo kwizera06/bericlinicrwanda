@@ -3,6 +3,7 @@
 // Enhanced invoice generation with consultation fee integration
 
 require_once __DIR__ . '/../../includes/database.php';
+require_once __DIR__ . '/../../includes/beri_employee.php';
 
 function jsonResponse($d, $s = 200) {
     http_response_code($s);
@@ -75,7 +76,7 @@ function recalcInvoiceWithConsultationFee(PDO $pdo, int $invoiceId): void {
     $discount = (float)($inv['discount'] ?? 0);
     $tax = (float)($inv['tax'] ?? 0);
     $total = max(0, $subtotal - $discount + $tax);
-    $balance = max(0, $total - (float)($inv['paid_amount'] ?? 0));
+    $balance = max(0, beri_patient_due($pdo, $invoiceId, $total, $total) - (float)($inv['paid_amount'] ?? 0));
     if ($balance <= 1.05 && ((float)($inv['paid_amount'] ?? 0) > 0 || $total == 0)) {
         $balance = 0;
     }
@@ -106,7 +107,7 @@ try {
                        p.first_name, p.last_name, p.patient_no,
                        v.visit_no, v.visit_date, v.visit_type,
                        COALESCE(ic.name, ic2.name, ic3.name) AS insurance_company,
-                       COALESCE(ip.copayment_percentage, ip2.copayment_percentage, ip3.copayment_percentage, 100) AS copayment_percentage,
+                       COALESCE(" . rateSql('i.visit_id', 'i.insurance_id', 'i.patient_id') . ", ip.copayment_percentage, ip2.copayment_percentage, ip3.copayment_percentage, 100) AS copayment_percentage,
                        d.name AS department_name
                 FROM invoices i
                 JOIN patients p ON p.id = i.patient_id
@@ -359,6 +360,8 @@ try {
 
         // Add item to invoice
         if ($action2 === 'add_item') {
+            require_once __DIR__ . '/../../includes/billing-calc.php';
+            if (invoiceInDebt($pdo, (int)$id)) error('This bill is in Debt. Put the new item on a new bill.', 409);
             $qty = max(1, (int)($input['quantity'] ?? 1));
             $price = (float)($input['unit_price'] ?? 0);
             $disc = (float)($input['discount'] ?? 0);

@@ -96,8 +96,8 @@ function authenticateUser($email, $password) {
     require_once __DIR__ . '/../../includes/session.php';
     app_session_start();
     
-    // Regenerate session ID to prevent session fixation
-    session_regenerate_id(true);
+    // A new, empty session with a new id: nothing of an earlier user, and no session fixation
+    app_session_new_person();
     
     $_SESSION['user_id'] = $user['id'];
     $_SESSION['employee_id'] = $user['employee_id'];

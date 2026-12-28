@@ -19,6 +19,19 @@ function findInvoiceItem(PDO $pdo, int $visitId, ?int $serviceId, string $name, 
     return (int)$stmt->fetchColumn();
 }
 
+// Cancels everything still waiting for the visits matched by $where (alias v): the visits themselves, their open
+// orders and their department referrals, so no queue shows them again. Finished work is left as it is.
+function patientOffQueues(PDO $pdo, string $where, int $arg): void {
+    $ids = $pdo->prepare("SELECT v.id FROM visits v WHERE $where");
+    $ids->execute([$arg]);
+    $ids = array_map('intval', $ids->fetchAll(PDO::FETCH_COLUMN));
+    if (!$ids) return;
+    $in = implode(',', $ids);
+    $pdo->exec("UPDATE medical_orders SET status = 'cancelled' WHERE visit_id IN ($in) AND status NOT IN ('completed','cancelled')");
+    try { $pdo->exec("UPDATE visit_department_history SET status = 'cancelled' WHERE visit_id IN ($in) AND status IN ('pending','in_progress')"); } catch (PDOException $e) {}
+    $pdo->exec("UPDATE visits SET status = 'cancelled' WHERE id IN ($in) AND status <> 'cancelled'");
+}
+
 // Clinical records are removed; their billing is adjusted through billing-calc.php so invoices,
 // balances and journals stay consistent. Financial records are never erased — they are reversed/cancelled.
 function performDeletion(PDO $pdo, string $type, int $id): void {
@@ -43,6 +56,11 @@ function performDeletion(PDO $pdo, string $type, int $id): void {
         removeInvoiceItem($pdo, $id); // a procedure is an invoice line
     } elseif ($type === 'invoice') {
         cancelInvoice($pdo, $id, 'Invoice deleted');
+    } elseif ($type === 'archive_document') {   // Digital Archive: the record is only marked deleted, its file and history stay
+        $q = $pdo->prepare("SELECT legal_hold FROM documents WHERE id = ?"); $q->execute([$id]);
+        if ($q->fetchColumn()) throw new Exception('This document is under legal hold.');
+        $pdo->prepare("UPDATE documents SET status = 'deleted' WHERE id = ?")->execute([$id]);
+        $pdo->prepare("INSERT INTO document_access_log (document_id, user_id, action, ip, detail) VALUES (?,?,'delete',?,'deletion request approved')")->execute([$id, (int)($_SESSION['user_id'] ?? 0) ?: null, $_SERVER['REMOTE_ADDR'] ?? null]);
     } elseif ($type === 'journal_entry') {
         reverseJournalEntry($pdo, $id, 'reversal', (string)$id, 'Deleted via deletion request');
     }
@@ -123,6 +141,9 @@ function executeDeletion(PDO $pdo, array $req, int $executedBy): void {
                 err('This patient has existing records (' . implode(', ', $recordTypes) . ') and cannot be deleted. The request has been automatically rejected.');
             }
 
+            // The database may have no foreign keys, so nothing cascades by itself: take the patient off every
+            // queue (nurse, doctor, lab, departments) by cancelling what is still open for them
+            patientOffQueues($pdo, 'v.patient_id = ?', $entityId);
             // Non-admins can only delete patients with no records
             $pdo->prepare("DELETE FROM patient_insurance WHERE patient_id = ?")->execute([$entityId]);
             $pdo->prepare("DELETE FROM patients WHERE id = ?")->execute([$entityId]);

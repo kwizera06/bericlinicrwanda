@@ -58,6 +58,10 @@ function recBA(array $b, array $o = []): string {
 // Surgery
 function recSurg(array $s): string {
     $id = (int)$s['id'];
+    if (($s['kind'] ?? '') === 'proc') // procedure done from the Procedures page (medical_orders)
+        return rec_put("mp$id", ['t' => 'Procedure', 'pid' => (int)$s['patient_id'], 'pn' => $s['pname'] ?? '', 'pno' => $s['patient_no'] ?? '',
+            'dx' => lcut(($s['procedure_name'] ?? '') . (($s['status'] ?? '') !== '' ? ' · ' . $s['status'] : '')), 'dr' => $s['surgeon_name'] ?? '',
+            'd' => ldate($s['scheduled_date'] ?? ''), 'vn' => $s['visit_no'] ?? '', 'src' => "Procedures module › order #$id"]);
     return rec_put("su$id", ['t' => 'Surgery', 'pid' => (int)$s['patient_id'], 'pn' => $s['pname'] ?? '', 'pno' => $s['patient_no'] ?? '',
         'dx' => lcut(($s['procedure_name'] ?? '') . (($s['status'] ?? '') !== '' ? ' · ' . $s['status'] : '')), 'dr' => ($s['surgeon_name'] ?? '') !== '' ? $s['surgeon_name'] : ($s['doctor'] ?? ''),
         'd' => ldate($s['scheduled_date'] ?? ''), 'vn' => $s['visit_no'] ?? '', 'src' => "Theatre module › surgery #$id"]);

@@ -218,6 +218,7 @@ async function rptLoad(resetPage){
       const isInsVisit = !isPrivate && (vg.payment_type==='insurance'||vg.payment_type==='mixed');
       const copayPct = isPrivate ? 100 : (vg.copayment_percentage != null ? parseFloat(vg.copayment_percentage) : 100);
 
+      const privAmt = vg.invoices.reduce((s,i)=>s+(i.items||[]).reduce((a,it)=>a+(+it.is_private?parseFloat(it.total||0):0),0),0); // items of an insured patient charged as private
       // insOwes = total − patient share per invoice (top-ups stay with the patient), same as server stats
       let insOwes = 0;
       if(isInsVisit && copayPct < 100){
@@ -266,7 +267,7 @@ async function rptLoad(resetPage){
               <th style="padding:4px 8px;text-align:right;">Total</th>
             </tr></thead><tbody>
             ${inv.items.map(it=>`<tr style="border-bottom:1px solid var(--gray-100);">
-              <td style="padding:4px 8px;">${rEsc(it.description)}</td>
+              <td style="padding:4px 8px;">${rEsc(it.description)}${+it.is_private?' <span style="padding:1px 6px;border-radius:8px;font-size:9px;font-weight:700;background:#c2410c;color:#fff;">PRIVATE</span>':''}</td>
               <td style="padding:4px 8px;text-align:center;"><span style="padding:1px 6px;border-radius:8px;font-size:9px;background:#f3e8ff;color:#6b21a8;">${rEsc(it.category)}</span></td>
               <td style="padding:4px 8px;text-align:center;">${it.quantity}</td>
               <td style="padding:4px 8px;text-align:right;">${rFmt(it.unit_price)}</td>
@@ -347,7 +348,7 @@ async function rptLoad(resetPage){
         <td style="padding:10px 12px;font-size:12px;">${rEsc(vg.date)}</td>
         <td style="padding:10px 12px;"><div style="font-weight:600;font-size:12px;">${rEsc(vg.patient_name)}</div><div style="font-size:11px;color:var(--gray-500);">${rEsc(vg.patient_no)}</div></td>
         <td style="padding:10px 12px;font-size:12px;"><span style="padding:2px 8px;border-radius:10px;font-size:10px;font-weight:600;background:${!isPrivate?'#dbeafe':'#f3f4f6'};color:${!isPrivate?'#1e40af':'#6b21a8'};">${!isPrivate?'<i class="fas fa-shield-alt" style="margin-right:3px;"></i>Insurance':'Private'}</span></td>
-        <td style="padding:10px 12px;font-size:12px;">${!isPrivate?`<div style="font-weight:600;color:var(--gray-900);">${rEsc(vg.insurance_name)}</div>${copayPct!=null?`<span style="padding:1px 6px;border-radius:8px;font-size:10px;background:#ede9fe;color:#7c3aed;font-weight:600;">${copayPct}% Copay</span>`:''}`:'<span style="color:var(--gray-500);">Private (100%)</span>'}</td>
+        <td style="padding:10px 12px;font-size:12px;">${!isPrivate?`<div style="font-weight:600;color:var(--gray-900);">${rEsc(vg.insurance_name)}</div>${privAmt>0?`<div style="font-size:10px;font-weight:700;color:#c2410c;">+ Private: ${rFmt(privAmt)} RWF</div>`:''}${copayPct!=null?`<span style="padding:1px 6px;border-radius:8px;font-size:10px;background:#ede9fe;color:#7c3aed;font-weight:600;">${copayPct}% Copay</span>`:''}`:'<span style="color:var(--gray-500);">Private (100%)</span>'}</td>
         <td style="padding:10px 12px;text-align:center;font-size:11px;">${vg.payment_method?'<span style="padding:2px 8px;border-radius:10px;background:#f3f4f6;color:#374151;font-weight:600;">'+formatPayMethod(vg.payment_method)+'</span>':'<span style="color:var(--gray-400);">—</span>'}</td>
         <td style="padding:10px 12px;text-align:right;font-weight:700;">${rFmt(vg.total)}</td>
         <td style="padding:10px 12px;text-align:right;color:var(--success-color);">${rFmt(vg.paid)}</td>
@@ -470,7 +471,7 @@ async function rptShowDetail(kind,key){
         (inv.items||[]).forEach(it=>{if((it.category||'other')===key){
           const amt=parseFloat(it.total)||0;
           // items carry no payment info: paid is the invoice's paid share, pro-rated
-          add(inv,{inv:inv.invoice_no,ref:'',det:(it.description||'')+' ×'+(parseInt(it.quantity)||1),billed:amt,paid:tot?invPaid(inv)*amt/tot:0});
+          add(inv,{inv:inv.invoice_no,ref:'',det:(it.description||'')+(+it.is_private?' (PRIVATE)':'')+' ×'+(parseInt(it.quantity)||1),billed:amt,paid:tot?invPaid(inv)*amt/tot:0});
         }});
       }
     });

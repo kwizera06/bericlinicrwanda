@@ -2047,7 +2047,7 @@ pfLoad();
     <h3 style="font-size:16px;font-weight:600;"><i class="fas fa-hand-holding-usd" style="color:var(--primary-color);"></i> Outstanding Debts</h3>
     <div style="display:flex;gap:8px;align-items:center;">
       <select id="debt-status" onchange="debtLoad()" style="padding:8px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;">
-        <option value="outstanding">Outstanding</option><option value="cleared">Cleared</option><option value="written_off">Written off</option><option value="all">All</option>
+        <option value="outstanding">Outstanding</option><option value="cleared">Cleared</option><option value="written_off">Written off</option><option value="reverted">Back to cashier</option><option value="all">All</option>
       </select>
       <button onclick="debtLoad()" style="padding:8px 14px;background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;cursor:pointer;font-size:12px;"><i class="fas fa-sync-alt"></i></button>
     </div>
@@ -2068,7 +2068,7 @@ pfLoad();
 const debtAPI = (typeof _apiBase !== 'undefined' ? _apiBase : 'api.php') + '?endpoint=patients/billing';
 let debtRows = [], debtAccounts = [];
 function dEsc(s){return String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
-const debtStatusStyle = {outstanding:'background:#fef3c7;color:#92400e', cleared:'background:#d1fae5;color:#065f46', written_off:'background:#fee2e2;color:#991b1b'};
+const debtStatusStyle = {outstanding:'background:#fef3c7;color:#92400e', cleared:'background:#d1fae5;color:#065f46', written_off:'background:#fee2e2;color:#991b1b', reverted:'background:#f3f4f6;color:#4b5563'};
 
 async function debtLoad(){
   const tbody = document.getElementById('debt-tbody');

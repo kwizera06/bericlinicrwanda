@@ -39,6 +39,67 @@ if ($method === 'GET' && $action === 'my_lab_results') {
     success($st->fetchAll());
 }
 
+// GET ?action=doctor_feed — the doctor's bell (includes/header.php):
+//  patients: every patient waiting in the doctor's department (users.department_id) who arrived in the last 24 h, newest first;
+//            key = visit:department, so the page pops a notice once per arrival (a referral to this department is a new arrival)
+//  lab_edits: lab result edit requests this user may approve (admin, or Approvals > Lab Edit Requests)
+//  reopens:   requests to reopen a closed visit / a completed consultation this user may approve (admin, or Approvals > Visit Requests)
+//  updates:   unread decisions on this user's own requests (reopen / lab edit), last 7 days
+if ($method === 'GET' && $action === 'doctor_feed') {
+    $u = $pdo->prepare("SELECT department_id FROM users WHERE id = ?");
+    $u->execute([$currentUserId]);
+    $dept = (int)$u->fetchColumn();
+    $isDoc = in_array('doctor', notification_roles($pdo, $currentUserId), true);
+    $patients = [];
+    if ($dept && $isDoc) {
+        $st = $pdo->prepare("
+            SELECT x.visit_id, x.department_id, x.arrived_at, v.visit_no, v.patient_id, v.chief_complaint, d.name AS department_name,
+                   CONCAT(p.first_name, ' ', p.last_name) AS patient_name, p.patient_no,
+                   ((SELECT COUNT(*) FROM vital_signs_records vr WHERE vr.visit_id = v.id) + (SELECT COUNT(*) FROM inpatient_vitals iv WHERE iv.visit_id = v.id)) AS vitals_count
+            FROM (
+                SELECT v.id AS visit_id, v.department_id, COALESCE(v.queued_at, v.created_at) AS arrived_at FROM visits v
+                 WHERE v.department_id = ? AND v.closed_at IS NULL AND v.status IN ('open','in_progress')
+                   AND (v.consultation_status IS NULL OR v.consultation_status IN ('', 'waiting'))
+                UNION
+                SELECT h.visit_id, h.department_id, COALESCE(h.referred_at, h.created_at) FROM visit_department_history h JOIN visits hv ON hv.id = h.visit_id
+                 WHERE h.department_id = ? AND h.status = 'pending' AND hv.closed_at IS NULL AND hv.status <> 'cancelled' AND hv.department_id <> h.department_id
+            ) x
+            JOIN visits v ON v.id = x.visit_id JOIN patients p ON p.id = v.patient_id LEFT JOIN departments d ON d.id = x.department_id
+            WHERE x.arrived_at >= NOW() - INTERVAL 24 HOUR
+            ORDER BY x.arrived_at DESC LIMIT 50");
+        $st->execute([$dept, $dept]);
+        $patients = $st->fetchAll(PDO::FETCH_ASSOC);
+    }
+    require_once __DIR__ . '/../../includes/lab_rules.php';
+    require_once __DIR__ . '/../../includes/approvers.php';
+    $canLab = appr_can($pdo, APPR_LAB_PAGE); $canVisit = appr_can($pdo, APPR_VISIT_PAGE);
+    $reopens = [];
+    if ($canVisit) {
+        try {
+            $ro = $pdo->prepare("SELECT r.id, r.visit_id, r.kind, r.reason, r.requested_at, v.visit_no, COALESCE(rd.name, d.name) AS department,
+                    CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
+                    TRIM(CONCAT(COALESCE(u.first_name,''),' ',COALESCE(u.last_name,''))) AS requested_by_name
+                FROM visit_reopen_requests r JOIN visits v ON v.id = r.visit_id JOIN patients p ON p.id = v.patient_id
+                LEFT JOIN departments d ON d.id = v.department_id LEFT JOIN departments rd ON rd.id = r.department_id LEFT JOIN users u ON u.id = r.requested_by
+                WHERE r.status = 'pending' AND COALESCE(r.requested_by, 0) <> ? ORDER BY r.id DESC LIMIT 50");
+            $ro->execute([$currentUserId]);
+            $reopens = $ro->fetchAll(PDO::FETCH_ASSOC);
+        } catch (Throwable $e) {} // table not created yet
+    }
+    $up = $pdo->prepare("SELECT id, type, title, message, created_at FROM notifications
+        WHERE target_user_id = ? AND is_read = 0 AND type IN ('reopen_decision','lab_edit_decision','doctor_switch') AND created_at >= NOW() - INTERVAL 7 DAY ORDER BY id DESC LIMIT 20");
+    $up->execute([$currentUserId]);
+    $updates = $up->fetchAll(PDO::FETCH_ASSOC);
+    $le = $pdo->prepare("SELECT er.id, er.entity_id AS order_id, er.entity_name, er.reason, er.requested_at,
+            TRIM(CONCAT(COALESCE(u.first_name,''),' ',COALESCE(u.last_name,''))) AS requested_by_name
+        FROM edit_requests er LEFT JOIN users u ON u.id = er.requested_by
+        WHERE er.entity_type = ? AND er.status = 'pending' AND er.requested_by <> ? ORDER BY er.requested_at DESC LIMIT 50");
+    $le->execute([LAB_EDIT_TYPE, $currentUserId]);
+    $labEdits = $canLab ? $le->fetchAll(PDO::FETCH_ASSOC) : [];
+    success(['patients' => $patients, 'lab_edits' => $labEdits, 'reopens' => $reopens, 'updates' => $updates,
+             'can_lab' => $canLab, 'can_visit' => $canVisit, 'is_doctor' => $isDoc, 'department_id' => $dept]);
+}
+
 // Reception follow-up: visits whose lab results are all ready (no test names, no results)
 if ($action === 'reception_results' || $action === 'patient_notified'
     || ($method === 'POST' && (json_decode(file_get_contents('php://input'), true)['action'] ?? '') === 'patient_notified')) {

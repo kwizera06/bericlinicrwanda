@@ -24,4 +24,12 @@ if ($canDebtors): ?>
   <button class="ins-tab <?php echo $subModule=='doctor-performance'?'active':'';?>" onclick="location.href='report.php?module=reports&sub=doctor-performance'" style="padding:8px 20px;border:none;border-radius:8px;font-size:14px;font-weight:500;cursor:pointer;<?php echo $subModule=='doctor-performance'?'background:var(--primary-color);color:white;':'background:transparent;color:var(--gray-600);';?>"><i class="fas fa-user-md"></i> Doctor Performance</button>
   <button class="ins-tab <?php echo $subModule=='nurse-performance'?'active':'';?>" onclick="location.href='report.php?module=reports&sub=nurse-performance'" style="padding:8px 20px;border:none;border-radius:8px;font-size:14px;font-weight:500;cursor:pointer;<?php echo $subModule=='nurse-performance'?'background:var(--primary-color);color:white;':'background:transparent;color:var(--gray-600);';?>"><i class="fas fa-user-nurse"></i> Nurse Performance</button>
   <button class="ins-tab <?php echo $subModule=='repeat-diagnoses'?'active':'';?>" onclick="location.href='report.php?module=reports&sub=repeat-diagnoses'" style="padding:8px 20px;border:none;border-radius:8px;font-size:14px;font-weight:500;cursor:pointer;<?php echo $subModule=='repeat-diagnoses'?'background:var(--primary-color);color:white;':'background:transparent;color:var(--gray-600);';?>"><i class="fas fa-redo"></i> Repeat Diagnoses</button>
+<?php
+if (!isset($canDataExt)) { require_once __DIR__ . '/auth.php'; $canDataExt = !empty($isAdmin) || canUsePage($pdo, 'report.php?module=reports&sub=data-extraction'); }
+if ($canDataExt): ?>
+  <button class="ins-tab <?php echo $subModule=='data-extraction'?'active':'';?>" onclick="location.href='report.php?module=reports&sub=data-extraction'" style="padding:8px 20px;border:none;border-radius:8px;font-size:14px;font-weight:500;cursor:pointer;<?php echo $subModule=='data-extraction'?'background:var(--primary-color);color:white;':'background:transparent;color:var(--gray-600);';?>"><i class="fas fa-file-export"></i> Data Extraction</button>
+<?php endif; ?>
+<?php if (!empty($isAdmin)): ?>
+  <button class="ins-tab <?php echo $subModule=='personalised'?'active':'';?>" onclick="location.href='report.php?module=reports&sub=personalised'" style="padding:8px 20px;border:none;border-radius:8px;font-size:14px;font-weight:500;cursor:pointer;<?php echo $subModule=='personalised'?'background:var(--primary-color);color:white;':'background:transparent;color:var(--gray-600);';?>"><i class="fas fa-user-cog"></i> Personalised Detail</button>
+<?php endif; ?>
 </div>

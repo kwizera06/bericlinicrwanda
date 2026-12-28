@@ -39,4 +39,12 @@ if ($isAdm || $isDoc || $isNurse) {
         echo dx_head($greeting . ', ' . $firstName, $today) . '<div class="dx-panel"><div class="dx-empty">Use the menu on the left to open your work.</div></div>' . dx_end();
     }
 }
+// Daily Cash Check given in Roles & Access to someone whose dashboard does not have it (the reception dashboard shows it itself)
+if (empty($dashFile) || $dashFile !== 'cashier') {
+    if (canUsePage($pdo, 'dashboard.php?cash_check')) {
+        require_once __DIR__ . '/includes/dash_ui.php';
+        require_once __DIR__ . '/includes/dash/cash_check.php';
+        echo '<div style="margin-top:20px;">' . cc_render($pdo) . '</div>';
+    }
+}
 require_once __DIR__ . '/includes/footer.php';

@@ -26,12 +26,12 @@ function esc(s){
   <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px;">
     <div style="display:flex;gap:8px;align-items:center;">
       <input id="sc-search" type="text" placeholder="Search services..." oninput="scDebounce()" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;width:220px;">
-      <select id="sc-type" onchange="scLoad()" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;font-weight:600;"><option value="proc">Act / Procedure</option><option value="lab">Lab test</option><option value="drugs">Drugs</option><option value="items">Items</option></select>
+      <select id="sc-type" onchange="scLoad()" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;font-weight:600;"><option value="proc">Act / Procedure</option><option value="lab">Lab test</option><option value="cons">Consultation / Follow-up</option><option value="drugs">Drugs</option><option value="items">Items</option></select>
       <select id="sc-status" onchange="scLoad()" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;"><option value="active">Active</option><option value="inactive">Inactive</option><option value="all">All</option></select>
       <select id="sc-spec" onchange="scPage=1;scRender()" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;max-width:220px;"><option value="">All specialities</option></select>
     </div>
     <div id="sc-actions" style="display:flex;gap:8px;">
-      <button onclick="scOpenImportModal()" style="padding:8px 16px;background:#059669;color:white;border:none;border-radius:6px;font-size:12px;cursor:pointer;font-weight:600;"><i class="fas fa-file-csv"></i> Import CSV</button>
+      <button onclick="scOpenImportModal()" style="padding:8px 16px;background:#059669;color:white;border:none;border-radius:6px;font-size:12px;cursor:pointer;font-weight:600;"><i class="fas fa-file-csv"></i> Import Tariff</button>
       <button onclick="scOpenModal()" style="padding:8px 16px;background:var(--primary-color);color:white;border:none;border-radius:6px;font-size:12px;cursor:pointer;font-weight:600;"><i class="fas fa-plus"></i> Add Service</button>
       <button onclick="scLoad()" style="padding:8px 14px;background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;cursor:pointer;font-size:12px;"><i class="fas fa-sync-alt"></i></button>
     </div>
@@ -44,17 +44,9 @@ function esc(s){
   <div style="border:1px solid var(--gray-200);border-radius:8px;overflow-x:auto;">
     <table style="width:100%;border-collapse:collapse;font-size:13px;min-width:900px;">
       <thead id="sc-thead"><tr style="background:var(--gray-50);">
-        <th style="padding:10px;text-align:left;">RHIC</th>
-        <th style="padding:10px;text-align:left;">Speciality</th>
-        <th style="padding:10px;text-align:left;">ICHI CODE</th>
-        <th style="padding:10px;text-align:left;">Procedure Name</th>
-        <th style="padding:10px;text-align:right;">Primary Health Facility</th>
-        <th style="padding:10px;text-align:right;">Secondary Health Facility</th>
-        <th style="padding:10px;text-align:right;">Tertiary Health Facility</th>
-        <th style="padding:10px;text-align:center;">Connected Items</th>
-        <th style="padding:10px;text-align:center;">Actions</th>
+        <th style="padding:10px;text-align:left;">RHIA Code</th><th style="padding:10px;text-align:left;">Service</th><th style="padding:10px;text-align:left;">Procedure name</th><th style="padding:10px;text-align:right;">RAMA</th><th style="padding:10px;text-align:right;">Private insurance &amp; non-insured Rwandan</th><th style="padding:10px;text-align:right;">Citizen from East Africa</th><th style="padding:10px;text-align:right;">Citizen of other African country</th><th style="padding:10px;text-align:right;">Citizen of the rest of the world</th><th style="padding:10px;text-align:center;">Items</th><th style="padding:10px;text-align:center;">Actions</th>
       </tr></thead>
-      <tbody id="sc-tbody"><tr><td colspan="9" style="padding:30px;text-align:center;color:var(--gray-400);"><i class="fas fa-spinner fa-spin"></i></td></tr></tbody>
+      <tbody id="sc-tbody"><tr><td colspan="10" style="padding:30px;text-align:center;color:var(--gray-400);"><i class="fas fa-spinner fa-spin"></i></td></tr></tbody>
     </table>
   </div>
 
@@ -72,8 +64,8 @@ function esc(s){
     <input type="hidden" id="sc-edit-id">
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;">
       <div>
-        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">RHIC</label>
-        <input id="sc-rhic" type="text" placeholder="e.g. 1.1" style="width:100%;padding:9px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;">
+        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">RHIA Code</label>
+        <input id="sc-rhic" type="text" placeholder="e.g. RHIC-DENT-028" style="width:100%;padding:9px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;">
       </div>
       <div>
         <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Speciality *</label>
@@ -87,25 +79,15 @@ function esc(s){
         <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Procedure Name *</label>
         <input id="sc-procedure" type="text" placeholder="e.g. Appendectomy" style="width:100%;padding:9px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;">
       </div>
-      <div>
-        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Primary Health Facility (RWF)</label>
-        <input id="sc-primary" type="number" min="0" step="0.01" placeholder="0.00" style="width:100%;padding:9px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;">
-      </div>
-      <div>
-        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Secondary Health Facility (RWF)</label>
-        <input id="sc-secondary" type="number" min="0" step="0.01" placeholder="0.00" style="width:100%;padding:9px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;">
-      </div>
-      <div>
-        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Tertiary Health Facility (RWF)</label>
-        <input id="sc-tertiary" type="number" min="0" step="0.01" placeholder="0.00" style="width:100%;padding:9px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;">
-      </div>
-      <div>
-        <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Private (Non-insured / Self-pay) (RWF)</label>
-        <input id="sc-private" type="number" min="0" step="0.01" placeholder="optional" style="width:100%;padding:9px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;">
-      </div>
+      <div style="grid-column:1/-1;font-size:12px;font-weight:700;color:var(--primary-color);border-top:1px solid var(--gray-200);padding-top:10px;">Tariff (RWF)</div>
+      <div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">RAMA</label><input id="sc-t-rama" type="number" min="0" step="0.01" placeholder="0" style="width:100%;padding:9px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;"><div style="font-size:10px;color:var(--gray-500);margin-top:2px;">RSSB / RAMA patients</div></div>
+      <div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Private insurance &amp; non-insured Rwandan</label><input id="sc-t-private" type="number" min="0" step="0.01" placeholder="0" style="width:100%;padding:9px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;"><div style="font-size:10px;color:var(--gray-500);margin-top:2px;">Other insurances and self-pay</div></div>
+      <div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Citizen from East Africa</label><input id="sc-t-ea" type="number" min="0" step="0.01" placeholder="0" style="width:100%;padding:9px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;"></div>
+      <div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Citizen of other African country</label><input id="sc-t-af" type="number" min="0" step="0.01" placeholder="0" style="width:100%;padding:9px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;"></div>
+      <div><label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Citizen of the rest of the world</label><input id="sc-t-world" type="number" min="0" step="0.01" placeholder="0" style="width:100%;padding:9px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;"></div>
     </div>
     <div style="margin-top:16px;border-top:1px solid var(--gray-200);padding-top:14px;">
-      <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Insurance price (RWF) - applied to the insurances ticked below</label>
+      <label style="display:block;font-size:12px;font-weight:600;margin-bottom:4px;">Special insurance price (RWF) - only for an insurer that agreed a price different from the tariff above, applied to the insurances ticked below</label>
       <input id="sc-ins-price" type="number" min="0" step="0.01" placeholder="0.00" style="width:100%;padding:9px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;margin-bottom:8px;">
       <label style="font-size:12px;font-weight:600;display:block;margin-bottom:6px;"><input type="checkbox" onchange="document.querySelectorAll('.sc-ins-cb').forEach(c=>c.checked=this.checked)"> Select all insurances</label>
       <div id="sc-ins-list" style="border:1px solid var(--gray-200);border-radius:6px;max-height:220px;overflow-y:auto;"></div>
@@ -118,13 +100,13 @@ function esc(s){
 <div id="sc-import-modal" style="display:none;position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.5);align-items:center;justify-content:center;">
   <div style="background:white;border-radius:12px;width:600px;max-width:95vw;padding:24px;">
     <div style="display:flex;justify-content:space-between;margin-bottom:16px;">
-      <h3 style="font-size:16px;font-weight:600;"><i class="fas fa-file-csv" style="color:#059669;"></i> Import CSV</h3>
+      <h3 style="font-size:16px;font-weight:600;"><i class="fas fa-file-csv" style="color:#059669;"></i> Import Tariff</h3>
       <button onclick="scCloseImportModal()" style="border:none;background:none;font-size:22px;cursor:pointer;">&times;</button>
     </div>
     <div style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;padding:14px;margin-bottom:16px;">
       <p style="font-size:12px;font-weight:600;color:#065f46;margin-bottom:6px;">CSV Format Requirements:</p>
-      <p style="font-size:11px;color:#047857;margin-bottom:4px;">Columns: <strong>RHIC, Speciality, ICHI CODE, Procedure name, Primary Health Facility, Secondary Health Facility, Tertiary Health Facility</strong></p>
-      <p style="font-size:11px;color:#047857;">First row should be the header row. Price columns should contain numeric values.</p>
+      <p style="font-size:11px;color:#047857;margin-bottom:4px;">The tariff sheet (Final Tariff Tables) <strong>saved as CSV</strong> (File &gt; Save As &gt; CSV), columns: <strong>ID, RHIA Code, Service, Procedure name, RAMA, Private insurance and non insured Rwandan, Citizen from East Africa, Citizen of other African country, Citizen of the rest of the world</strong>.</p>
+      <p style="font-size:11px;color:#047857;">Services are matched on the RHIA code: changed prices are updated, new codes added. "-" means no price (0). Preview first: nothing changes until Import.</p>
     </div>
     <div style="margin-bottom:16px;">
       <label style="display:block;font-size:12px;font-weight:600;margin-bottom:6px;">Select CSV File</label>
@@ -153,7 +135,7 @@ function scDebounce(){clearTimeout(scTimer);scTimer=setTimeout(scLoad,350);}
 async function scLoad(){
   const search=document.getElementById('sc-search').value.trim();
   const tbody=document.getElementById('sc-tbody');
-  tbody.innerHTML='<tr><td colspan="9" style="padding:30px;text-align:center;color:var(--gray-400);"><i class="fas fa-spinner fa-spin"></i></td></tr>';
+  tbody.innerHTML='<tr><td colspan="10" style="padding:30px;text-align:center;color:var(--gray-400);"><i class="fas fa-spinner fa-spin"></i></td></tr>';
   try{
     const type=document.getElementById('sc-type').value, isItem=scIsItem();
     scSetHead(isItem);
@@ -161,7 +143,7 @@ async function scLoad(){
     if(search) url+='&search='+encodeURIComponent(search);
     const r=await fetch(url);
     const j=await r.json();
-    if(!j.success){tbody.innerHTML='<tr><td colspan="9" style="padding:20px;text-align:center;color:#dc2626;">'+j.message+'</td></tr>';return;}
+    if(!j.success){tbody.innerHTML='<tr><td colspan="10" style="padding:20px;text-align:center;color:#dc2626;">'+j.message+'</td></tr>';return;}
     const services=j.data||[];
     scAllData=services;
     const spSel=document.getElementById('sc-spec'), spCur=spSel.value;
@@ -178,7 +160,7 @@ async function scLoad(){
 
     scRender();
   }catch(e){
-    tbody.innerHTML='<tr><td colspan="9" style="padding:20px;text-align:center;color:#dc2626;">Error: '+e.message+'</td></tr>';
+    tbody.innerHTML='<tr><td colspan="10" style="padding:20px;text-align:center;color:#dc2626;">Error: '+e.message+'</td></tr>';
   }
 }
 
@@ -215,21 +197,24 @@ async function scItemDelete(id){
   if(!j.success){alert(j.message);return;}
   scLoad();
 }
-const scLabSpec=['Bacteriology','BIOCHEMISTRY','Hematology','Immuno-Serology','SEROLOGY','Parasitology','Molecular','Anatomical Pathology','Blood Transfusion'];
+const scLabSpec=['Bacteriology','BIOCHEMISTRY','Hematology','Immuno-Serology','SEROLOGY','Parasitology','Molecular','Anatomical Pathology','Blood Transfusion','Laboratory'];
 function scIsItem(){return ['drugs','items'].includes(document.getElementById('sc-type').value);}
-function scTypeOk(x){const t=document.getElementById('sc-type').value;return t==='lab'?scLabSpec.includes(x.speciality):t==='proc'?!scLabSpec.includes(x.speciality):true;}
+function scIsCons(x){return /^consultation$/i.test(x.speciality||'');}
+function scTypeOk(x){const t=document.getElementById('sc-type').value;return t==='lab'?scLabSpec.includes(x.speciality):t==='cons'?scIsCons(x):t==='proc'?!scLabSpec.includes(x.speciality)&&!scIsCons(x):true;}
+// "Service" of the tariff sheet
+function scSheetService(x){return scLabSpec.includes(x.speciality)?'Laboratory':scIsCons(x)?'Consultation':/^hospitali[sz]ation$/i.test(x.speciality||'')?'Hospitalization':'Acts';}
 function scSetHead(isItem){
   const h=(t,a)=>`<th style="padding:10px;text-align:${a||'left'};">${t}</th>`;
   document.getElementById('sc-thead').innerHTML='<tr style="background:var(--gray-50);">'+(isItem
     ? h('Code')+h('Category')+h('Unit')+h('Name')+h('Unit cost','right')+h('Selling price','right')+h('Status','center')+h('Actions','center')
-    : h('RHIC')+h('Speciality')+h('ICHI CODE')+h('Procedure Name')+h('Primary Health Facility','right')+h('Secondary Health Facility','right')+h('Tertiary Health Facility','right')+h('Connected Items','center')+h('Actions','center'))+'</tr>';
+    : h('RHIA Code')+h('Service')+h('Procedure name')+h('RAMA','right')+h('Private insurance &amp; non-insured Rwandan','right')+h('Citizen from East Africa','right')+h('Citizen of other African country','right')+h('Citizen of the rest of the world','right')+h('Items','center')+h('Actions','center'))+'</tr>';
 }
 function scRender(){
   const tbody=document.getElementById('sc-tbody');
   const pag=document.getElementById('sc-pagination');
   const sp=document.getElementById('sc-spec').value, services=scIsItem()?scAllData:scAllData.filter(x=>scTypeOk(x)&&(!sp||x.speciality===sp));
     if(!services.length){
-      tbody.innerHTML='<tr><td colspan="9" style="padding:30px;text-align:center;color:var(--gray-400);">No services found.</td></tr>';
+      tbody.innerHTML='<tr><td colspan="10" style="padding:30px;text-align:center;color:var(--gray-400);">No services found.</td></tr>';
       pag.innerHTML='';return;
     }
 
@@ -257,13 +242,10 @@ function scRender(){
     tbody.innerHTML=services.slice(start,end).map(s=>{
       const linkedCount=parseInt(s.linked_items_count||0);
       return `<tr style="border-bottom:1px solid var(--gray-100);">
-        <td style="padding:8px 10px;font-family:monospace;font-size:12px;">${s.rhic||'—'}</td>
-        <td style="padding:8px 10px;">${s.speciality||'—'}</td>
-        <td style="padding:8px 10px;font-family:monospace;font-size:12px;color:var(--primary-color);">${s.ichi_code||'—'}</td>
-        <td style="padding:8px 10px;font-weight:500;">${s.procedure_name||'—'}${s.is_active==1?'':' <span style="font-size:10px;background:#f3f4f6;color:#6b7280;padding:2px 6px;border-radius:10px;">Inactive</span>'}</td>
-        <td style="padding:8px 10px;text-align:right;font-weight:600;">${parseFloat(s.primary_health_facility||0).toLocaleString()}</td>
-        <td style="padding:8px 10px;text-align:right;font-weight:600;">${parseFloat(s.secondary_health_facility||0).toLocaleString()}</td>
-        <td style="padding:8px 10px;text-align:right;font-weight:600;">${parseFloat(s.tertiary_health_facility||0).toLocaleString()}</td>
+        <td style="padding:8px 10px;font-family:monospace;font-size:12px;white-space:nowrap;">${esc(s.rhic)||'—'}</td>
+        <td style="padding:8px 10px;">${scSheetService(s)}<div style="font-size:10px;color:var(--gray-500);">${esc(s.speciality)}</div></td>
+        <td style="padding:8px 10px;font-weight:500;">${esc(s.procedure_name)||'—'}${s.is_active==1?'':' <span style="font-size:10px;background:#f3f4f6;color:#6b7280;padding:2px 6px;border-radius:10px;">Inactive</span>'}</td>
+        ${[s.price_public,(s.price_non_insured??s.price_private??s.primary_health_facility),s.price_east_africa,s.price_africa,s.price_world].map((v,i)=>{const n=parseFloat(v||0);return `<td style="padding:8px 10px;text-align:right;${i<2?'font-weight:600;':''}${n>0?'':'color:var(--gray-400);'}">${n>0?n.toLocaleString():'-'}</td>`;}).join('')}
         <td style="padding:8px 10px;text-align:center;">
           <a href="service-catalog.php?module=admin&sub=inventory-items&search=${encodeURIComponent(s.procedure_name||'')}" style="text-decoration:none;display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:12px;font-size:11px;font-weight:600;background:${linkedCount>0?'#d1fae5':'#f3f4f6'};color:${linkedCount>0?'#065f46':'#6b7280'};border:1px solid ${linkedCount>0?'#a7f3d0':'#e5e7eb'};" title="View & Connect Inventory Items">
             <i class="fas fa-boxes"></i> ${linkedCount} ${linkedCount===1?'item':'items'}
@@ -299,17 +281,13 @@ async function scInsLoad(id){
   }catch(e){box.innerHTML='<div style="padding:10px;font-size:12px;color:#dc2626;">Could not load insurances.</div>';}
 }
 
+// Tariff sheet prices: RAMA | Private insurance & non-insured Rwandan | East Africa | Other African country | Rest of the world
+const scTF=[['rama','price_public'],['private','price_non_insured'],['ea','price_east_africa'],['af','price_africa'],['world','price_world']];
 function scOpenModal(){
   scInsLoad(0);
   document.getElementById('sc-edit-id').value='';
-  document.getElementById('sc-rhic').value='';
-  document.getElementById('sc-speciality').value='';
-  document.getElementById('sc-ichi').value='';
-  document.getElementById('sc-procedure').value='';
-  document.getElementById('sc-primary').value='';
-  document.getElementById('sc-secondary').value='';
-  document.getElementById('sc-tertiary').value='';
-  document.getElementById('sc-private').value='';
+  ['rhic','speciality','ichi','procedure'].forEach(k=>document.getElementById('sc-'+k).value='');
+  scTF.forEach(([k])=>document.getElementById('sc-t-'+k).value='');
   document.getElementById('sc-modal-title').textContent='Add Service';
   document.getElementById('sc-save-btn').innerHTML='<i class="fas fa-save"></i> Save Service';
   document.getElementById('sc-modal').style.display='flex';
@@ -322,10 +300,7 @@ function scEdit(s){
   document.getElementById('sc-speciality').value=s.speciality||'';
   document.getElementById('sc-ichi').value=s.ichi_code||'';
   document.getElementById('sc-procedure').value=s.procedure_name||'';
-  document.getElementById('sc-primary').value=s.primary_health_facility||'';
-  document.getElementById('sc-secondary').value=s.secondary_health_facility||'';
-  document.getElementById('sc-tertiary').value=s.tertiary_health_facility||'';
-  document.getElementById('sc-private').value=s.price_non_insured??'';
+  scTF.forEach(([k,col])=>{const v=k==='private'?(s.price_non_insured??s.price_private??s.primary_health_facility):s[col];document.getElementById('sc-t-'+k).value=v==null?'':parseFloat(v);});
   document.getElementById('sc-modal-title').textContent='Edit Service';
   document.getElementById('sc-save-btn').innerHTML='<i class="fas fa-save"></i> Update Service';
   document.getElementById('sc-modal').style.display='flex';
@@ -335,27 +310,16 @@ function scCloseModal(){document.getElementById('sc-modal').style.display='none'
 
 async function scSave(){
   const id=document.getElementById('sc-edit-id').value;
-  const rhic=document.getElementById('sc-rhic').value.trim();
-  const speciality=document.getElementById('sc-speciality').value.trim();
-  const ichi_code=document.getElementById('sc-ichi').value.trim();
   const procedure_name=document.getElementById('sc-procedure').value.trim();
-  const primary_health_facility=document.getElementById('sc-primary').value;
-  const secondary_health_facility=document.getElementById('sc-secondary').value;
-  const tertiary_health_facility=document.getElementById('sc-tertiary').value;
-
   if(!procedure_name)return alert('Procedure name is required.');
   const insIds=[...document.querySelectorAll('.sc-ins-cb:checked')].map(c=>+c.value), insPrice=document.getElementById('sc-ins-price').value;
   if(insIds.length&&(insPrice===''||+insPrice<0))return alert('Enter an insurance price for the ticked insurances.');
-
-  const body={rhic,speciality,ichi_code,procedure_name,
-    primary_health_facility:parseFloat(primary_health_facility)||0,
-    secondary_health_facility:parseFloat(secondary_health_facility)||0,
-    tertiary_health_facility:parseFloat(tertiary_health_facility)||0,
-    price_non_insured:document.getElementById('sc-private').value};
+  const tariff={}; scTF.forEach(([k])=>tariff[k]=parseFloat(document.getElementById('sc-t-'+k).value)||0);
+  const body={rhic:document.getElementById('sc-rhic').value.trim(),speciality:document.getElementById('sc-speciality').value.trim(),
+    ichi_code:document.getElementById('sc-ichi').value.trim(),procedure_name,tariff};
 
   const btn=document.getElementById('sc-save-btn');
   btn.disabled=true;
-
   try{
     const url=id?scAPI+'&id='+id:scAPI;
     const r=await fetch(url,{method:id?'PUT':'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -392,111 +356,92 @@ async function scDelete(id){
   }catch(e){alert('Failed: '+e.message);}
 }
 
-// CSV Import Functions
+// Tariff import: the tariff sheet saved as CSV (ID, RHIA Code, Service, Procedure name, RAMA, PRIVATE INSURANCE AND NON INSURED RWANDAN,
+// CITIZEN FROM EAST AFRICA, CITIZEN OF OTHER AFRICAN COUNTRY, CITIZEN OF THE REST OF THE WORLD). Matched on the RHIA code.
+let scImpRows=[];
 function scOpenImportModal(){
+  scImpRows=[];
   document.getElementById('sc-csv-file').value='';
   document.getElementById('sc-import-preview').style.display='none';
   document.getElementById('sc-import-preview').innerHTML='';
   document.getElementById('sc-import-status').style.display='none';
+  document.getElementById('sc-import-btn').disabled=true;
   document.getElementById('sc-import-modal').style.display='flex';
 }
 
 function scCloseImportModal(){document.getElementById('sc-import-modal').style.display='none';}
 
-function scParseCSV(text){
-  const lines=text.split(/\r?\n/).filter(l=>l.trim());
-  if(lines.length<2)return[];
-  const rows=[];
-  for(let i=1;i<lines.length;i++){
-    const cols=lines[i].split(',').map(c=>c.trim().replace(/^"|"$/g,''));
-    if(cols.length>=7){
-      rows.push({
-        rhic:cols[0]||'',
-        speciality:cols[1]||'',
-        ichi_code:cols[2]||'',
-        procedure_name:cols[3]||'',
-        primary_health_facility:parseFloat(cols[4])||0,
-        secondary_health_facility:parseFloat(cols[5])||0,
-        tertiary_health_facility:parseFloat(cols[6])||0
-      });
-    }
+function scCsvRows(text){ // RFC-style CSV: quoted fields may hold commas, quotes and line breaks
+  const out=[];let row=[],f='',q=false;
+  for(let i=0;i<text.length;i++){
+    const c=text[i];
+    if(q){ if(c==='"'){ if(text[i+1]==='"'){f+='"';i++;} else q=false; } else f+=c; }
+    else if(c==='"') q=true;
+    else if(c===','){row.push(f);f='';}
+    else if(c==='\n'||c==='\r'){ if(c==='\r'&&text[i+1]==='\n')i++; row.push(f);f='';out.push(row);row=[]; }
+    else f+=c;
   }
-  return rows;
+  if(f!==''||row.length){row.push(f);out.push(row);}
+  return out;
 }
+function scParseCSV(text){
+  const all=scCsvRows(text.replace(/^﻿/,''));
+  const hi=all.findIndex(r=>r.some(c=>/rhi[ac]\s*code/i.test(c)));
+  const head=(all[hi]||[]).map(c=>c.trim().toLowerCase());
+  const col=(re,d)=>{const i=head.findIndex(h=>re.test(h));return i>=0?i:d;};
+  const ix={rhic:col(/rhi[ac]\s*code/,1),service:col(/^service$/,2),name:col(/procedure/,3),rama:col(/^rama/,4),private:col(/private|non\s*insured/,5),
+            ea:col(/east\s*africa/,6),af:col(/other\s*african/,7),world:col(/rest\s*of\s*the\s*world/,8)};
+  const num=v=>{const s=String(v||'').replace(/[\s,]/g,'');return /^-?\d+(\.\d+)?$/.test(s)?parseFloat(s):0;}; // "-" = no price
+  const rows=[];
+  for(let i=hi+1;i<all.length;i++){
+    const r=all[i], rhic=(r[ix.rhic]||'').trim(), name=(r[ix.name]||'').replace(/\s+/g,' ').trim();
+    if(!/^[A-Za-z]{2,6}-/.test(rhic)||!name) continue;
+    rows.push({rhic,service:(r[ix.service]||'').trim(),name,rama:num(r[ix.rama]),private:num(r[ix.private]),ea:num(r[ix.ea]),af:num(r[ix.af]),world:num(r[ix.world])});
+  }
+  return hi<0?[]:rows;
+}
+function scImpStatus(ok,msg){const s=document.getElementById('sc-import-status');s.style.display='block';s.style.background=ok?'#f0fdf4':'#fef2f2';s.style.color=ok?'#065f46':'#991b1b';s.textContent=msg;}
 
 function scPreviewCSV(){
   const file=document.getElementById('sc-csv-file').files[0];
-  if(!file)return alert('Please select a CSV file first.');
+  if(!file)return alert('Please select the tariff file (saved as CSV) first.');
   const reader=new FileReader();
-  reader.onload=function(e){
-    const rows=scParseCSV(e.target.result);
-    if(!rows.length){
-      alert('No valid data rows found. Make sure your CSV has at least 7 columns.');return;
-    }
+  reader.onload=async function(e){
+    let text; try{text=new TextDecoder('utf-8',{fatal:true}).decode(e.target.result);}catch(_){text=new TextDecoder('windows-1252').decode(e.target.result);}
+    scImpRows=scParseCSV(text);
+    if(!scImpRows.length){scImpStatus(false,'No tariff rows found: the file needs the header row with "RHIA Code" and the price columns.');return;}
     const preview=document.getElementById('sc-import-preview');
-    let html='<table style="width:100%;font-size:11px;border-collapse:collapse;">';
-    html+='<thead><tr style="background:var(--gray-50);"><th style="padding:6px;text-align:left;">RHIC</th><th style="padding:6px;text-align:left;">Speciality</th><th style="padding:6px;text-align:left;">ICHI CODE</th><th style="padding:6px;text-align:left;">Procedure</th><th style="padding:6px;text-align:right;">Primary</th><th style="padding:6px;text-align:right;">Secondary</th><th style="padding:6px;text-align:right;">Tertiary</th></tr></thead><tbody>';
-    const showRows=rows.slice(0,10);
-    showRows.forEach(r=>{
-      html+=`<tr style="border-bottom:1px solid var(--gray-100);"><td style="padding:4px 6px;">${r.rhic}</td><td style="padding:4px 6px;">${r.speciality}</td><td style="padding:4px 6px;">${r.ichi_code}</td><td style="padding:4px 6px;">${r.procedure_name}</td><td style="padding:4px 6px;text-align:right;">${r.primary_health_facility.toLocaleString()}</td><td style="padding:4px 6px;text-align:right;">${r.secondary_health_facility.toLocaleString()}</td><td style="padding:4px 6px;text-align:right;">${r.tertiary_health_facility.toLocaleString()}</td></tr>`;
-    });
-    html+='</tbody></table>';
-    if(rows.length>10) html+=`<p style="padding:6px;font-size:11px;color:var(--gray-500);">Showing 10 of ${rows.length} rows...</p>`;
-    else html+=`<p style="padding:6px;font-size:11px;color:var(--gray-500);">${rows.length} row(s) found.</p>`;
-    preview.innerHTML=html;
-    preview.style.display='block';
+    preview.style.display='block'; preview.innerHTML='<p style="padding:10px;font-size:12px;"><i class="fas fa-spinner fa-spin"></i> Comparing '+scImpRows.length+' services with the current tariff…</p>';
+    try{
+      const j=await (await fetch(scAPI+'&action=import_tariff',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({rows:scImpRows,dry_run:1})})).json();
+      if(!j.success){preview.style.display='none';scImpStatus(false,j.message);return;}
+      const d=j.data, n=v=>Math.round(v).toLocaleString(), ch=(a)=>a[0]===a[1]?n(a[1]):'<span style="color:#9ca3af;text-decoration:line-through;">'+n(a[0])+'</span> <strong>'+n(a[1])+'</strong>';
+      let html=`<div style="padding:10px;font-size:12px;"><strong>${scImpRows.length}</strong> services in the file: <strong style="color:#b45309;">${d.updated}</strong> will change, <strong style="color:#047857;">${d.added}</strong> new, ${d.unchanged} already up to date${d.skipped?', '+d.skipped+' skipped (no code / repeated)':''}.</div>`;
+      if(d.changes.length){
+        html+='<table style="width:100%;font-size:11px;border-collapse:collapse;"><thead><tr style="background:var(--gray-50);"><th style="padding:5px;text-align:left;">RHIA Code</th><th style="padding:5px;text-align:left;">Procedure</th><th style="padding:5px;text-align:right;">RAMA</th><th style="padding:5px;text-align:right;">Private / non-insured</th></tr></thead><tbody>'
+          +d.changes.map(c=>`<tr style="border-bottom:1px solid var(--gray-100);"><td style="padding:4px 5px;font-family:monospace;">${esc(c.code)}</td><td style="padding:4px 5px;">${esc(c.name)}</td><td style="padding:4px 5px;text-align:right;">${ch(c.rama)}</td><td style="padding:4px 5px;text-align:right;">${ch(c.private)}</td></tr>`).join('')+'</tbody></table>';
+        if(d.updated>d.changes.length) html+=`<p style="padding:6px;font-size:11px;color:var(--gray-500);">First ${d.changes.length} of ${d.updated} changes shown.</p>`;
+      }
+      if(d.new.length) html+='<div style="padding:8px 10px;font-size:11px;"><strong>New:</strong> '+d.new.map(esc).join(' · ')+(d.added>d.new.length?' …':'')+'</div>';
+      preview.innerHTML=html;
+      document.getElementById('sc-import-btn').disabled=!(d.updated||d.added);
+      if(!(d.updated||d.added)) scImpStatus(true,'Nothing to import: the tariff is already up to date.'); else document.getElementById('sc-import-status').style.display='none';
+    }catch(err){preview.style.display='none';scImpStatus(false,'Preview failed: '+err.message);}
   };
-  reader.readAsText(file);
+  reader.readAsArrayBuffer(file);
 }
 
 async function scImportCSV(){
-  const file=document.getElementById('sc-csv-file').files[0];
-  if(!file)return alert('Please select a CSV file first.');
+  if(!scImpRows.length)return alert('Press Preview first.');
+  if(!confirm('Apply the new tariff? Changed prices are updated and new services added. Insurers\' prices that followed the old tariff move with it.'))return;
   const btn=document.getElementById('sc-import-btn');
-  btn.disabled=true;
-  btn.innerHTML='<i class="fas fa-spinner fa-spin"></i> Importing...';
-  const status=document.getElementById('sc-import-status');
-
-  const reader=new FileReader();
-  reader.onload=async function(e){
-    const rows=scParseCSV(e.target.result);
-    if(!rows.length){
-      status.style.display='block';
-      status.style.background='#fef2f2';
-      status.style.color='#991b1b';
-      status.textContent='No valid data rows found.';
-      btn.disabled=false;
-      btn.innerHTML='<i class="fas fa-upload"></i> Import';
-      return;
-    }
-    try{
-      const r=await fetch(scAPI+'&action=import',{
-        method:'POST',
-        headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({rows:rows})
-      });
-      const j=await r.json();
-      status.style.display='block';
-      if(j.success){
-        status.style.background='#f0fdf4';
-        status.style.color='#065f46';
-        status.textContent=j.message||('Successfully imported '+rows.length+' services.');
-        scLoad();
-      }else{
-        status.style.background='#fef2f2';
-        status.style.color='#991b1b';
-        status.textContent='Error: '+j.message;
-      }
-    }catch(err){
-      status.style.display='block';
-      status.style.background='#fef2f2';
-      status.style.color='#991b1b';
-      status.textContent='Failed: '+err.message;
-    }
-    btn.disabled=false;
-    btn.innerHTML='<i class="fas fa-upload"></i> Import';
-  };
-  reader.readAsText(file);
+  btn.disabled=true; btn.innerHTML='<i class="fas fa-spinner fa-spin"></i> Importing...';
+  try{
+    const j=await (await fetch(scAPI+'&action=import_tariff',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({rows:scImpRows})})).json();
+    if(j.success){scImpStatus(true,j.message+(j.data.insurer_rows?' — '+j.data.insurer_rows+' insurer price(s) moved with the tariff.':''));scImpRows=[];scLoad();}
+    else {scImpStatus(false,'Error: '+j.message);btn.disabled=false;}
+  }catch(err){scImpStatus(false,'Failed: '+err.message);btn.disabled=false;}
+  btn.innerHTML='<i class="fas fa-upload"></i> Import';
 }
 
 const _initScSearch = new URLSearchParams(window.location.search).get('search');
@@ -842,7 +787,7 @@ function sciRenderList(list){
       <td style="padding:10px 14px;font-family:monospace;font-size:11px;color:var(--primary-color);">${esc(s.ichi_code||s.rhic||'—')}</td>
       <td style="padding:10px 14px;font-weight:600;color:var(--gray-900);">
         <div>${esc(s.procedure_name||'—')}</div>
-        <div style="font-size:11px;color:var(--gray-500);font-weight:400;margin-top:2px;">Primary: ${parseFloat(s.primary_health_facility||0).toLocaleString()} RWF</div>
+        <div style="font-size:11px;color:var(--gray-500);font-weight:400;margin-top:2px;">RAMA: ${parseFloat(s.price_public||0).toLocaleString()} · Private &amp; non-insured: ${parseFloat(s.price_non_insured??s.primary_health_facility??0).toLocaleString()} RWF</div>
       </td>
       <td style="padding:10px 14px;">${itemsHtml}</td>
       <td style="padding:10px 14px;text-align:center;">

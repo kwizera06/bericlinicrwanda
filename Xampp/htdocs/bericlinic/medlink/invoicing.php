@@ -20,11 +20,9 @@ function invMonthSelect($prefix) {
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;">
   <div><h2 style="font-size:24px;font-weight:600;">Patient Invoicing</h2><p style="color:var(--gray-500);font-size:14px;margin-top:4px;">Click a patient to view their invoices</p></div>
 </div>
-<div style="display:flex;gap:8px;margin-bottom:24px;">
-  <button class="inv-tab <?php echo $subModule=='invoices'?'active':'';?>" onclick="location.href='invoicing.php?module=finance&sub=invoices&care='+invCare"><i class="fas fa-file-invoice-dollar"></i> Pending</button>
-  <button class="inv-tab <?php echo $subModule=='partial'?'active':'';?>" onclick="location.href='invoicing.php?module=finance&sub=partial&care='+invCare" style="<?php echo $subModule=='partial'?'':'background:#faf5ff;color:#7c3aed;border:1px solid #e9d5ff;';?>"><i class="fas fa-adjust"></i> Partial</button>
-  <button class="inv-tab <?php echo $subModule=='paid'?'active':'';?>" onclick="location.href='invoicing.php?module=finance&sub=paid&care='+invCare"><i class="fas fa-check-circle"></i> Paid</button>
-</div>
+<?php if (in_array($subModule, ['partial', 'deferred', 'paid'], true)): ?>
+<div style="margin-bottom:16px;"><button class="inv-tab" onclick="location.href=invListURL()"><i class="fas fa-arrow-left"></i> All patients</button></div>
+<?php endif; ?>
 <?php if (in_array($subModule, ['invoices', 'partial', 'paid'], true)): ?>
 <style>
 .inv-care{position:relative;display:inline-flex;background:var(--gray-100);border-radius:12px;padding:4px;margin-bottom:20px}
@@ -42,6 +40,7 @@ function invMonthSelect($prefix) {
   <button type="button" data-c="hosp" onclick="invSetCare('hosp')"><i class="fas fa-bed"></i> Hospitalization <span class="inv-care-n" id="inv-n-hosp"></span></button>
 </div>
 <button type="button" onclick="srOpen()" style="padding:11px 16px;border:1px solid var(--gray-200);border-radius:12px;background:#fff;font-size:13px;font-weight:600;color:var(--gray-700);cursor:pointer;"><i class="fas fa-chart-bar"></i> Report</button>
+<button type="button" onclick="location.href='invoicing.php?module=finance&sub=deferred'" title="Patients whose care goes on now and who pay later" style="padding:11px 16px;border:1px solid #f5d0fe;border-radius:12px;background:#fdf4ff;font-size:13px;font-weight:600;color:#a21caf;cursor:pointer;"><i class="fas fa-hand-holding-usd"></i> Debt <span class="inv-care-n" id="inv-n-debt" style="background:#a21caf;"></span></button>
 </div>
 <?php endif; ?>
 
@@ -102,19 +101,41 @@ function srRender(){
   const rows = srRows.filter(r => (!f('sr-cashier')||r.cashier.split(', ').includes(f('sr-cashier'))) && (!f('sr-ins')||r.insurance.split(', ').includes(f('sr-ins'))) && (!f('sr-doctor')||r.doctor.split(', ').includes(f('sr-doctor'))));
   const n = v => Number(v).toLocaleString('en-US');
   const d = s => s.split('-').reverse().join('/');
-  const t = {total:0,insurance_amount:0,cash:0,debt:0}; rows.forEach(r => { for (const k in t) t[k] += r[k]; });
+  const t = {total:0,insurance_amount:0,private_amount:0,cash:0,debt:0}; rows.forEach(r => { for (const k in t) t[k] += r[k]; });
   const title = 'Sales Report From ' + f('sr-from') + ' To ' + f('sr-to') + (srCare==='hosp' ? ' (Hospitalization)' : ' (OPD)');
   const td = 'padding:5px 7px;border:1px solid #ddd;', num = td + 'text-align:right;';
   document.getElementById('sr-print').innerHTML = `<table id="sr-table" style="width:100%;border-collapse:collapse;font-size:12px;"><thead><tr style="background:#f1f5f9;">`
-    + ['#','Inv No','Name','Last Name','Doctor','Cashier','Insurance','Total','Insurance Amount','Cash Received','Debt','Date','Time'].map(h=>`<th style="${td}text-align:left;">${h}</th>`).join('') + '</tr></thead><tbody>'
-    + (rows.map((r,i) => `<tr><td style="${td}">${i+1}</td><td style="${td}">${srEsc(r.invoice_no)}</td><td style="${td}">${srEsc(r.first_name)}</td><td style="${td}">${srEsc(r.last_name)}</td><td style="${td}">${srEsc(r.doctor)}</td><td style="${td}">${srEsc(r.cashier)}</td><td style="${td}">${srEsc(r.insurance)}</td><td style="${num}">${n(r.total)}</td><td style="${num}">${n(r.insurance_amount)}</td><td style="${num}">${n(r.cash)}</td><td style="${num}">${n(r.debt)}</td><td style="${td}">${d(r.date)}</td><td style="${td}">${srEsc(r.time)}</td></tr>`).join('')
-       || `<tr><td colspan="13" style="${td}text-align:center;color:#64748b;">No invoices</td></tr>`)
-    + `</tbody><tfoot><tr style="font-weight:700;background:#f8fafc;"><td colspan="7" style="${td}text-align:right;">TOTAL (${rows.length})</td><td style="${num}">${n(t.total)}</td><td style="${num}">${n(t.insurance_amount)}</td><td style="${num}">${n(t.cash)}</td><td style="${num}">${n(t.debt)}</td><td style="${td}"></td><td style="${td}"></td></tr></tfoot></table>`;
+    + ['#','Inv No','Name','Last Name','Doctor','Cashier','Insurance','Total','Insurance Amount','Charged Private','Cash Received','Debt','Date','Time'].map(h=>`<th style="${td}text-align:left;">${h}</th>`).join('') + '</tr></thead><tbody>'
+    + (rows.map((r,i) => `<tr><td style="${td}">${i+1}</td><td style="${td}">${srEsc(r.invoice_no)}</td><td style="${td}">${srEsc(r.first_name)}</td><td style="${td}">${srEsc(r.last_name)}</td><td style="${td}">${srEsc(r.doctor)}</td><td style="${td}">${srEsc(r.cashier)}</td><td style="${td}">${srEsc(r.insurance)}</td><td style="${num}">${n(r.total)}</td><td style="${num}">${n(r.insurance_amount)}</td><td style="${num}${r.private_amount>0?'background:#fff7ed;color:#c2410c;font-weight:700;':''}">${n(r.private_amount)}${r.private_items.length?`<div style="font-size:10px;font-weight:400;text-align:left;">${srEsc(r.private_items.join(', '))}</div>`:''}</td><td style="${num}">${n(r.cash)}</td><td style="${num}">${n(r.debt)}</td><td style="${td}">${d(r.date)}</td><td style="${td}">${srEsc(r.time)}</td></tr>`).join('')
+       || `<tr><td colspan="14" style="${td}text-align:center;color:#64748b;">No invoices</td></tr>`)
+    + `</tbody><tfoot><tr style="font-weight:700;background:#f8fafc;"><td colspan="7" style="${td}text-align:right;">TOTAL (${rows.length})</td><td style="${num}">${n(t.total)}</td><td style="${num}">${n(t.insurance_amount)}</td><td style="${num}">${n(t.private_amount)}</td><td style="${num}">${n(t.cash)}</td><td style="${num}">${n(t.debt)}</td><td style="${td}"></td><td style="${td}"></td></tr></tfoot></table>`;
   rptToolbar('sr-bar', {elementId:'sr-print', tableId:'sr-table', title:title, filename:'Sales_Report_' + f('sr-from') + '_' + f('sr-to') + '_' + srCare});
 }
 
 var invCare =<?php echo (($_GET['care'] ?? '') === 'hosp') ? "'hosp'" : "'opd'"; ?>;   // OPD | hosp: which invoices every list on this page shows
 function invCareQS(){ return '&care=' + invCare; }
+// The single Invoicing list: one colour per payment status
+const INV_STATUS={
+  pending:{k:'pending',label:'Pending',c:'#ea580c',bg:'#fff7ed',icon:'fa-hourglass-half'},
+  partial:{k:'partial',label:'Partial',c:'#7c3aed',bg:'#faf5ff',icon:'fa-adjust'},
+  debt:{k:'debt',label:'Debt',c:'#a21caf',bg:'#fdf4ff',icon:'fa-hand-holding-usd'},
+  paid:{k:'paid',label:'Paid',c:'#16a34a',bg:'#f0fdf4',icon:'fa-check-circle'},
+  none:{k:'none',label:'Nothing to pay yet',c:'#6b7280',bg:'#f9fafb',icon:'fa-minus-circle'}
+};
+function invStatus(v){ return INV_STATUS[v.pay_status]||INV_STATUS.pending; }
+function invStatusBadge(st){ return `<span style="display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:12px;font-size:11px;font-weight:700;white-space:nowrap;background:${st.c};color:#fff;"><i class="fas ${st.icon}"></i>${st.label}</span>`; }
+function invListURL(){ return 'invoicing.php?module=finance&sub=invoices&care='+invCare; }
+// Partial / Paid pages opened from the list (?open=<visit id>&q=<visit no>): show that visit at once; Back returns to the list
+const invFromList=new URLSearchParams(location.search).get('open');
+async function invOpenFromList(load, list, show, searchId, dateIds){
+  const u=new URLSearchParams(location.search), id=u.get('open');
+  if(!id) return load();
+  const s=document.getElementById(searchId); if(s) s.value=u.get('q')||'';
+  dateIds.forEach(d=>{ const e=document.getElementById(d); if(e) e.value=''; });
+  await load();
+  if(list().some(v=>String(v.visit_id)===String(id))) show(id);
+  else location.replace(invListURL()+'&q='+encodeURIComponent(u.get('q')||'')+'&open='+encodeURIComponent(id)+'&direct=1'); // not here: open it in the payment view
+}
 function invSetCare(c){
   if (c === invCare) return;
   invCare = c;
@@ -123,6 +144,50 @@ function invSetCare(c){
   const u = new URL(location.href); u.searchParams.set('care', c); history.replaceState(null, '', u);   // survives refresh, no reload
   invMonthDots();
   ['invLoad', 'partialLoad', 'paidLoad'].forEach(f => { if (typeof window[f] === 'function' && document.getElementById({invLoad: 'inv-tbody', partialLoad: 'partial-tbody', paidLoad: 'paid-tbody'}[f])) window[f](); });
+}
+// One card per service category: every lab test of the visit in one card, imaging in another, medicines in another.
+// Each invoice stays a section inside its card (own buttons); paid sections in green, new unpaid ones in red.
+const INV_CATS={consultation:{l:'Consultation',i:'fa-user-md'},procedures:{l:'Procedures',i:'fa-procedures'},lab:{l:'Laboratory',i:'fa-flask'},imaging:{l:'Imaging',i:'fa-x-ray'},medicines:{l:'Medicines',i:'fa-pills'},nursing:{l:'Nursing',i:'fa-user-nurse'},emergency:{l:'Emergency',i:'fa-ambulance'}};
+const INV_CAT_ORDER=['consultation','procedures','lab','imaging','medicines'];
+function invCatKey(items){
+  const c=String((items&&items[0]&&items[0].category)||'other').toLowerCase();
+  if(c.startsWith('lab')) return 'lab';
+  if(/^(imag|radio|x-?ray|ultra|echo|scan)/.test(c)) return 'imaging';
+  if(/^(pharm|medic|drug)/.test(c)) return 'medicines';
+  if(c.startsWith('consult')) return 'consultation';
+  if(c.startsWith('proced')) return 'procedures';
+  return c;
+}
+function invSecStyle(kind){ // kind: 'paid' | 'new' | ''
+  return kind==='new'?{bg:'#fee2e2',bd:'#fca5a5',stripe:'#dc2626',row:'#fef2f2',rowBd:'#fecaca'}
+       : kind==='paid'?{bg:'#f0fdf4',bd:'#bbf7d0',stripe:'#16a34a',row:'',rowBd:''}
+       : {bg:'var(--gray-50)',bd:'var(--gray-200)',stripe:'transparent',row:'',rowBd:''};
+}
+function invTintRows(rows,kind){
+  const s=invSecStyle(kind); if(!s.row) return rows;
+  return rows.split('<tr style="border-bottom:1px solid var(--gray-100);">').join(`<tr style="border-bottom:1px solid ${s.rowBd};background:${s.row};">`);
+}
+function invGroupAdd(grp,key,sec){
+  const g=grp[key]=grp[key]||{secs:[],total:0,ins:0,pat:0,paid:0,due:0,news:0,isIns:false};
+  g.secs.push(sec.html); g.total+=sec.total; g.ins+=sec.ins; g.pat+=sec.pat; g.paid+=sec.paid; g.due+=sec.due;
+  if(sec.isNew) g.news++; if(sec.isIns) g.isIns=true;
+}
+function invGroupsHtml(grp){
+  const rank=k=>{const r=INV_CAT_ORDER.indexOf(k);return r<0?99:r;};
+  const f=n=>Math.round(n).toLocaleString()+' RWF';
+  return Object.keys(grp).sort((a,b)=>rank(a)-rank(b)||a.localeCompare(b)).map(k=>{
+    const g=grp[k],c=INV_CATS[k]||{l:k,i:'fa-layer-group'};
+    return `<div style="border:${g.news?'2px solid #dc2626':'1px solid var(--gray-200)'};border-radius:12px;margin-bottom:18px;overflow:hidden;">
+      <div style="background:#f3e8ff;color:#6b21a8;padding:10px 16px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;border-bottom:1px solid #e9d5ff;">
+        <div style="font-size:14px;font-weight:700;text-transform:capitalize;"><i class="fas ${c.i}"></i> ${iEsc(c.l)} <span style="font-weight:500;font-size:12px;">· ${g.secs.length} invoice${g.secs.length>1?'s':''}</span>${g.news?` <span style="margin-left:6px;padding:2px 8px;border-radius:8px;font-size:10px;font-weight:700;background:#dc2626;color:#fff;text-transform:none;"><i class="fas fa-plus-circle"></i> ${g.news} new — not paid</span>`:''}</div>
+        <div style="display:flex;gap:16px;font-size:12px;flex-wrap:wrap;color:var(--gray-700);"><span>Total: <strong>${f(g.total)}</strong></span>${g.isIns?`<span style="color:#059669;">Insurance: <strong>${f(g.ins)}</strong></span>`:''}<span style="color:#2563eb;">Patient: <strong>${f(g.pat)}</strong></span><span style="color:#16a34a;">Paid: <strong>${f(g.paid)}</strong></span><span style="color:${g.due>0?'#dc2626':'#16a34a'};">Still owed: <strong>${f(g.due)}</strong></span></div>
+      </div>${g.secs.join('<div style="height:6px;background:var(--gray-100);"></div>')}</div>`;
+  }).join('');
+}
+function invCareTag(inv,cs){
+  if(!cs.any) return '';
+  const h=inv.care==='hosp';
+  return `<span style="padding:2px 7px;border-radius:6px;font-size:10px;font-weight:700;background:${h?'#fef3c7':'#e0f2fe'};color:${h?'#92400e':'#075985'};"><i class="fas fa-${h?'bed':'user'}"></i> ${h?'Hospitalization':'OPD'}</span>`;
 }
 function invCareHdr(inv,cs){
   if(!cs.any||inv.care===cs.last) return '';
@@ -134,7 +199,7 @@ async function invCareBadges(){
   try {
     const r = await (await fetch('<?php echo rtrim(dirname($_SERVER["SCRIPT_NAME"]),"/"); ?>/api.php?endpoint=patients/billing&action=care_counts')).json();
     const d = r.data || r;
-    ['opd', 'hosp'].forEach(c => { const n = document.getElementById('inv-n-' + c); if (!n) return; n.textContent = d[c] || 0; n.style.display = d[c] > 0 ? 'inline-block' : 'none'; });
+    ['opd', 'hosp', 'debt'].forEach(c => { const n = document.getElementById('inv-n-' + c); if (!n) return; n.textContent = d[c] || 0; n.style.display = d[c] > 0 ? 'inline-block' : 'none'; });
   } catch (e) {}
 }
 // Small red dot after months that still have unpaid invoices (current care type)
@@ -153,8 +218,15 @@ function invRefreshMarks(){ invCareBadges(); invMonthDots(); }
 document.addEventListener('DOMContentLoaded', () => { const el = document.getElementById('inv-care'); if (el) { el.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.c === invCare)); } invRefreshMarks(); });
 window.invIsAdmin = <?php echo $isAdmin ? 'true' : 'false'; ?>;
 window.invGlobalIsAdmin = <?php echo $isAdmin ? 'true' : 'false'; ?>;
-window.invCanEditPaid = <?php echo ($isAdmin || userHasRole('receptionist')) ? 'true' : 'false'; ?>;
+// Receptionist / cashier: may revert a paid consultation invoice only (the server checks it too)
+window.invCanRevertConsult = <?php echo (!$isAdmin && (userHasRole('receptionist') || userHasRole('cashier'))) ? 'true' : 'false'; ?>;
+window.invCanDebt = window.invCanEditPaid = <?php echo ($isAdmin || userHasRole('receptionist')) ? 'true' : 'false'; ?>;
+window.invCanRate = <?php echo ($isAdmin || userHasRole('receptionist') || userHasRole('cashier') || userHasRole('accountant')) ? 'true' : 'false'; ?>;   // private items + insurance rate, also on paid bills
 var invIsAdmin = window.invIsAdmin;
+window.invUid = <?php echo (int)($_SESSION['user_id'] ?? 0); ?>;
+// Who entered an invoice line (its own author, else whoever raised the invoice). Only that person (or an admin) may edit / delete it.
+function invLineAuthor(it, inv){ const a=parseInt(it.ordered_by||0,10)||(/^\d+$/.test(String(it.added_by||''))?parseInt(it.added_by,10):0)||parseInt((inv&&inv.created_by)||0,10); return a; }
+function invMayTouchLine(it, inv){ return !!window.invIsAdmin || (window.invUid>0 && invLineAuthor(it, inv)===window.invUid); }
 var invGlobalIsAdmin = window.invGlobalIsAdmin;
 window.globalBillAPI = '<?php echo rtrim(dirname($_SERVER["SCRIPT_NAME"]),"/"); ?>/api.php?endpoint=patients/billing';
 var globalBillAPI = window.globalBillAPI;
@@ -177,15 +249,25 @@ const invSrcStore=[];
 function invCtx(inv){return {no:inv.invoice_no, ptype:inv.payment_type, insId:inv.insurance_id, visitId:inv.visit_id, insurer:inv.company_name, copay:parseFloat(inv.copayment_percentage ?? 100)};}
 function invSrcBtn(it, inv){
   invSrcStore.push([{...it, _ctx:invCtx(inv)}]);
-  return ' <button type="button" title="Where does this money come from?" aria-label="Where does this money come from?" onclick="event.stopPropagation();invSrcOpen('+(invSrcStore.length-1)+')" style="background:none;border:none;cursor:pointer;color:#2563eb;padding:0 2px;font-size:13px;"><i class="fa-regular fa-circle-question"></i></button>'+invInsBtn(it,inv)+invLineBtns(it,inv);
+  return ' <button type="button" title="Where does this money come from?" aria-label="Where does this money come from?" onclick="event.stopPropagation();invSrcOpen('+(invSrcStore.length-1)+')" style="background:none;border:none;cursor:pointer;color:#2563eb;padding:0 2px;font-size:13px;"><i class="fa-regular fa-circle-question"></i></button>'+(+it.is_private?'':invInsBtn(it,inv))+invPrivBtn(it,inv)+invLineBtns(it,inv);
 }
 // Edit price / delete a line with a reason — admin & receptionist, any invoice state (not cancelled)
 function invLineBtns(it, inv){
+  // Edit & Delete Records right: the line and the test / medicine it bills change together
+  if(it.id && window.RM && String(inv.status||'').toLowerCase()!=='cancelled'){
+    const all = RM.can('invoice','edit') && RM.can('invoice','delete');
+    if(all || !window.invCanEditPaid) return RM.btns('invoice', it.id, 'invAfterManage');
+  }
   if(!it.id||!window.invCanEditPaid||String(inv.status||'').toLowerCase()==='cancelled') return '';
   const st='margin-left:4px;padding:1px 6px;border-radius:10px;font-size:10px;font-weight:700;cursor:pointer;border:1px solid ';
+  if(!invMayTouchLine(it, inv)){ // entered by someone else (doctor, nurse, lab...): no edit / delete, except setting the price of a 0 RWF line
+    if((parseFloat(it.unit_price)||0)>0) return '';
+    return ' <button type="button" title="No price: set the price" onclick="event.stopPropagation();invLineEdit('+(+it.id)+',0)" style="'+st+'#fca5a5;background:#fef2f2;color:#b91c1c;"><i class="fas fa-tag" style="font-size:9px;"></i> Set price</button>';
+  }
   return ' <button type="button" title="Edit price" onclick="event.stopPropagation();invLineEdit('+(+it.id)+','+(parseFloat(it.unit_price)||0)+')" style="'+st+'#fcd34d;background:#fffbeb;color:#92400e;"><i class="fas fa-pen" style="font-size:9px;"></i></button>'
     +' <button type="button" title="Delete line" onclick="event.stopPropagation();invLineDel('+(+it.id)+')" style="'+st+'#fecaca;background:#fef2f2;color:#dc2626;"><i class="fas fa-trash" style="font-size:9px;"></i></button>';
 }
+window.invAfterManage = async () => { await invRefreshVisit(); if(typeof paidLoad==='function') paidLoad(); };
 async function invLineAct(action, body){
   const j=await (await fetch(billAPI+'&action='+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
   if(!j.success) return alert(j.message||'Failed');
@@ -213,6 +295,105 @@ function invInsBtn(it, inv){
     ? ' <button type="button" title="Set the standard price for this item" onclick="event.stopPropagation();invCashSet('+(+it.id)+')" style="'+st+'#86efac;background:#f0fdf4;color:#166534;cursor:pointer;">Cash</button>'
     : ' <button type="button" title="Set insurance price for this item" onclick="event.stopPropagation();invInsOpen('+(+it.id)+')" style="'+st+'#93c5fd;background:#eff6ff;color:#1d4ed8;cursor:pointer;">Ins</button>';
 }
+// ---- Private item: one procedure / medicine of an insured patient charged at the self-pay price, paid 100% by the patient ----
+function invPrivBtn(it, inv){
+  const ids=(it._ids||[it.id]).filter(Boolean).map(Number).join(',');
+  const can=window.invCanRate&&ids&&String(inv.status||'').toLowerCase()!=='cancelled';
+  const st='margin-left:4px;padding:1px 7px;border-radius:10px;font-size:10px;font-weight:700;border:1px solid ';
+  const ins=t=>['insurance','mixed'].includes(String(t||'').toLowerCase());
+  let back=true; try{ back=+JSON.parse(it.private_prev||'{}').insurance_id>0; }catch(e){}   // the item was with the insurance before
+  if(+it.is_private) return ' <span style="'+st+'#c2410c;background:#c2410c;color:#fff;" title="Charged as private: the patient pays all of it"><i class="fas fa-user" style="font-size:9px;"></i> PRIVATE</span>'
+    +(can?' <button type="button" class="no-print" title="'+(back?'Give this item back to the insurance':'Remove the Private mark')+'" onclick="event.stopPropagation();invPrivSet(['+ids+'],0,'+back+')" style="'+st+'#d1d5db;background:#fff;color:#374151;cursor:pointer;"><i class="fas fa-undo" style="font-size:9px;"></i> Undo</button>':'');
+  // every bill of an insured visit, also a Self Pay one (medicines the insurer has no price for)
+  if(!can||!(ins(inv.payment_type)||ins(inv.visit_payment_type)||(invRateVisit.id&&invRateVisit.id===+inv.visit_id))) return '';
+  return ' <button type="button" class="no-print" title="Charge this item as private: the insurance does not pay it" onclick="event.stopPropagation();invPrivSet(['+ids+'],1)" style="'+st+'#fdba74;background:#fff7ed;color:#c2410c;cursor:pointer;">Private</button>';
+}
+async function invPrivSet(ids, on, back=true){
+  try{
+    if(on){
+      const o=await (await fetch(globalBillAPI+'&action=item_private_options&item_id='+ids[0])).json();
+      if(!o.success) return alert(o.message||'Failed');
+      const d=o.data, f=n=>Math.round(+n||0).toLocaleString()+' RWF';
+      if(!confirm('Charge as PRIVATE?\n\n'+d.description+'\nPrice now: '+f(d.unit_price)+'\nPrivate price: '+(+d.private_price>0?f(d.private_price):'none set, the price now is kept')+'\n\nThe insurance pays nothing for this item. The patient pays 100%.'+(d.status==='paid'&&(d.insured||+d.private_price>+d.unit_price)?'\n\nThis invoice is already paid: it goes back to Partial until the patient pays the difference.':''))) return;
+    } else if(!confirm(back?'Give this item back to the insurance, at the price it had before?':'Remove the Private mark? The item goes back to the price it had before.')) return;
+    const j=await (await fetch(globalBillAPI+'&action=set_item_private',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({item_ids:ids,private:on})})).json();
+    alert(j.success?'✓ '+j.message:'Error: '+(j.message||'Failed'));
+    if(j.success) await invReopen();
+  }catch(e){ alert('Failed: '+e.message); }
+}
+// ---- Insurance rate of this visit (also when it is paid: paid invoices stay in Paid) ----
+// One button at the top of the visit; shown when the visit has an insurance invoice
+let invRateVisit={};
+function invRateBtnShow(btnId, visitId, invoices){
+  const b=document.getElementById(btnId); if(!b) return;
+  const i=(invoices||[]).find(x=>['insurance','mixed'].includes(String(x.payment_type||'').toLowerCase())&&String(x.status||'').toLowerCase()!=='cancelled');
+  b.style.display=i&&visitId&&window.invCanRate?'inline-flex':'none';
+  // BERI employee: the page shows the employee's %, the insurer's own % is in insurer_copayment
+  invRateVisit=i?{id:+visitId,cov:100-parseFloat(i.insurer_copayment??i.copayment_percentage??100)}:{};
+}
+function invRateOpen(){
+  const id=invRateVisit.id, cov=invRateVisit.cov; if(!id) return;
+  document.getElementById('inv-rate-modal')?.remove();
+  const m=document.createElement('div'); m.id='inv-rate-modal';
+  m.style.cssText='position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:20px;';
+  m.innerHTML=`<div style="background:white;border-radius:12px;width:420px;max-width:95vw;padding:22px;">
+    <div style="display:flex;justify-content:space-between;margin-bottom:12px;"><h3 style="font-size:16px;font-weight:600;margin:0;">Insurance rate of this visit</h3><button onclick="document.getElementById('inv-rate-modal').remove()" aria-label="Close" style="border:none;background:none;font-size:22px;cursor:pointer;">&times;</button></div>
+    <label for="inv-rate-cov" style="font-size:12px;font-weight:600;">Insurance pays (%)</label>
+    <input id="inv-rate-cov" type="number" min="0" max="100" step="any" value="${cov}" oninput="invRateHint()" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;margin:4px 0;box-sizing:border-box;">
+    <div id="inv-rate-hint" style="font-size:12px;color:#1d4ed8;margin-bottom:10px;"></div>
+    <label for="inv-rate-reason" style="font-size:12px;font-weight:600;">Reason *</label>
+    <input id="inv-rate-reason" maxlength="200" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;margin:4px 0 10px;box-sizing:border-box;">
+    <div style="font-size:11px;color:var(--gray-500);margin-bottom:12px;">Everything of this visit takes the new rate: consultation, procedures, exams, medicines and other items, also what is added later. Items charged as PRIVATE stay private. Other visits do not change. Paid invoices stay in Paid; any difference is shown on them.</div>
+    <button id="inv-rate-save" onclick="invRateSave(${id})" style="width:100%;padding:10px;background:#4338ca;color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;">Save rate</button></div>`;
+  document.body.appendChild(m); invRateHint(); document.getElementById('inv-rate-cov').select();
+}
+function invRateHint(){ const c=parseFloat(document.getElementById('inv-rate-cov').value); document.getElementById('inv-rate-hint').textContent=c>=0&&c<=100?'The patient pays '+Math.round((100-c)*100)/100+'%':'Enter a number from 0 to 100'; }
+async function invRateSave(id){
+  const cov=parseFloat(document.getElementById('inv-rate-cov').value), reason=document.getElementById('inv-rate-reason').value.trim();
+  if(!(cov>=0&&cov<=100)) return alert('Enter a rate from 0 to 100.');
+  if(!reason) return alert('Write the reason.');
+  const btn=document.getElementById('inv-rate-save'); btn.disabled=true;
+  try{
+    const j=await (await fetch(globalBillAPI+'&action=set_visit_rate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({visit_id:id,coverage_percent:cov,reason})})).json();
+    if(!j.success){ btn.disabled=false; return alert('Error: '+(j.message||'Failed')); }
+    document.getElementById('inv-rate-modal').remove(); alert('✓ '+j.message); await invReopen();
+  }catch(e){ btn.disabled=false; alert('Failed: '+e.message); }
+}
+// Paid invoice whose rate was changed: what the patient still owes, with a button to collect it
+function invRateDueRow(inv){
+  const due=Math.round(parseFloat(inv.rate_due||0));
+  return due>1?`<div style="display:flex;justify-content:space-between;align-items:center;gap:16px;margin-top:2px;"><span style="font-weight:700;color:#c2410c;">Owed after rate change:</span><span style="font-weight:700;color:#c2410c;">${due.toLocaleString()} RWF <button type="button" class="no-print" onclick="event.stopPropagation();invRateCollect(${+inv.id},${due})" style="padding:2px 8px;background:#c2410c;color:#fff;border:0;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;">Collect</button></span></div>`:'';
+}
+function invRateCollect(id, due){
+  document.getElementById('inv-rate-pay')?.remove();
+  const m=document.createElement('div'); m.id='inv-rate-pay';
+  m.style.cssText='position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:20px;';
+  m.innerHTML=`<div style="background:white;border-radius:12px;width:380px;max-width:95vw;padding:22px;">
+    <div style="display:flex;justify-content:space-between;margin-bottom:12px;"><h3 style="font-size:16px;font-weight:600;margin:0;">Collect the difference</h3><button onclick="document.getElementById('inv-rate-pay').remove()" aria-label="Close" style="border:none;background:none;font-size:22px;cursor:pointer;">&times;</button></div>
+    <label for="inv-rate-amt" style="font-size:12px;font-weight:600;">Amount (RWF)</label>
+    <input id="inv-rate-amt" type="number" min="1" max="${due}" step="1" value="${due}" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;margin:4px 0 10px;box-sizing:border-box;">
+    <label for="inv-rate-pm" style="font-size:12px;font-weight:600;">Payment method</label>
+    <select id="inv-rate-pm" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;margin:4px 0 14px;"><option value="">-- Select --</option><option value="cash">Cash</option><option value="card">POS</option><option value="mobile_money">Mobile Money</option></select>
+    <button id="inv-rate-paybtn" onclick="invRateCollectSave(${id},${due})" style="width:100%;padding:10px;background:#16a34a;color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;">Record payment</button></div>`;
+  document.body.appendChild(m);
+}
+async function invRateCollectSave(id, due){
+  const amt=Math.round(+document.getElementById('inv-rate-amt').value||0), pm=document.getElementById('inv-rate-pm').value;
+  if(amt<1||amt>due) return alert('Enter an amount from 1 to '+due.toLocaleString()+' RWF.');
+  if(!pm) return alert('Choose Cash, POS or Mobile Money.');
+  const btn=document.getElementById('inv-rate-paybtn'); btn.disabled=true;
+  try{
+    const j=await (await fetch(globalBillAPI+'&action=record_payment_full',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({invoice_id:id,patient_amount:amt,payment_method:pm})})).json();
+    if(!j.success){ btn.disabled=false; return alert('Error: '+(j.message||'Failed')); }
+    document.getElementById('inv-rate-pay').remove(); alert('✓ '+amt.toLocaleString()+' RWF received ('+(j.data?.receipt_no||'')+').'); await invReopen();
+  }catch(e){ btn.disabled=false; alert('Failed: '+e.message); }
+}
+// Reload the visit that is open, on whichever tab (Pending, Partial, Paid); back to the list when it left this tab
+async function invReopen(){
+  if(typeof paidShowVisit==='function'){ const v=paidCurrentVisitData&&paidCurrentVisitData.visit_id; await paidLoad(); if(v&&paidAllVisits.some(x=>String(x.visit_id)===String(v))) await paidShowVisit(v); return; }
+  if(typeof partialShowVisit==='function'){ const v=partialCurrentVisitData&&partialCurrentVisitData.visit_id; await partialLoad(); if(v&&partialAllVisits.some(x=>String(x.visit_id)===String(v))) await partialShowVisit(v); return; }
+  await invRefreshVisit();
+}
 // Stay on the open invoice: reload list data + re-render the visit view (falls back to page reload)
 async function invRefreshVisit(){const v=invCurrentVisitData&&invCurrentVisitData.visit_id; if(!v) return location.reload(); await invLoad(); invShowVisit(v);}
 let invCashId=0;
@@ -230,7 +411,7 @@ async function invCashSet(itemId){
       <div style="font-size:11px;color:var(--gray-500);margin-bottom:12px;">Invoice ${iEsc(d.invoice_no)} · current price ${(+d.unit_price).toLocaleString()} RWF × ${d.quantity}</div>
       <label style="font-size:12px;font-weight:500;">Standard price per unit (RWF)</label>
       <input id="inv-cash-price" type="number" min="0" step="1" value="${+d.standard_price}" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;margin:4px 0 10px;box-sizing:border-box;">
-      <div style="font-size:11px;color:var(--gray-500);margin-bottom:12px;">Saved as the standard price of this item, so future bills use it. This line is billed at it and the patient pays it in full.</div>
+      <div style="font-size:11px;color:var(--gray-500);margin-bottom:12px;">Saved as the standard price of this item, so future bills use it. This line is billed at it and the patient pays it in full (BERI insurance: the employee pays 15%).</div>
       <button id="inv-cash-save" onclick="invCashSave()" style="width:100%;padding:10px;background:#166534;color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;">Save price</button></div>`;
     document.body.appendChild(m);
   }catch(e){ alert('Failed: '+e.message); }
@@ -380,6 +561,13 @@ function roundBalance(val){
 }
 
 // Calculate individual item breakdown (insurance share vs patient share - whole RWF)
+// Part of the bill is paid by an insurer (also a Self Pay bill of a BERI employee: BERI insurance pays 85%)
+const invHasInsurer = inv => ['insurance','mixed'].includes(String(inv.payment_type||'').toLowerCase()) || +inv.beri_share > 0;
+// " (85%)" beside a label; nothing for a BERI employee's bill or one with private items, where the % differs from line to line
+const invPct = (inv, pct) => +inv.beri_share > 0 || (inv.items||[]).some(x => +x.is_private) ? '' : ` (${pct}%)`;
+// Payer printed for several invoices: "RSSB + BERI CLINIC (Staff)" before BERI alone (a Self Pay bill of the same visit)
+const invInsurerName = list => { const n = list.map(i => i.company_name).filter(Boolean); return n.find(x => x.includes(' + ')) || n[0] || ''; };
+
 function calcInvoiceItemShares(it, isIns, copayPct, hasExplicitOverrides){
   const qty = parseInt(it.quantity || 1);
   const unitPrice = roundBalance(parseFloat(it.unit_price || 0));
@@ -392,7 +580,14 @@ function calcInvoiceItemShares(it, isIns, copayPct, hasExplicitOverrides){
   let insShare = 0;
   let patShare = lineTotal;
 
-  if (isIns) {
+  if (+it.is_private) {
+    // charged as private: the patient pays all of it
+    insShare = 0;
+  } else if (it.beri_patient_pct != null) {
+    // BERI employee with another insurer: 0% of covered lines, 15% of the others; the insurer(s) pay the rest
+    patShare = roundBalance(lineTotal * it.beri_patient_pct / 100);
+    insShare = Math.max(0, lineTotal - patShare);
+  } else if (isIns) {
     if (applyIns > 0 && insPrice > 0) {
       // Item has explicit insurance price & topup
       patShare = roundBalance(((insPrice * (copayPct / 100)) * qty) + (topup * qty));
@@ -436,9 +631,10 @@ function invMergeLines(items){
   const out = [], seen = {};
   (items || []).forEach(it => {
     if (!['medication', 'pharmacy', 'drug'].includes(String(it.category || '').toLowerCase())) { out.push(it); return; }
-    const k = [it.item_id || it.service_id || it.description, parseFloat(it.unit_price || 0), parseFloat(it.insurance_price || 0), parseFloat(it.patient_topup || 0), parseInt(it.apply_insurance || 0)].join('|');
-    if (!(k in seen)) { seen[k] = out.length; out.push({...it}); return; }
+    const k = [it.item_id || it.service_id || it.description, parseFloat(it.unit_price || 0), parseFloat(it.insurance_price || 0), parseFloat(it.patient_topup || 0), parseInt(it.apply_insurance || 0), +it.is_private || 0].join('|');
+    if (!(k in seen)) { seen[k] = out.length; out.push({...it, _ids: [it.id]}); return; }
     const m = out[seen[k]];
+    m._ids.push(it.id);
     m.quantity = parseFloat(m.quantity || 0) + parseFloat(it.quantity || 0);
     m.discount = parseFloat(m.discount || 0) + parseFloat(it.discount || 0);
     m.total = parseFloat(m.total || 0) + parseFloat(it.total || 0);
@@ -479,7 +675,33 @@ function calculatePatientShare(inv){
 function invSurplusRow(inv){
   const paid=(inv.payment_records||[]).filter(r=>r.status==='completed').reduce((s,r)=>s+Math.round(parseFloat(r.amount_paid||0)),0);
   const surplus=Math.round(paid-calculatePatientShare(inv));
-  return surplus>1?`<div style="display:flex;justify-content:space-between;gap:16px;margin-top:2px;"><span style="font-weight:700;color:#7c3aed;">Surplus — refund to patient:</span><span style="font-weight:700;color:#7c3aed;">${surplus.toLocaleString()} RWF</span></div>`:'';
+  return surplus>1?`<div style="display:flex;justify-content:space-between;align-items:center;gap:16px;margin-top:2px;"><span style="font-weight:700;color:#7c3aed;">Surplus — refund to patient:</span><span style="font-weight:700;color:#7c3aed;">${surplus.toLocaleString()} RWF <button type="button" class="no-print" onclick="event.stopPropagation();invRefund(${inv.id},${surplus},'${iEsc(inv.invoice_no||'')}')" style="margin-left:8px;padding:3px 10px;border:1px solid #7c3aed;background:#f5f3ff;color:#6d28d9;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;" title="Record the money given back: it comes off your cash check">Record refund</button></span></div>`:'';
+}
+// Money given back to the patient: recorded as a refund by whoever gives it, so it comes off their cash check
+function invRefund(invId,surplus,invNo){
+  const m=document.createElement('div');m.id='inv-refund-modal';m.style.cssText='position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,0.5);display:flex;align-items:center;justify-content:center;';
+  m.innerHTML=`<div style="background:#fff;border-radius:12px;width:420px;max-width:95vw;padding:22px;">
+    <div style="display:flex;justify-content:space-between;margin-bottom:12px;"><h3 style="font-size:16px;font-weight:600;margin:0;"><i class="fas fa-undo" style="color:#7c3aed;"></i> Give money back</h3><button onclick="document.getElementById('inv-refund-modal').remove()" style="border:none;background:none;font-size:22px;cursor:pointer;">&times;</button></div>
+    <div style="background:#f5f3ff;border-radius:8px;padding:10px 12px;margin-bottom:12px;font-size:13px;">${iEsc(invNo)}: the patient paid <strong>${surplus.toLocaleString()} RWF</strong> more than their share.</div>
+    <label style="font-size:12px;font-weight:600;">Amount given back</label>
+    <input id="inv-refund-amount" type="number" min="1" max="${surplus}" step="1" value="${surplus}" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;margin:4px 0 10px;">
+    <label style="font-size:12px;font-weight:600;">Given back by</label>
+    <select id="inv-refund-method" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;margin:4px 0 14px;"><option value="">-- Select --</option><option value="cash">Cash</option><option value="card">POS</option><option value="mobile_money">Mobile Money</option></select>
+    <button id="inv-refund-btn" onclick="invRefundConfirm(${invId},${surplus})" style="width:100%;padding:11px;background:#7c3aed;color:#fff;border:none;border-radius:8px;font-weight:600;cursor:pointer;"><i class="fas fa-check"></i> Record refund</button></div>`;
+  document.body.appendChild(m);
+}
+async function invRefundConfirm(invId,surplus){
+  const amount=Math.round(+document.getElementById('inv-refund-amount').value||0),pm=document.getElementById('inv-refund-method').value;
+  if(!pm) return alert('Choose how the money was given back (Cash, POS or Mobile Money).');
+  if(amount<=0||amount>surplus) return alert('Enter an amount between 1 and '+surplus.toLocaleString()+' RWF.');
+  const btn=document.getElementById('inv-refund-btn');btn.disabled=true;btn.innerHTML='<i class="fas fa-spinner fa-spin"></i> Saving…';
+  try{
+    const j=await (await fetch(globalBillAPI+'&action=refund_surplus',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({invoice_id:invId,amount:amount,payment_method:pm})})).json();
+    if(!j.success){alert(j.message||'Refund failed');btn.disabled=false;btn.innerHTML='<i class="fas fa-check"></i> Record refund';return;}
+    document.getElementById('inv-refund-modal').remove();
+    alert('✓ Refund of '+amount.toLocaleString()+' RWF recorded ('+(j.data&&j.data.receipt_no||'')+').');
+    if(typeof invRefreshMarks==='function')invRefreshMarks();if(typeof paidShowVisit==='function')await invReopen();else await invLoad();
+  }catch(e){alert('Request failed: '+e.message);btn.disabled=false;}
 }
 
 // Generate printable HTML for Proforma Invoice
@@ -492,7 +714,7 @@ function generateProformaInvoiceHTML(visit, items, grandTotal, grandPatientShare
   return invDocumentHTML({
     fi: visit.fi, hs: hospital || {}, wmText: 'PROFORMA INVOICE',
     patient: { name: visit.patient_name || ((visit.first_name || '') + ' ' + (visit.last_name || '')), patient_no: visit.patient_no, phone: visit.phone, gender: first.gender, dob: first.date_of_birth, visit_type: first.visit_type },
-    insurer: invoices.map(i => i.company_name).find(Boolean) || '',
+    insurer: invInsurerName(invoices),
     invoiceNos: invoices.map(i => i.invoice_no).filter(Boolean).join(', '),
     items: tagged, total: grandTotal, patient_share: grandPatientShare, insurance_share: grandInsShare, paid: grandPaid,
     receivedBy: received.by, receivedOn: received.on
@@ -593,6 +815,7 @@ let _editInvCompaniesList = [];
 let _editInvServicesList = [];
 
 async function invDeleteInvoice(id,visitId,reload){
+  if(window.RM && RM.can('invoice','delete')) return RM.delInvoice(+id, () => reload(visitId));   // with the tests / medicines it bills
   if(!confirm('Delete this invoice? It is cancelled and its journal entries are reversed.')) return;
   try{
     const j=await (await fetch(invGlobalBillAPI+'&id='+id,{method:'DELETE'})).json();
@@ -794,13 +1017,16 @@ function invBuildEditItemRowHtml(it, idx, categories) {
   const applyIns = parseInt(it.apply_insurance || 0) > 0;
   const lineTotal = Math.max(0, (qty * price) - disc);
   const isIns = (_editInvCurrentData?.payment_type || '').toLowerCase() === 'insurance' || (_editInvCurrentData?.payment_type || '').toLowerCase() === 'mixed';
+  const mine = invMayTouchLine(it, _editInvCurrentData) || price <= 0;   // someone else's line: shown, but its price cannot be changed (a 0 RWF line can be priced)
+  const lock = mine ? '' : ' readonly tabindex="-1" title="Entered by someone else: only they (or an admin) can change it" ';
 
   return `
     <tr class="edit-inv-row" style="border-bottom:1px solid var(--gray-100);">
       <td style="padding:8px 8px;">
         <div style="font-weight:600;color:var(--gray-900);">${iEsc(it.description || 'Service')}</div>
         ${it.service_code ? `<span style="font-size:10px;color:var(--gray-400);font-family:monospace;">${iEsc(it.service_code)}</span>` : ''}
-        ${(it.category === 'consultation' && (window._invConsultSvcs || []).length) ? invConsultSelect(it) : ''}
+        ${(mine && it.category === 'consultation' && (window._invConsultSvcs || []).length) ? invConsultSelect(it) : ''}
+        ${mine ? '' : '<div style="font-size:10px;color:#9ca3af;margin-top:2px;"><i class="fas fa-lock"></i> Entered by someone else: read only</div>'}
         <input type="hidden" class="edit-it-id" value="${it.id || ''}">
         <input type="hidden" class="edit-it-disc" value="${disc}">
         <input type="hidden" class="edit-it-desc" value="${iEsc(it.description || '')}">
@@ -815,7 +1041,7 @@ function invBuildEditItemRowHtml(it, idx, categories) {
         <input type="hidden" class="edit-it-qty" value="${qty}">
       </td>
       <td style="padding:8px 8px;text-align:right;">
-        <input type="number" class="edit-it-price" min="0" step="any" value="${price}" oninput="invRecalcEditModalTotals()" style="width:100%;padding:6px 8px;border:1.5px solid #0284c7;border-radius:6px;font-size:12px;font-weight:700;text-align:right;background:#f0f9ff;color:#0369a1;" required>
+        <input type="number" class="edit-it-price" min="0" step="any" value="${price}"${lock} oninput="invRecalcEditModalTotals()" style="width:100%;padding:6px 8px;border:1.5px solid #0284c7;border-radius:6px;font-size:12px;font-weight:700;text-align:right;background:#f0f9ff;color:#0369a1;" required>
       </td>
       ${isIns ? `
       <td style="padding:8px 8px;text-align:center;">
@@ -823,7 +1049,7 @@ function invBuildEditItemRowHtml(it, idx, categories) {
         <input type="hidden" class="edit-it-apply-ins" value="${applyIns ? 1 : 0}">
       </td>
       <td style="padding:8px 8px;text-align:right;">
-        <input type="number" class="edit-it-ins-price" min="0" step="any" value="${insPrice}" oninput="invRecalcEditModalTotals()" style="width:100%;padding:6px 6px;border:1px solid var(--gray-300);border-radius:6px;font-size:12px;text-align:right;" ${!applyIns ? 'disabled' : ''}>
+        <input type="number" class="edit-it-ins-price" min="0" step="any" value="${insPrice}"${lock} oninput="invRecalcEditModalTotals()" style="width:100%;padding:6px 6px;border:1px solid var(--gray-300);border-radius:6px;font-size:12px;text-align:right;" ${!applyIns ? 'disabled' : ''}>
       </td>
       <td style="padding:8px 8px;text-align:right;">
         <input type="number" class="edit-it-topup" min="0" step="any" value="${topup}" oninput="invRecalcEditModalTotals()" style="width:100%;padding:6px 6px;border:1px solid var(--gray-300);border-radius:6px;font-size:12px;text-align:right;" ${!applyIns ? 'disabled' : ''}>
@@ -1095,10 +1321,22 @@ async function invOpenAuditLogModal(invoiceId) {
   }
 }
 
-// Open Revert to Pending Modal (Admin only)
+// "Revert to Pending": administrators for any invoice with something to undo (paid, partly paid, or in Debt);
+// receptionist / cashier only for a paid consultation invoice (all its lines are consultation) that is not in Debt
+function invRevertBtn(inv, items) {
+  const st = String(inv.status || '').toLowerCase();
+  const has = st === 'paid' || st === 'partial' || parseFloat(inv.paid_amount || 0) > 0 || parseFloat(inv.debt_amount || 0) > 0
+    || (inv.payment_records || []).some(r => ['completed', 'written_off', 'pending'].includes(r.status));
+  const consultOnly = Array.isArray(items) && items.length > 0 && items.every(it => String(it.category || '').toLowerCase() === 'consultation');
+  const deskOk = window.invCanRevertConsult && consultOnly && !(parseFloat(inv.debt_amount || 0) > 0) && (st === 'paid' || st === 'partial' || parseFloat(inv.paid_amount || 0) > 0);
+  if (!(window.invGlobalIsAdmin || deskOk) || st === 'cancelled' || !has) return '';
+  return `<button onclick="invOpenRevertModal('${inv.id}','${iEsc(inv.invoice_no)}')" style="padding:3px 9px;background:#fef2f2;color:#dc2626;border:1px solid #fecaca;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;margin-left:4px;" title="Undo payment: back to Pending"><i class="fas fa-undo"></i> Revert to Pending</button>`;
+}
+
+// Open Revert to Pending Modal (administrators; receptionist / cashier for a paid consultation invoice: the server checks which)
 async function invOpenRevertModal(invoiceId, invoiceNo) {
-  if (!window.invCanEditPaid) {
-    alert('Access Denied: Only Administrators and Receptionists can revert paid invoices.');
+  if (!window.invGlobalIsAdmin && !window.invCanRevertConsult) {
+    alert('Access Denied: Only Administrators can revert paid invoices.');
     return;
   }
 
@@ -1125,15 +1363,17 @@ async function invOpenRevertModal(invoiceId, invoiceNo) {
         <div style="display:flex;align-items:flex-start;gap:12px;">
           <i class="fas fa-exclamation-triangle" style="font-size:22px;color:#dc2626;flex-shrink:0;margin-top:2px;"></i>
           <div style="font-size:13px;color:#991b1b;line-height:1.5;">
-            <strong>Administrator Action:</strong> You are about to revert invoice <strong>${iEsc(invoiceNo || ('#' + invoiceId))}</strong> back to <strong>Pending (Issued)</strong> status.
+            <strong>Administrator Action:</strong> You are about to put the payment of <strong>${iEsc(invoiceNo || ('#' + invoiceId))}</strong> back to <strong>Pending (Issued)</strong>.
             <ul style="margin:6px 0 0 16px;padding:0;font-size:12px;color:#7f1d1d;">
-              <li>All associated <strong>payment records will be deleted</strong>.</li>
-              <li>A balanced <strong>Reversal Journal Entry</strong> will be posted to the General Ledger with your reason.</li>
-              <li>The invoice balance will be restored to the rounded patient share.</li>
+              <li>Payments are marked <strong>reversed</strong> (kept for the audit trail) and reversed in the General Ledger.</li>
+              <li>Bills in Debt leave Debt: their exams wait for payment again.</li>
+              <li>The full patient share is due again.</li>
             </ul>
           </div>
         </div>
       </div>
+
+      <div id="inv-revert-list" style="padding:14px 22px 0;font-size:13px;color:var(--gray-600);"><i class="fas fa-spinner fa-spin"></i> Loading the paid invoices of this visit...</div>
 
       <div style="padding:20px 22px;">
         <label style="display:block;font-size:13px;font-weight:600;color:var(--gray-700);margin-bottom:6px;">
@@ -1151,6 +1391,37 @@ async function invOpenRevertModal(invoiceId, invoiceNo) {
       </div>
     </div>
   `;
+
+  // Every paid invoice of the visit is ticked: they are normally paid together, so they go back together
+  const list = document.getElementById('inv-revert-list');
+  const btn = document.getElementById('inv-revert-confirm-btn');
+  btn.disabled = true;
+  try {
+    const targetApi = window.globalBillAPI || (typeof billAPI !== 'undefined' ? billAPI : 'api.php?endpoint=patients/billing');
+    const j = await (await fetch(targetApi + '&action=revert_preview&invoice_id=' + encodeURIComponent(invoiceId))).json();
+    if (!j.success) throw new Error(j.message || 'Failed to load');
+    const rows = j.data || [];
+    list.innerHTML = rows.length ? `
+      <div style="font-weight:600;color:var(--gray-700);margin-bottom:6px;">Paid and partly paid invoices of this visit to revert</div>
+      <div style="border:1px solid var(--gray-200);border-radius:8px;max-height:210px;overflow-y:auto;">
+        ${rows.map(r => `<label style="display:flex;gap:10px;align-items:center;padding:8px 12px;border-bottom:1px solid var(--gray-100);cursor:pointer;">
+          <input type="checkbox" class="inv-revert-id" value="${parseInt(r.id)}" data-paid="${Math.round(parseFloat(r.paid) || 0)}" checked onchange="invRevertCount()">
+          <span style="flex:1;min-width:0;"><strong>${iEsc(r.invoice_no)}</strong>${r.paid_at ? ` <span style="font-size:11px;color:var(--gray-500);">paid ${iEsc(String(r.paid_at).slice(0, 16))}</span>` : ''}
+            <span style="display:block;font-size:11px;color:var(--gray-500);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${iEsc(r.items)}</span></span>
+          <span style="font-weight:600;text-align:right;">${Math.round(parseFloat(r.paid) || 0).toLocaleString()} RWF${r.status === 'partial' ? ' <span style="font-size:10px;color:#1e40af;">PARTIAL</span>' : ''}${parseFloat(r.debt) > 0 ? `<span style="display:block;font-size:11px;font-weight:400;color:#7c3aed;">+ ${Math.round(parseFloat(r.debt)).toLocaleString()} RWF with Finance</span>` : ''}</span>
+        </label>`).join('')}
+      </div>
+      <div id="inv-revert-count" style="font-size:12px;margin-top:6px;"></div>` : '';
+    if (rows.length) invRevertCount(); else btn.disabled = false;   // nothing paid: the server answers "already pending"
+  } catch (e) {
+    list.innerHTML = '<span style="color:#dc2626;">Could not load the paid invoices: ' + iEsc(e.message) + '. Close and try again.</span>';
+  }
+}
+
+function invRevertCount() {
+  const on = [...document.querySelectorAll('.inv-revert-id:checked')];
+  document.getElementById('inv-revert-count').textContent = on.length + ' invoice(s) selected, ' + on.reduce((s, c) => s + Number(c.dataset.paid), 0).toLocaleString() + ' RWF of payments to undo';
+  document.getElementById('inv-revert-confirm-btn').disabled = !on.length;
 }
 
 async function invEditAmount(invoiceId, mode) {
@@ -1170,6 +1441,7 @@ async function invSubmitRevert(invoiceId) {
     return;
   }
 
+  const ids = [...document.querySelectorAll('.inv-revert-id:checked')].map(c => Number(c.value));
   const btn = document.getElementById('inv-revert-confirm-btn');
   if (btn) {
     btn.disabled = true;
@@ -1181,7 +1453,7 @@ async function invSubmitRevert(invoiceId) {
     const r = await fetch(targetApi + '&action=revert_payment', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ invoice_id: invoiceId, reason: reason })
+      body: JSON.stringify(ids.length ? { invoice_id: invoiceId, invoice_ids: ids, reason: reason } : { invoice_id: invoiceId, reason: reason })
     });
     const j = await r.json();
 
@@ -1237,26 +1509,6 @@ async function invPayAll(invId){
   const totalDue=invPayScope?invPayInvs().reduce((s,i)=>s+invDueOf(i),0):invCurrentVisitData.total;
   if(totalDue<=0)return;
   if(invCurrentVisitData.unassigned>0){ alert('This visit has several insurances: assign an insurance to each of the '+invCurrentVisitData.unassigned+' invoice(s) before paying.'); return; }
-  let cashOpts='<option value="1003">Petty Cash</option>';
-  let expOpts='';
-  try{
-    const br=await fetch('<?php echo rtrim(dirname($_SERVER["SCRIPT_NAME"]),"/"); ?>/api.php?endpoint=finance/chart-of-accounts&action=cash_balances');
-    const bj=await br.json();
-    if(bj.success&&bj.data.accounts){
-      const cashAccs=bj.data.accounts.filter(a=>a.account_group==='cash');
-      // Loss accounts only (Medical Operation loss, Drug additional loss…) — where an unpaid debt goes if written off
-      const medicalExpenseKeywords=['loss'];
-      const expAccs=bj.data.accounts.filter(a=>{
-        if(a.account_group!=='expense') return false;
-        const name=(a.account_name||'').toLowerCase();
-        return medicalExpenseKeywords.some(kw=>name.includes(kw));
-      });
-      if(cashAccs.length){cashOpts=`<optgroup label="Cash &amp; Cash Equivalents">`;cashOpts+=cashAccs.map(a=>`<option value="${a.id}">${iEsc(a.account_name)}</option>`).join('');cashOpts+=`</optgroup>`;}
-      if(expAccs.length){expOpts=`<optgroup label="Expense / Write-off Accounts">`;expOpts+=expAccs.map(a=>`<option value="${a.id}">${iEsc(a.account_name)}</option>`).join('');expOpts+=`</optgroup>`;}
-    }
-  }catch(e){}
-  window._invCashOpts=cashOpts;
-  window._invExpOpts=expOpts;
   const modal=document.createElement('div');modal.id='inv-pay-modal';modal.style.cssText='position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.5);display:flex;align-items:center;justify-content:center;';
   modal.innerHTML=`<div style="background:white;border-radius:12px;width:500px;max-width:95vw;max-height:90vh;overflow-y:auto;padding:24px;">
     <div style="display:flex;justify-content:space-between;margin-bottom:16px;"><h3 style="font-size:16px;font-weight:600;"><i class="fas fa-money-bill" style="color:#16a34a;"></i> Record Payment</h3><button onclick="document.getElementById('inv-pay-modal').remove()" style="border:none;background:none;font-size:22px;cursor:pointer;">&times;</button></div>
@@ -1274,70 +1526,29 @@ async function invPayAll(invId){
       <div id="inv-pay-amount-hint" style="font-size:11px;color:var(--gray-500);margin-top:4px;">Enter a partial amount to make a partial payment.</div>
     </div>
     <div style="margin-bottom:12px;"><label style="font-size:12px;font-weight:600;display:block;margin-bottom:4px;">Payment Method <span style="color:#dc2626;">*</span></label>
-      <select id="inv-pay-method" onchange="invToggleBankField()" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;" required>
+      <select id="inv-pay-method" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;" required>
         <option value="">-- Select Payment Method --</option>
         <option value="cash">Cash</option>
-        <option value="bank">Bank Transfer</option>
+        <option value="card">POS</option>
         <option value="mobile_money">Mobile Money</option>
-        <option value="insurance">Insurance</option>
-        <option value="unpaid">Unpaid — Transfer to Finance (Debt)</option>
       </select>
     </div>
-    <div id="inv-pay-bank-wrap" style="margin-bottom:12px;">
-      <label id="inv-pay-bank-label" style="font-size:12px;font-weight:600;display:block;margin-bottom:4px;">Receive Into (Cash / Bank Account) <span style="color:#dc2626;">*</span></label>
-      <select id="inv-pay-bank" style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;" required>
-        <option value="">-- Select Account --</option>${cashOpts}
-      </select>
-      <div id="inv-pay-bank-hint" style="font-size:11px;margin-top:4px;color:var(--gray-500);display:none;"></div>
-    </div>
-    <div id="inv-pay-unpaid-notice" style="display:none;margin-bottom:12px;padding:10px 14px;background:#faf5ff;border:1px solid #e9d5ff;border-radius:8px;font-size:12px;color:#6b21a8;">
-      <i class="fas fa-clock" style="margin-right:6px;"></i><strong>Transfer to Finance:</strong> This amount becomes an outstanding debt in Finance. No cash is recorded and nothing is written off yet — if Finance writes it off, it goes to the loss account chosen above.
-    </div>
-    <div style="margin-bottom:16px;"><label style="font-size:12px;font-weight:600;display:block;margin-bottom:4px;">Reference (optional)</label><input id="inv-pay-ref" placeholder="Receipt #..." style="width:100%;padding:9px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;"></div>
+    <div style="margin-bottom:4px;"></div>
     <button id="inv-pay-btn" onclick="invPayAllConfirm(${totalDue})" style="width:100%;padding:12px;background:#16a34a;color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;font-size:14px;"><i class="fas fa-check"></i> Confirm Payment — ${totalDue.toLocaleString()} RWF</button>
   </div>`;
   document.body.appendChild(modal);
 }
 
-function invToggleBankField(){
-  const method=document.getElementById('inv-pay-method').value;
-  const isUnpaid=(method==='unpaid');
-  const bankSel=document.getElementById('inv-pay-bank');
-  const bankLabel=document.getElementById('inv-pay-bank-label');
-  const bankHint=document.getElementById('inv-pay-bank-hint');
-  const notice=document.getElementById('inv-pay-unpaid-notice');
-  const btn=document.getElementById('inv-pay-btn');
-  if(isUnpaid){
-    // Loss account the debt goes to if Finance writes it off — nothing is posted now
-    document.getElementById('inv-pay-bank-wrap').style.display='';
-    bankLabel.innerHTML='Loss Account (Medical Operation / Drug loss…) <span style="color:#dc2626;">*</span>';
-    bankSel.innerHTML='<option value="">-- Select Loss Account --</option>'+(window._invExpOpts||'');
-    notice&&(notice.style.display='block');
-    if(btn) btn.style.background='#7c3aed';
-  } else {
-    document.getElementById('inv-pay-bank-wrap').style.display='';
-    bankLabel.innerHTML='Receive Into (Cash / Bank Account) <span style="color:#dc2626;">*</span>';
-    bankSel.innerHTML='<option value="">-- Select Account --</option>'+(window._invCashOpts||'');
-    bankHint.style.display='none';
-    notice&&(notice.style.display='none');
-    if(btn) btn.style.background='#16a34a';
-  }
-  bankSel.value='';
-}
-
+// Cash, POS or Mobile Money only; the server puts the money in that method's account (Finance > Account Mapping).
 async function invPayAllConfirm(totalDue){
-  const bank=document.getElementById('inv-pay-bank').value;
-  const ref=document.getElementById('inv-pay-ref').value;
   const payMethod=document.getElementById('inv-pay-method').value;
   const enteredAmount=parseFloat(document.getElementById('inv-pay-amount').value)||0;
-  const isUnpaid=(payMethod==='unpaid');
-  if(!payMethod) return alert('Please select a Payment Method.');
-  if(!bank) return alert(isUnpaid ? 'Please select the loss account (e.g. Medical Operation loss / Drug additional loss).' : 'Please select an account to receive into.');
+  if(!payMethod) return alert('Please select a Payment Method (Cash, POS or Mobile Money).');
   if(enteredAmount<=0) return alert('Please enter a valid amount greater than 0.');
   const btn=document.getElementById('inv-pay-btn');
   btn.disabled=true;btn.innerHTML='<i class="fas fa-spinner fa-spin"></i> Processing...';
   let remaining=enteredAmount;
-  let success=0,failed=0;
+  let success=0,failed=0,lastErr='';
   const payInvs=invPayInvs(), stayVisit=invPayScope?invCurrentVisitData.visit_id:null;
   for(let i = 0; i < payInvs.length; i++){
     const inv = payInvs[i];
@@ -1353,20 +1564,19 @@ async function invPayAllConfirm(totalDue){
       payThis = patientDue;
     }
     try{
-      const r=await fetch(billAPI+'&action=record_payment_full',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({invoice_id:inv.id,patient_amount:payThis,insurance_amount:0,bank_account_id:parseInt(bank),insurance_id:inv.insurance_id||0,reference:ref,payment_method:payMethod})});
+      const r=await fetch(billAPI+'&action=record_payment_full',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({invoice_id:inv.id,patient_amount:payThis,insurance_amount:0,insurance_id:inv.insurance_id||0,payment_method:payMethod})});
       const j=await r.json();
-      if(j.success){success++;remaining-=payThis;}else failed++;
+      if(j.success){success++;remaining-=payThis;}else{failed++;lastErr=j.message||lastErr;}
     }catch(e){failed++;}
   }
   document.getElementById('inv-pay-modal').remove();
   invRefreshMarks();
   if(failed===0){
-    if(isUnpaid) alert('✓ '+enteredAmount.toLocaleString()+' RWF transferred to Finance as outstanding debt ('+success+' invoice(s)).');
-    else alert('✓ Payment of '+(enteredAmount-remaining).toLocaleString()+' RWF recorded across '+success+' invoice(s).'
+    alert('✓ Payment of '+(enteredAmount-remaining).toLocaleString()+' RWF recorded across '+success+' invoice(s).'
       +(remaining>0?'\n\nSURPLUS — refund to patient: '+remaining.toLocaleString()+' RWF':'')
-      +(enteredAmount<totalDue?'\n\nRemaining balance (debt): '+(totalDue-enteredAmount).toLocaleString()+' RWF':''));
+      +(enteredAmount<totalDue?'\n\nStill to pay: '+(totalDue-enteredAmount).toLocaleString()+' RWF':''));
   } else {
-    alert(success+' invoice(s) paid, '+failed+' failed. Please check and retry.');
+    alert(success+' invoice(s) paid, '+failed+' failed.'+(lastErr?'\n\n'+lastErr:' Please check and retry.'));
   }
   await invLoad();
   if(stayVisit) invShowVisit(stayVisit); // single-invoice payment: back to the visit (list if it is now fully paid)
@@ -1378,7 +1588,7 @@ async function invPayAllConfirm(totalDue){
   <!-- List Section -->
   <div id="inv-list-section">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:12px;">
-      <h3 style="font-size:16px;font-weight:600;"><i class="fas fa-file-invoice-dollar" style="color:#d97706;"></i> Pending Invoices by Visit</h3>
+      <h3 style="font-size:16px;font-weight:600;"><i class="fas fa-file-invoice-dollar" style="color:#d97706;"></i> Patients and their invoices</h3>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
         <span style="font-size:12px;font-weight:600;color:var(--gray-600);">Visit date:</span>
         <?php invMonthSelect('inv'); ?>
@@ -1386,23 +1596,24 @@ async function invPayAllConfirm(totalDue){
         <span style="font-size:12px;color:var(--gray-400);">to</span>
         <input type="date" id="inv-date-to" onchange="invCurrentPage=1;invLoad()" style="padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;">
         <label style="font-size:12px;display:flex;align-items:center;gap:4px;cursor:pointer;" title="Only visits with a medication or lab test at 0 RWF"><input type="checkbox" id="inv-zero-only" onchange="invCurrentPage=1;invRenderTable(invAllVisits)"> No price (0 RWF)</label>
-        <input type="text" id="inv-search" placeholder="Search visit no, name..." oninput="invSearchDebounce()" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;width:200px;">
+        <input type="text" id="inv-search" placeholder="Search name, phone, visit no (all dates)..." oninput="invSearchDebounce()" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;width:200px;">
         <button onclick="invLoad()" style="padding:8px 14px;background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;cursor:pointer;font-size:12px;" title="Refresh"><i class="fas fa-sync-alt"></i></button>
       </div>
     </div>
+    <div id="inv-legend" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;"></div>
     <div id="inv-totals" style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px;"></div>
-    <div style="border:1px solid var(--gray-200);border-radius:8px;overflow:hidden;">
-      <table style="width:100%;border-collapse:collapse;font-size:13px;">
+    <div style="border:1px solid var(--gray-200);border-radius:8px;overflow-x:auto;-webkit-overflow-scrolling:touch;">
+      <table style="width:100%;min-width:1400px;border-collapse:collapse;font-size:13px;">
         <thead><tr style="background:var(--gray-50);">
           <th style="padding:10px 12px;text-align:left;">#</th>
           <th style="padding:10px 12px;text-align:left;">Date</th>
           <th style="padding:10px 12px;text-align:left;">Patient</th>
-          <th style="padding:10px 12px;text-align:left;">Patient No</th>
+          <th style="padding:10px 12px;text-align:left;">Phone Number</th>
           <th style="padding:10px 12px;text-align:left;">Visit No</th>
           <th style="padding:10px 12px;text-align:left;">Age</th>
           <th style="padding:10px 12px;text-align:left;">Insurance</th>
-          <th style="padding:10px 12px;text-align:center;">Invoices</th>
-          <th style="padding:10px 12px;text-align:right;">Total Due</th>
+          <th style="padding:10px 12px;text-align:center;">Status / Invoices</th>
+          <th style="padding:10px 12px;text-align:right;">Left to pay</th>
           <th style="padding:10px 12px;text-align:left;">Created By</th>
           <th style="padding:10px 12px;text-align:center;">Action</th>
         </tr></thead>
@@ -1417,7 +1628,9 @@ async function invPayAllConfirm(totalDue){
     <div style="margin-bottom:16px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
       <button onclick="invBackToList()" style="padding:8px 16px;background:var(--gray-100);color:var(--gray-700);border:1px solid var(--gray-200);border-radius:8px;cursor:pointer;font-size:13px;font-weight:500;"><i class="fas fa-arrow-left"></i> Back to List</button>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <button id="inv-rate-btn" onclick="invRateOpen()" title="Change the % the insurance pays for everything of this visit" style="padding:10px 18px;background:#4338ca;color:white;border:none;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;display:none;align-items:center;gap:6px;"><i class="fas fa-percent"></i> Change rate</button>
         <button id="inv-print-proforma-btn" onclick="invPrintProformaGrouped()" style="padding:10px 18px;background:#0284c7;color:white;border:none;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;"><i class="fas fa-print"></i> Print Proforma Invoice</button>
+        <button id="inv-debt-btn" onclick="invDebtOpen()" title="The patient pays later: the lab and other services go ahead now" style="padding:10px 18px;background:#a21caf;color:white;border:none;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;display:none;"><i class="fas fa-hand-holding-usd"></i> Add to Debt</button>
         <button id="inv-pay-all-btn" onclick="invPayAll()" style="padding:10px 20px;background:#16a34a;color:white;border:none;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;display:none;"><i class="fas fa-money-bill"></i> Pay All Outstanding</button>
       </div>
     </div>
@@ -1460,14 +1673,16 @@ const billAPI='<?php echo rtrim(dirname($_SERVER["SCRIPT_NAME"]),"/"); ?>/api.ph
 invIsAdmin=<?php echo $isAdmin ? 'true' : 'false'; ?>;
 
 let invAllVisits=[];
+let invCancelled=[];
 let invCurrentPage=1;
 const invPageSize=20;
 let invSearchTimer;
+let invStatusFilter='';
 
 // Init dates to today or URL search
 (function(){
   const urlParams = new URLSearchParams(window.location.search);
-  const qSearch = urlParams.get('search');
+  const qSearch = urlParams.get('search') || urlParams.get('q');
   if (qSearch) {
     const searchInp = document.getElementById('inv-search');
     if (searchInp) searchInp.value = qSearch;
@@ -1486,15 +1701,19 @@ async function invLoad(){
   const from=document.getElementById('inv-date-from').value;
   const to=document.getElementById('inv-date-to').value;
   const q=(document.getElementById('inv-search').value||'').trim();
-  const base='<?php echo rtrim(dirname($_SERVER["SCRIPT_NAME"]),"/"); ?>/api.php?endpoint=patients/billing&action=visits_billing&inv_status=pending'+invCareQS();
+  const base='<?php echo rtrim(dirname($_SERVER["SCRIPT_NAME"]),"/"); ?>/api.php?endpoint=patients/billing&action=visits_billing&view=overview'+invCareQS();
   let url=base;
-  if(from) url+='&date_from='+encodeURIComponent(from);
-  if(to)   url+='&date_to='+encodeURIComponent(to);
+  if(from && !q) url+='&date_from='+encodeURIComponent(from); // a search looks through every date
+  if(to && !q)   url+='&date_to='+encodeURIComponent(to);
   if(q)    url+='&search='+encodeURIComponent(q);
   try{
     const r=await fetch(url);
     const j=await r.json();
+    if(q!==(document.getElementById('inv-search').value||'').trim()) return; // typed on meanwhile: a newer load follows
     invAllVisits=j.data||[];
+    // Visits cancelled less than 12 hours ago: listed on top, can still be reopened
+    invCancelled=[];
+    try{ const c=await (await fetch(billAPI+'&action=cancelled_visits'+invCareQS()+(q?'&search='+encodeURIComponent(q):''))).json(); if(c.success) invCancelled=c.data||[]; }catch(e){}
     invRenderTable(invAllVisits);
   }catch(e){
     tbody.innerHTML='<tr><td colspan="10" style="padding:30px;text-align:center;color:#dc2626;">Error loading visits</td></tr>';
@@ -1504,26 +1723,52 @@ async function invLoad(){
 }
 
 function invGoPage(p){invCurrentPage=p;invRenderTable(invAllVisits);}
+// Coloured legend with counts; a click shows only that status
+function invLegend(list){
+  const el=document.getElementById('inv-legend'); if(!el) return;
+  const n={}; list.forEach(v=>{ const k=invStatus(v).k; n[k]=(n[k]||0)+1; });
+  const chip=(k,label,c,cnt)=>{ const on=invStatusFilter===k;
+    return `<button onclick="invSetStatusFilter('${k}')" style="display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:16px;font-size:12px;font-weight:600;cursor:pointer;border:2px solid ${c};background:${on?c:'#fff'};color:${on?'#fff':c};">${label} <span style="min-width:18px;padding:0 6px;border-radius:9px;background:${on?'rgba(255,255,255,.3)':c};color:#fff;font-size:11px;">${cnt}</span></button>`; };
+  el.innerHTML=chip('','All','#334155',list.length)+Object.values(INV_STATUS).map(s=>chip(s.k,s.label,s.c,n[s.k]||0)).join('');
+}
+function invSetStatusFilter(k){ invStatusFilter=k; invCurrentPage=1; invRenderTable(invAllVisits); }
+// Something to collect here (pending, part-paid, nothing billed yet): the payment view on this page.
+// Paid visits open in the Paid view; a visit whose whole rest is in Debt opens in the Debt view.
+function invOpenRow(id){
+  const v=invAllVisits.find(x=>String(x.visit_id)===String(id)); if(!v) return;
+  const k=invStatus(v).k;
+  const collectHere=parseFloat(v.pending_balance||0)>0||parseInt(v.covered||0)>0||parseInt(v.zero_items||0)>0;
+  if(k==='pending'||k==='none'||(k==='partial'&&(collectHere||!parseInt(v.deferred||0)))) return invShowVisit(id);
+  const sub=k==='paid'?'paid':'deferred';
+  location.href='invoicing.php?module=finance&sub='+sub+'&care='+invCare+'&q='+encodeURIComponent(v.visit_no||'')+'&open='+encodeURIComponent(id);
+}
 
 function invRenderTable(list){
   const tbody=document.getElementById('inv-tbody');
   const pgEl=document.getElementById('inv-pagination');
   // Keep visits with at least one invoice not yet paid at all (e.g. reverted); paid-on invoices live in Partial/Deferred
   const zeroOnly=document.getElementById('inv-zero-only')?.checked;
-  const filtered=list.filter(v=>zeroOnly?parseInt(v.zero_items||0)>0:(parseFloat(v.pending_balance||0)>0||parseInt(v.zero_billed||0)>0||parseInt(v.covered||0)>0||parseInt(v.zero_items||0)>0));
-  invCard('inv-totals',[['Total amount due',filtered.reduce((a,v)=>a+parseFloat(v.pending_balance||0),0),'#dc2626'],['Insurance covers',filtered.reduce((a,v)=>a+parseFloat(v.covered_amount||0),0),'#1e40af']]);
-  if(!filtered.length){tbody.innerHTML='<tr><td colspan="11" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-check-circle" style="font-size:20px;display:block;margin-bottom:8px;color:var(--success-color);"></i>No pending invoices found.</td></tr>';pgEl.innerHTML='';return;}
+  // Default: only visits with money to collect (or insurance-covered invoices to confirm). Lines / invoices at 0 RWF have nothing to pay:
+  // they would keep a paid visit in Pending, so they are listed only under the "No price (0 RWF)" filter, where their price can be set.
+  // A procedure / lab / medication line without a price (nurse or doctor orders) also shows by default, so its price gets set.
+  const filtered=list.filter(v=>zeroOnly?(parseInt(v.zero_items||0)>0||parseInt(v.zero_billed||0)>0):(!invStatusFilter||invStatus(v).k===invStatusFilter));
+  invLegend(list);
+  invCard('inv-totals',[['Left to pay',filtered.reduce((a,v)=>a+parseFloat(v.total_balance||0),0),'#dc2626'],['In Debt',filtered.reduce((a,v)=>a+parseFloat(v.debt_amount||0),0),'#a21caf'],['Paid',filtered.reduce((a,v)=>a+parseFloat(v.paid_sum||0),0),'#16a34a'],['Insurance covers',filtered.reduce((a,v)=>a+parseFloat(v.covered_amount||0),0),'#1e40af']]);
+  const cancelledRows=(!zeroOnly&&invCurrentPage<=1)?invCancelledRows():'';
+  if(!filtered.length){tbody.innerHTML=cancelledRows+'<tr><td colspan="11" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-check-circle" style="font-size:20px;display:block;margin-bottom:8px;color:var(--success-color);"></i>No patients found.</td></tr>';pgEl.innerHTML='';return;}
   const totalPages=Math.ceil(filtered.length/invPageSize);
   if(invCurrentPage>totalPages)invCurrentPage=totalPages;
   if(invCurrentPage<1)invCurrentPage=1;
   const start=(invCurrentPage-1)*invPageSize;
   const page=filtered.slice(start,start+invPageSize);
 
-  tbody.innerHTML=page.map((v,i)=>{
+  tbody.innerHTML=cancelledRows+page.map((v,i)=>{
     const name=iEsc((v.first_name||'')+' '+(v.last_name||''));
     const date=iEsc((v.visit_date||'').substring(0,10));
-    const balance=parseFloat(v.pending_balance||0);
-    const paid=0; // Pending rows only cover unpaid invoices
+    const balance=parseFloat(v.total_balance||0);
+    const paid=parseFloat(v.paid_sum||0);
+    const st=invStatus(v);
+    const time=String(v.visit_time||'').substring(0,5);
     const payType=(v.visit_payment_type||'self_pay').toLowerCase();
     const isIns=payType==='insurance'||payType==='mixed';
     const copayVal=(v.copayment_percentage !== undefined && v.copayment_percentage !== null) ? parseFloat(v.copayment_percentage) : null;
@@ -1533,24 +1778,26 @@ function invRenderTable(list){
       insurance = copayVal !== null ? `${comp} (${copayVal}% Copay)` : comp;
     }
     const age=calcAge(v.date_of_birth);
-    return `<tr style="border-bottom:1px solid var(--gray-100);cursor:pointer;" onclick="invShowVisit('${v.visit_id}')" onmouseover="this.style.background='#f8fafc'" onmouseout="this.style.background=''">
+    return `<tr style="border-bottom:1px solid var(--gray-100);cursor:pointer;background:${st.bg};box-shadow:inset 4px 0 0 ${st.c};" onclick="invOpenRow('${v.visit_id}')" onmouseover="this.style.filter='brightness(.97)'" onmouseout="this.style.filter=''">
       <td style="padding:10px 12px;color:var(--gray-500);font-size:12px;">${start+i+1}</td>
-      <td style="padding:10px 12px;font-size:12px;">${date}</td>
+      <td style="padding:10px 12px;font-size:12px;white-space:nowrap;">${date}${time?`<div style="font-size:11px;color:var(--gray-500);"><i class="far fa-clock"></i> ${iEsc(time)}</div>`:''}</td>
       <td style="padding:10px 12px;font-weight:600;">${name}</td>
-      <td style="padding:10px 12px;font-family:monospace;font-size:12px;color:var(--gray-500);">${iEsc(v.patient_no||'')}</td>
+      <td style="padding:10px 12px;font-family:monospace;font-size:12px;color:var(--gray-700);white-space:nowrap;">${invPhone(v.patient_phone)}</td>
       <td style="padding:10px 12px;font-family:monospace;font-size:12px;color:var(--primary-color);font-weight:600;">${iEsc(v.visit_no||'')}</td>
       <td style="padding:10px 12px;font-size:12px;">${iEsc(age)}</td>
       <td style="padding:10px 12px;font-size:12px;">${isIns ? `<span style="padding:3px 8px;border-radius:12px;font-size:11px;font-weight:600;background:#dbeafe;color:#1e40af;"><i class="fas fa-shield-alt" style="margin-right:3px;"></i>${iEsc(insurance)}</span>` : `<span style="padding:3px 8px;border-radius:12px;font-size:11px;background:#f3f4f6;color:#4b5563;">Self-pay</span>`}</td>
-      <td style="padding:10px 12px;text-align:center;"><span style="background:var(--primary-light);color:var(--primary-color);padding:2px 8px;border-radius:10px;font-size:12px;font-weight:600;">${v.invoice_count||0}</span>${parseInt(v.zero_items||0)>0?` <span title="Medication / lab items at 0 RWF" style="background:#fef3c7;color:#b45309;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600;">${v.zero_items} at 0 RWF</span>`:''}</td>
+      <td style="padding:10px 12px;text-align:center;">${invStatusBadge(st)} <span title="Invoices" style="background:var(--primary-light);color:var(--primary-color);padding:2px 8px;border-radius:10px;font-size:12px;font-weight:600;">${v.invoice_count||0}</span>${parseInt(v.zero_items||0)>0?` <span title="Procedures / lab tests / medication at 0 RWF: no price yet, open the visit and click Set price" style="background:#fef3c7;color:#b45309;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600;">${v.zero_items} at 0 RWF</span>`:''}</td>
       <td style="padding:10px 12px;text-align:right;">
         <div style="font-weight:700;color:${balance>0?'#dc2626':'#16a34a'};">${balance.toLocaleString()} RWF</div>
+        ${parseFloat(v.debt_amount||0)>0?`<div style="font-size:11px;color:#a21caf;font-weight:600;margin-top:2px;"><i class="fas fa-hand-holding-usd"></i> Debt: ${parseFloat(v.debt_amount).toLocaleString()} RWF</div>`:''}
         ${paid>0?`<div style="font-size:11px;color:#16a34a;margin-top:2px;"><i class="fas fa-check-circle"></i> Paid: ${paid.toLocaleString()} RWF</div>`:''}
       </td>
       <td style="padding:10px 12px;font-size:12px;color:var(--gray-700);">${iEsc(v.created_by_name||'—')}</td>
       <td style="padding:10px 12px;text-align:center;white-space:nowrap;">
         <button onclick="event.stopPropagation();invPrintProformaForVisit('${v.visit_id}')" style="padding:5px 10px;background:#e0f2fe;color:#0369a1;border:1px solid #bae6fd;border-radius:6px;font-size:11px;cursor:pointer;font-weight:600;margin-right:4px;" title="Print Proforma Invoice"><i class="fas fa-print"></i> Proforma</button>
-        <button onclick="event.stopPropagation();invRecalc(${v.visit_id},${v.patient_id})" style="padding:5px 10px;background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;border-radius:6px;font-size:11px;cursor:pointer;font-weight:600;margin-right:4px;" title="Re-price this visit's unpaid invoices with the patient's current insurance"><i class="fas fa-sync-alt"></i> Recalculate</button>
-        <button onclick="invShowVisit('${v.visit_id}')" style="padding:5px 12px;background:var(--primary-color);color:white;border:none;border-radius:6px;font-size:11px;cursor:pointer;font-weight:500;"><i class="fas fa-eye"></i> View</button>
+        ${st.k==='pending'||st.k==='partial'?`<button onclick="event.stopPropagation();invRecalc(${v.visit_id},${v.patient_id})" style="padding:5px 10px;background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;border-radius:6px;font-size:11px;cursor:pointer;font-weight:600;margin-right:4px;" title="Re-price this visit's unpaid invoices with the patient's current insurance"><i class="fas fa-sync-alt"></i> Recalculate</button>`:''}
+        <button onclick="event.stopPropagation();invOpenRow('${v.visit_id}')" style="padding:5px 12px;background:var(--primary-color);color:white;border:none;border-radius:6px;font-size:11px;cursor:pointer;font-weight:500;margin-right:4px;"><i class="fas fa-eye"></i> View</button>
+        ${st.k==='pending'||st.k==='none'?`<button onclick="event.stopPropagation();invCancelVisit(${v.visit_id},'${iEsc(v.visit_no||'')}')" style="padding:5px 10px;background:#fef2f2;color:#b91c1c;border:1px solid #fecaca;border-radius:6px;font-size:11px;cursor:pointer;font-weight:600;" title="Cancel this visit (can be reopened for 12 hours)"><i class="fas fa-ban"></i> Cancel</button>`:''}
       </td>
     </tr>`;
   }).join('');
@@ -1561,6 +1808,75 @@ function invRenderTable(list){
   for(let p=sp;p<=ep;p++){const a=p===invCurrentPage;btns+=`<button onclick="invGoPage(${p})" style="padding:6px 10px;border:1px solid ${a?'var(--primary-color)':'var(--gray-200)'};background:${a?'var(--primary-color)':'white'};color:${a?'white':'var(--gray-700)'};border-radius:6px;cursor:pointer;font-size:12px;font-weight:${a?'600':'400'};">${p}</button>`;}
   btns+=`<button onclick="invGoPage(${invCurrentPage+1})" ${invCurrentPage===totalPages?'disabled':''} style="padding:6px 12px;border:1px solid var(--gray-200);background:${invCurrentPage===totalPages?'var(--gray-100)':'white'};border-radius:6px;cursor:${invCurrentPage===totalPages?'not-allowed':'pointer'};font-size:12px;"><i class="fas fa-chevron-right"></i></button>`;
   pgEl.innerHTML=`<span style="font-size:12px;color:var(--gray-500);">Page ${invCurrentPage} of ${totalPages} (${filtered.length} visits)</span><div style="display:flex;gap:4px;">${btns}</div>`;
+}
+
+// Patient's phone number in the list (click to call on a phone); '—' when none was registered
+function invPhone(p){
+  p=String(p||'').trim();
+  return p?`<a href="tel:${iEsc(p.replace(/[^0-9+]/g,''))}" onclick="event.stopPropagation()" style="color:inherit;text-decoration:none;"><i class="fas fa-phone" style="font-size:10px;color:var(--gray-400);margin-right:4px;"></i>${iEsc(p)}</a>`:'<span style="color:var(--gray-400);">—</span>';
+}
+// Cancelled visits (less than 12 hours ago): grey rows on top of the list, with the time left to reopen
+function invCancelledRows(){
+  return invCancelled.map(v=>{
+    const s=Math.max(0,parseInt(v.seconds_left||0)), h=Math.floor(s/3600), m=Math.floor((s%3600)/60);
+    const left=h>0?`${h}h ${m}m`:`${m}m`;
+    return `<tr style="border-bottom:1px solid var(--gray-100);background:#f9fafb;color:var(--gray-500);">
+      <td style="padding:10px 12px;"><i class="fas fa-ban" style="color:#b91c1c;"></i></td>
+      <td style="padding:10px 12px;font-size:12px;">${iEsc((v.visit_date||'').substring(0,10))}</td>
+      <td style="padding:10px 12px;font-weight:600;text-decoration:line-through;">${iEsc((v.first_name||'')+' '+(v.last_name||''))}</td>
+      <td style="padding:10px 12px;font-family:monospace;font-size:12px;white-space:nowrap;">${invPhone(v.patient_phone)}</td>
+      <td style="padding:10px 12px;font-family:monospace;font-size:12px;">${iEsc(v.visit_no||'')}</td>
+      <td style="padding:10px 12px;font-size:12px;">${iEsc(calcAge(v.date_of_birth))}</td>
+      <td colspan="2" style="padding:10px 12px;font-size:12px;"><span style="padding:3px 8px;border-radius:12px;font-size:11px;font-weight:700;background:#fee2e2;color:#b91c1c;">CANCELLED</span>
+        <div style="font-size:11px;margin-top:4px;" title="${iEsc(v.reason||'')}">${iEsc(v.reason||'')}</div></td>
+      <td style="padding:10px 12px;text-align:right;text-decoration:line-through;">${parseFloat(v.total_amount||0).toLocaleString()} RWF</td>
+      <td style="padding:10px 12px;font-size:12px;">${iEsc(v.cancelled_by_name||'—')}<div style="font-size:11px;">${iEsc(String(v.cancelled_at||'').substring(11,16))}</div></td>
+      <td style="padding:10px 12px;text-align:center;white-space:nowrap;">
+        <button onclick="invReopenVisit(${v.visit_id},'${iEsc(v.visit_no||'')}')" style="padding:5px 12px;background:#16a34a;color:white;border:none;border-radius:6px;font-size:11px;cursor:pointer;font-weight:600;"><i class="fas fa-undo"></i> Reopen</button>
+        <div style="font-size:11px;margin-top:4px;color:#b45309;"><i class="far fa-clock"></i> ${left} left to reopen</div>
+      </td>
+    </tr>`;
+  }).join('');
+}
+// Cancel / reopen box drawn in the page (browser pop-ups can be switched off, this cannot)
+function invVcBox(o){
+  document.getElementById('inv-vc-box')?.remove();
+  const d=document.createElement('div');
+  d.id='inv-vc-box';
+  d.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:10000;display:flex;align-items:flex-start;justify-content:center;padding:60px 16px;';
+  d.innerHTML=`<div style="background:white;border-radius:12px;width:100%;max-width:460px;box-shadow:0 20px 50px rgba(0,0,0,.25);overflow:hidden;">
+    <div style="background:${o.color};color:white;padding:14px 18px;font-weight:700;font-size:15px;"><i class="fas ${o.icon}"></i> ${iEsc(o.title)}</div>
+    <div style="padding:16px 18px;font-size:13px;color:var(--gray-700);">
+      <div style="margin-bottom:10px;">${o.text}</div>
+      ${o.reason?'<label style="font-weight:600;font-size:12px;">Reason for cancelling *</label><textarea id="inv-vc-reason" rows="3" style="width:100%;margin-top:4px;padding:8px 10px;border:1px solid var(--gray-200);border-radius:8px;font-size:13px;"></textarea>':''}
+      <div id="inv-vc-msg" style="display:none;margin-top:10px;padding:8px 10px;border-radius:8px;font-size:12px;background:#fef2f2;color:#991b1b;border:1px solid #fecaca;"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
+        <button type="button" id="inv-vc-close" style="padding:8px 16px;background:var(--gray-100);border:1px solid var(--gray-200);border-radius:8px;cursor:pointer;font-size:13px;">Close</button>
+        <button type="button" id="inv-vc-ok" style="padding:8px 16px;background:${o.color};color:white;border:none;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;">${iEsc(o.ok)}</button>
+      </div>
+    </div></div>`;
+  document.body.appendChild(d);
+  const msg=t=>{const m=document.getElementById('inv-vc-msg'); m.textContent=t; m.style.display='block';};
+  document.getElementById('inv-vc-close').onclick=()=>d.remove();
+  document.getElementById('inv-vc-ok').onclick=async()=>{
+    const reason=o.reason?document.getElementById('inv-vc-reason').value.trim():'';
+    if(o.reason&&!reason){ msg('Please give the reason for cancelling.'); return; }
+    const btn=document.getElementById('inv-vc-ok'); btn.disabled=true;
+    try{
+      const j=await (await fetch(billAPI+'&action='+o.action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({visit_id:o.visitId,reason})})).json();
+      if(!j.success) throw new Error(j.message||'Something went wrong');
+      d.remove(); invLoad();
+    }catch(e){ msg(e.message); btn.disabled=false; }
+  };
+  if(o.reason) setTimeout(()=>document.getElementById('inv-vc-reason')?.focus(),50);
+}
+function invCancelVisit(visitId, visitNo){
+  invVcBox({visitId, action:'cancel_visit', reason:true, color:'#b91c1c', icon:'fa-ban', ok:'Cancel visit', title:'Cancel visit '+visitNo,
+    text:'All unpaid invoices of this visit will be cancelled. You can reopen it within <b>12 hours</b>; after that the cancellation is final.'});
+}
+function invReopenVisit(visitId, visitNo){
+  invVcBox({visitId, action:'reopen_visit', reason:false, color:'#16a34a', icon:'fa-undo', ok:'Reopen visit', title:'Reopen visit '+visitNo,
+    text:'The visit and its invoices come back to Pending exactly as they were.'});
 }
 
 function invBackToList(){
@@ -1644,6 +1960,8 @@ async function invShowVisit(visitId){
   document.getElementById('inv-v-info').textContent='Patient: '+(visitRow.patient_no||'')+'  |  Visit: '+(visitRow.visit_no||'')+'  |  Date: '+((visitRow.visit_date||'').substring(0,10));
   document.getElementById('inv-v-total').textContent=parseFloat(visitRow.total_balance||0).toLocaleString()+' RWF';
   document.getElementById('inv-pay-all-btn').style.display=parseFloat(visitRow.total_balance||0)>0?'inline-flex':'none';
+  document.getElementById('inv-debt-btn').style.display='none'; // shown once the bills are loaded
+  invRateBtnShow('inv-rate-btn',0,[]);
 
   // Fetch all invoices for this visit from the API
   const container=document.getElementById('inv-visit-invoices');
@@ -1674,8 +1992,12 @@ async function invShowVisit(visitId){
   const partlyPaidOwed = invoices.reduce((sum, inv)=>{
     if(!['issued','partial'].includes(inv.status)) return sum;
     const paid=(inv.payment_records||[]).filter(r=>r.status==='completed'||r.status==='written_off').reduce((s,r)=>s+parseFloat(r.amount_paid||0),0);
-    return (paid>0 && ((inv.payment_records||[]).some(r=>r.status==='pending')||parseFloat(inv.debt_amount||0)>0)) ? sum+Math.max(0, calculatePatientShare(inv)-paid) : sum;
+    return (paid>0 && !(parseFloat(inv.debt_amount||0)>0) && (inv.payment_records||[]).some(r=>r.status==='pending')) ? sum+Math.max(0, calculatePatientShare(inv)-paid) : sum;
   }, 0);
+
+  // Bills in Debt are not listed here: they stay in Debt until paid. Only what was added after them is Pending.
+  const debtOwed=invoices.reduce((s,inv)=>s+parseFloat(inv.debt_amount||0),0);
+  const debtNote=debtOwed>0?`<div style="margin-bottom:12px;padding:10px 14px;background:#fdf4ff;border:1px solid #f5d0fe;border-radius:8px;font-size:13px;color:#86198f;"><i class="fas fa-hand-holding-usd"></i> This visit also has <strong>${Math.round(debtOwed).toLocaleString()} RWF in Debt</strong>. <a href="invoicing.php?module=finance&sub=deferred&q=${encodeURIComponent(visitRow.visit_no||'')}&open=${encodeURIComponent(visitId)}" style="color:#86198f;font-weight:700;">Open the debt</a> to see it or receive the payment.</div>`:'';
 
   // Filter: pending = patient owes something AND has NOT made any payment yet
   // Partial = patient has paid something but still owes more → goes to Partial tab
@@ -1693,21 +2015,23 @@ async function invShowVisit(visitId){
     return (patientShare > 0 || coveredByIns || parseFloat(inv.total||0) <= 0) && !isDeferred; // partly-paid invoices stay until fully paid; 0 RWF invoices stay so the price can be set
   });
 
+  const paidCardsInVisit = invoices.some(inv=>inv.status==='paid'); // something already paid: unpaid invoices are new additions
   const firstInv = invoices[0] || {};
   const rawCompName = firstInv.company_name || visitRow.company_name || '';
-  const isPrivate = (visitRow.visit_payment_type === 'self_pay' || visitRow.payment_type === 'self_pay' || (firstInv.payment_type === 'self_pay') || !rawCompName || rawCompName.toLowerCase().includes('prive') || rawCompName.toLowerCase().includes('private'));
+  const isPrivate = (visitRow.visit_payment_type === 'self_pay' || visitRow.payment_type === 'self_pay' || (firstInv.payment_type === 'self_pay' && !(+firstInv.beri_share > 0)) || !rawCompName || rawCompName.toLowerCase().includes('prive') || rawCompName.toLowerCase().includes('private'));
   const isIns = !isPrivate && rawCompName !== '';
   const copayPct = (firstInv.copayment_percentage !== undefined && firstInv.copayment_percentage !== null)
     ? parseFloat(firstInv.copayment_percentage)
     : ((visitRow.copayment_percentage !== undefined && visitRow.copayment_percentage !== null) ? parseFloat(visitRow.copayment_percentage) : (isIns ? 15 : 100));
   const coverPct = Math.max(0, 100 - copayPct);
 
+  invRateBtnShow('inv-rate-btn',visitId,invoices);
   // Update header badge
   const badgeEl = document.getElementById('inv-v-badge');
   if (badgeEl) {
     badgeEl.style.display = 'inline-flex';
     if (isIns) {
-      badgeEl.innerHTML = `<i class="fas fa-shield-alt" style="margin-right:4px;"></i> ${iEsc(rawCompName.toUpperCase())} (${coverPct}%) COPAY(${copayPct}%)`;
+      badgeEl.innerHTML = `<i class="fas fa-shield-alt" style="margin-right:4px;"></i> ${iEsc((invoices.some(i => +i.beri_share > 0) ? invInsurerName(invoices) : rawCompName).toUpperCase())}${invoices.some(i => +i.beri_share > 0) ? "" : ` (${coverPct}%) COPAY(${copayPct}%)`}`;
     } else {
       badgeEl.innerHTML = `<i class="fas fa-user" style="margin-right:4px;"></i> SELF-PAY`;
       if (invoices.length && (visitRow.visit_payment_type || 'self_pay') === 'self_pay') invOfferInsurance(visitRow, invoices, badgeEl);
@@ -1724,7 +2048,7 @@ async function invShowVisit(visitId){
     if (total <= 0) continue;
     const items = inv._items || [];
     const invCopay = inv.copayment_percentage != null ? parseFloat(inv.copayment_percentage) : copayPct;
-    const invIsIns = (inv.payment_type === 'insurance' || inv.payment_type === 'mixed') && isIns;
+    const invIsIns = invHasInsurer(inv) && isIns;
     const hasExplicit = items.some(it => parseInt(it.apply_insurance || 0) > 0 || parseFloat(it.insurance_price || 0) > 0);
 
     let invIns = 0;
@@ -1760,10 +2084,10 @@ async function invShowVisit(visitId){
   document.getElementById('inv-v-grand-total').textContent = Math.round(visitGrandTotal).toLocaleString() + ' RWF';
   if (isIns) {
     document.getElementById('inv-v-ins-block').style.display = 'block';
-    document.getElementById('inv-v-ins-label').textContent = `Insurance (${coverPct}%)`;
+    document.getElementById('inv-v-ins-label').textContent = invoices.some(i => +i.beri_share > 0) ? 'Insurance + BERI' : `Insurance (${coverPct}%)`;
     document.getElementById('inv-v-ins-total').textContent = Math.round(visitTotalInsCovers).toLocaleString() + ' RWF';
     document.getElementById('inv-v-copay-block').style.display = 'block';
-    document.getElementById('inv-v-copay-label').textContent = `Patient Share (${copayPct}%)`;
+    document.getElementById('inv-v-copay-label').textContent = invoices.some(i => +i.beri_share > 0) ? 'Patient Share' : `Patient Share (${copayPct}%)`;
     document.getElementById('inv-v-copay-total').textContent = Math.round(visitTotalPatientShare).toLocaleString() + ' RWF';
   } else {
     document.getElementById('inv-v-ins-block').style.display = 'none';
@@ -1771,6 +2095,7 @@ async function invShowVisit(visitId){
   }
   document.getElementById('inv-v-total').textContent = Math.round(visitTotalPatientDue).toLocaleString() + ' RWF';
   document.getElementById('inv-pay-all-btn').style.display = visitTotalPatientDue > 0 ? 'inline-flex' : 'none';
+  document.getElementById('inv-debt-btn').style.display = window.invCanDebt && visitTotalPatientDue > 0 ? 'inline-flex' : 'none';
 
   // Store for pay-all
   invCurrentVisitData = {
@@ -1789,7 +2114,7 @@ async function invShowVisit(visitId){
   await invInsAssignPanel(visitId, invoices, container);
 
   if(!invoices.length){
-    container.innerHTML='<div style="text-align:center;padding:30px;color:var(--gray-400);">No pending invoices for this visit.</div>';
+    container.innerHTML=debtNote+'<div style="text-align:center;padding:30px;color:var(--gray-400);">No pending invoices for this visit.</div>';
     return;
   }
 
@@ -1814,7 +2139,7 @@ async function invShowVisit(visitId){
     if (inv.status === 'paid' || patientDue <= 1.05) {
       patientDue = 0;
     }
-    const isIns=inv.payment_type==='insurance'||inv.payment_type==='mixed';
+    const isIns=invHasInsurer(inv);
     const statusColors={issued:'#fef3c7',partial:'#dbeafe',paid:'#dcfce7',draft:'#f3f4f6'};
     const statusText={issued:'#92400e',partial:'#1e40af',paid:'#166534',draft:'#6b7280'};
 
@@ -1826,7 +2151,7 @@ async function invShowVisit(visitId){
         parseInt(item.apply_insurance||0) > 0 || parseFloat(item.insurance_price||0) > 0
       );
       
-      if(hasInsuranceFields){
+      if(hasInsuranceFields && !(+inv.beri_share>0)){
         // NEW invoices: calculate from items
         inv._items.forEach(item=>{
           const qty=parseInt(item.quantity||1);
@@ -1853,7 +2178,7 @@ async function invShowVisit(visitId){
       if(completed.length||writtenOff.length||pending.length){
         payBreakdown+=`<div style="margin:8px 0;padding:10px 12px;background:#f8fafc;border-radius:6px;border:1px solid var(--gray-200);">`;
         payBreakdown+=`<div style="font-size:11px;font-weight:700;color:var(--gray-600);text-transform:uppercase;margin-bottom:6px;">Payment Breakdown</div>`;
-        completed.forEach(r=>{payBreakdown+=`<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;"><span><i class="fas fa-check-circle" style="color:#16a34a;margin-right:4px;"></i>${r.payment_method.replace(/_/g,' ')} ${r.payment_date?'('+r.payment_date+')':''} ${r.receipt_number?'— '+r.receipt_number:''}</span><span style="font-weight:600;color:#16a34a;">${parseFloat(r.amount_paid).toLocaleString()} RWF</span></div>`;});
+        completed.forEach(r=>{payBreakdown+=`<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;"><span><i class="fas fa-check-circle" style="color:#16a34a;margin-right:4px;"></i>${parseFloat(r.amount_paid)<0?'<strong style="color:#7c3aed">Refund</strong> ':''}${r.payment_method.replace(/_/g,' ')} ${r.payment_date?'('+r.payment_date+')':''} ${r.receipt_number?'— '+r.receipt_number:''}</span><span style="font-weight:600;color:#16a34a;">${parseFloat(r.amount_paid).toLocaleString()} RWF</span></div>`;});
         writtenOff.forEach(r=>{payBreakdown+=`<div style="display:flex;justify-content:space-between;font-size:12px;padding:4px 6px;background:#fef2f2;border-radius:4px;margin-top:2px;"><span><i class="fas fa-times-circle" style="color:#dc2626;margin-right:4px;"></i><strong>Written off</strong> ${r.payment_date?'('+r.payment_date+')':''}</span><span style="font-weight:600;color:#dc2626;">${parseFloat(r.amount_paid).toLocaleString()} RWF</span></div>`;});
         pending.forEach(r=>{payBreakdown+=`<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;"><span><i class="fas fa-clock" style="color:#7c3aed;margin-right:4px;"></i>Pending ${r.payment_date?'('+r.payment_date+')':''}</span><span style="font-weight:600;color:#7c3aed;">${parseFloat(r.amount_paid).toLocaleString()} RWF</span></div>`;});
         payBreakdown+=`<div style="border-top:1px solid var(--gray-200);margin-top:6px;padding-top:6px;display:flex;justify-content:space-between;font-size:12px;font-weight:700;"><span>Patient Balance Due</span><span style="color:#dc2626;">${patientDue.toLocaleString()} RWF</span></div>`;
@@ -1862,7 +2187,7 @@ async function invShowVisit(visitId){
     }
     const coverPct = Math.max(0, 100 - copayPct);
     const insBadgeText = isIns 
-      ? `${(inv.company_name || 'Insurance').toUpperCase()} (${coverPct}%) COPAY(${copayPct}%)` 
+      ? `${(inv.company_name || "Insurance").toUpperCase()}${+inv.beri_share > 0 ? "" : ` (${coverPct}%) COPAY(${copayPct}%)`}` 
       : 'SELF-PAY';
 
     let totalInsCovers = 0;
@@ -1901,12 +2226,18 @@ async function invShowVisit(visitId){
       }
     }).join('');
 
-    const _gk=String((items[0]&&items[0].category)||'other').toLowerCase();
-    _grp[_gk]=(_grp[_gk]||'')+invCareHdr(inv,_cs)+`<div style="border:1px solid var(--gray-200);border-radius:10px;margin-bottom:16px;overflow:hidden;">
-      <div style="background:var(--gray-50);padding:12px 16px;display:flex;justify-content:space-between;align-items:flex-start;border-bottom:1px solid var(--gray-200);flex-wrap:wrap;gap:12px;">
+    // Paid invoices in green; unpaid ones added after something was paid (a new exam, a new medicine) in red
+    const _isPaidCard = inv.status==='paid' || (patientDue<=0 && totalPaidByPatient>0);
+    const _isNew = !_isPaidCard && inv.status!=='cancelled' && paidCardsInVisit;
+    const _kind = _isNew?'new':(_isPaidCard?'paid':'');
+    const _ss = invSecStyle(_kind);
+    invGroupAdd(_grp, invCatKey(items), {total, ins:totalInsCovers, pat:totalPatientPays, paid:totalPaidByPatient, due:patientDue, isNew:_isNew, isIns, html:`<div style="box-shadow:inset 5px 0 0 ${_ss.stripe};">
+      <div style="background:${_ss.bg};padding:12px 16px 12px 20px;display:flex;justify-content:space-between;align-items:flex-start;border-bottom:1px solid ${_ss.bd};flex-wrap:wrap;gap:12px;">
         <div>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <span style="font-weight:700;font-size:14px;color:var(--primary-color);">${iEsc(inv.invoice_no)}</span>
+            <span style="font-weight:700;font-size:14px;color:${_isNew?'#b91c1c':'var(--primary-color)'};">${iEsc(inv.invoice_no)}</span>
+            ${_isNew?`<span style="padding:3px 8px;border-radius:8px;font-size:10px;font-weight:700;background:#dc2626;color:#fff;"><i class="fas fa-plus-circle"></i> NEW — NOT PAID</span>`:''}
+            ${invCareTag(inv,_cs)}
             <span style="padding:3px 8px;border-radius:8px;font-size:10px;font-weight:600;background:${statusColors[inv.status]||'#f3f4f6'};color:${statusText[inv.status]||'#6b7280'};">${(inv.status||'').toUpperCase()}</span>
             <span style="padding:3px 8px;border-radius:6px;font-size:11px;font-weight:700;background:${isIns?'#dbeafe':'#f3f4f6'};color:${isIns?'#1e40af':'#374151'};"><i class="${isIns?'fas fa-shield-alt':'fas fa-user'}"></i> ${iEsc(insBadgeText)}</span>
             ${isIns&&inv.status!=='paid'&&patientDue<=0&&total>0&&totalPaidByPatient===0?`<button onclick="invConfirmCovered(${inv.id},${inv.visit_id})" title="Insurance covers everything: confirm to move this invoice to Paid" style="padding:3px 9px;background:#16a34a;color:#fff;border:0;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;margin-left:4px;"><i class="fas fa-check"></i> Confirm &amp; Mark Paid</button>`:''}
@@ -1914,7 +2245,7 @@ async function invShowVisit(visitId){
             ${patientDue>0&&!(isIns&&patientShare<=0)?`<button onclick="invPayAll(${inv.id})" title="Pay this invoice only (full or partial)" style="padding:3px 9px;background:#16a34a;color:#fff;border:0;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;margin-left:4px;"><i class="fas fa-money-bill"></i> Pay</button>`:''}
             ${(inv.status==='paid'||totalPaidByPatient>0)?`<button onclick="invPrintPaidInvoice('${inv.id}')" title="Print the invoice with what was paid" style="padding:3px 9px;background:#dcfce7;color:#166534;border:1px solid #bbf7d0;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;margin-left:4px;"><i class="fas fa-print"></i> Print Invoice</button>`:''}
             <button onclick="invPrintSingleProforma('${inv.id}')" style="padding:3px 9px;background:#e0f2fe;color:#0369a1;border:1px solid #bae6fd;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;margin-left:4px;" title="Print Proforma for this invoice"><i class="fas fa-print"></i> Proforma</button>
-            <button onclick="invOpenAuditLogModal('${inv.id}')" style="padding:3px 9px;background:#f3f4f6;color:#4b5563;border:1px solid #e5e7eb;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;margin-left:4px;" title="View Invoice Edit History &amp; Audit Trail"><i class="fas fa-history"></i> Logs</button>${invGlobalIsAdmin?`<button onclick="invDeleteInvoice('${inv.id}',${inv.visit_id},invShowVisit)" style="padding:3px 9px;background:#fef2f2;color:#dc2626;border:1px solid #fecaca;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;margin-left:4px;" title="Delete (cancel) invoice"><i class="fas fa-trash"></i> Delete</button>`:''}
+            <button onclick="invOpenAuditLogModal('${inv.id}')" style="padding:3px 9px;background:#f3f4f6;color:#4b5563;border:1px solid #e5e7eb;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;margin-left:4px;" title="View Invoice Edit History &amp; Audit Trail"><i class="fas fa-history"></i> Logs</button>${invRevertBtn(inv, items)}${(invGlobalIsAdmin||(window.RM&&RM.can('invoice','delete')))?`<button onclick="invDeleteInvoice('${inv.id}',${inv.visit_id},invShowVisit)" style="padding:3px 9px;background:#fef2f2;color:#dc2626;border:1px solid #fecaca;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;margin-left:4px;" title="Delete (cancel) invoice"><i class="fas fa-trash"></i> Delete</button>`:''}
           </div>
           <div style="font-size:11px;color:var(--gray-600);margin-top:6px;display:flex;gap:14px;flex-wrap:wrap;align-items:center;">
             <span><i class="fas fa-user-edit" style="color:var(--primary-color);"></i> Created by: <strong style="color:var(--gray-800);">${iEsc(inv.created_by_name || 'Staff / System')}</strong></span>
@@ -1928,11 +2259,11 @@ async function invShowVisit(visitId){
             <span style="font-weight:600;">${total.toLocaleString()} RWF</span>
           </div>
           ${isIns?`<div style="display:flex;justify-content:space-between;gap:16px;margin-bottom:2px;">
-            <span style="color:#059669;font-weight:500;">Insurance covers (${coverPct}%):</span>
+            <span style="color:#059669;font-weight:500;">Insurance covers${invPct(inv,coverPct)}:</span>
             <span style="color:#059669;font-weight:600;">${Math.round(totalInsCovers).toLocaleString()} RWF</span>
           </div>`:''}
           <div style="display:flex;justify-content:space-between;gap:16px;margin-bottom:2px;">
-            <span style="color:#2563eb;font-weight:500;">Patient share (${copayPct}%):</span>
+            <span style="color:#2563eb;font-weight:500;">Patient share${isIns?invPct(inv,copayPct):''}:</span>
             <span style="font-weight:600;color:#2563eb;">${Math.round(totalPatientPays).toLocaleString()} RWF</span>
           </div>
           ${totalPaidByPatient>0?`<div style="display:flex;justify-content:space-between;gap:16px;margin-bottom:2px;">
@@ -1953,30 +2284,73 @@ async function invShowVisit(visitId){
           <th style="padding:8px 12px;text-align:center;font-weight:600;color:var(--gray-600);width:50px;">Qty</th>
           <th style="padding:8px 12px;text-align:right;font-weight:600;color:var(--gray-600);width:90px;">Unit Price</th>
           <th style="padding:8px 12px;text-align:right;font-weight:600;color:var(--gray-600);width:90px;">Total</th>
-          ${isIns?`<th style="padding:8px 12px;text-align:right;font-weight:600;color:#059669;background:#f0fdf4;width:130px;">Insurance (${coverPct}%)</th><th style="padding:8px 12px;text-align:right;font-weight:600;color:#2563eb;background:#eff6ff;width:120px;">Patient (${copayPct}%)</th>`:''}
+          ${isIns?`<th style="padding:8px 12px;text-align:right;font-weight:600;color:#059669;background:#f0fdf4;width:130px;">Insurance${invPct(inv,coverPct)}</th><th style="padding:8px 12px;text-align:right;font-weight:600;color:#2563eb;background:#eff6ff;width:120px;">Patient${invPct(inv,copayPct)}</th>`:''}
         </tr></thead>
-        <tbody>${items.length?itemRows:`<tr><td colspan="${isIns?7:5}" style="padding:12px;text-align:center;color:var(--gray-400);">No items</td></tr>`}</tbody>
-        <tfoot><tr style="border-top:2px solid var(--gray-200);background:var(--gray-50);font-weight:700;">
+        <tbody>${items.length?invTintRows(itemRows,_kind):`<tr><td colspan="${isIns?7:5}" style="padding:12px;text-align:center;color:var(--gray-400);">No items</td></tr>`}</tbody>
+        ${items.length>1?`<tfoot><tr style="border-top:2px solid var(--gray-200);background:var(--gray-50);font-weight:700;">
           <td colspan="4" style="padding:8px 12px;">Total</td>
           <td style="padding:8px 12px;text-align:right;">${total.toLocaleString()} RWF</td>
           ${isIns?`<td style="padding:8px 12px;text-align:right;color:#059669;background:#f0fdf4;">${Math.round(totalInsCovers).toLocaleString()} RWF</td><td style="padding:8px 12px;text-align:right;color:#2563eb;background:#eff6ff;">${Math.round(totalPatientPays).toLocaleString()} RWF</td>`:''}
-        </tr></tfoot>
+        </tr></tfoot>`:''}
       </table>
       ${payBreakdown}
-    </div>`;
+    </div>`});
   }
-  // Group invoice cards under category headings (consultation, procedures, laboratory...)
-  const _catRank=k=>{const i=['consult','proced','lab','imag','radio','medic','pharm','drug'].findIndex(p=>k.startsWith(p));return i<0?99:i;};
-  Object.keys(_grp).sort((a,b)=>_catRank(a)-_catRank(b)||a.localeCompare(b)).forEach(k=>{
-    html+=(k==='consultation'?'':`<div style="margin:18px 0 8px;padding:6px 12px;background:#f3e8ff;color:#6b21a8;border-radius:8px;font-size:13px;font-weight:700;text-transform:capitalize;"><i class="fas fa-layer-group"></i> ${iEsc(k)}</div>`)+_grp[k];
-  });
+  // One card per category (all lab tests together, imaging together, medicines together)
+  html+=invGroupsHtml(_grp);
   const partlyPaidNote = Math.round(partlyPaidOwed) > 0
     ? `<div style="margin-bottom:12px;padding:10px 14px;background:#faf5ff;border:1px solid #e9d5ff;border-radius:8px;font-size:13px;color:#6b21a8;"><i class="fas fa-exclamation-circle"></i> This visit also has <strong>${Math.round(partlyPaidOwed).toLocaleString()} RWF</strong> still owed on partly-paid invoices — collect it from the <a href="invoicing.php?module=finance&sub=partial&search=${encodeURIComponent(visitRow.visit_no||'')}" style="color:#6b21a8;font-weight:700;">Partial tab</a>. Total still owed for the visit: <strong>${Math.round(visitTotalPatientDue+partlyPaidOwed).toLocaleString()} RWF</strong>.</div>`
     : '';
-  container.innerHTML=partlyPaidNote+(html||'<div style="text-align:center;padding:30px;color:var(--gray-400);">No invoice details found.</div>');
+  container.innerHTML=debtNote+partlyPaidNote+(html||'<div style="text-align:center;padding:30px;color:var(--gray-400);">No invoice details found.</div>');
   window.scrollTo({top:0,behavior:'smooth'});
 }
 
+
+// ---- Add to Debt: the ticked unpaid bills leave Pending and their exams / medicines go ahead; paid later from the Debt page ----
+function invDebtOpen(){
+  if(!invCurrentVisitData) return;
+  if(invCurrentVisitData.unassigned>0){ alert('This visit has several insurances: assign an insurance to each of the '+invCurrentVisitData.unassigned+' invoice(s) first.'); return; }
+  const bills=invCurrentVisitData.invoices.map(inv=>({inv,due:invDueOf(inv)})).filter(b=>b.due>0);
+  if(!bills.length) return;
+  document.getElementById('inv-debt-modal')?.remove();
+  const m=document.createElement('div'); m.id='inv-debt-modal';
+  m.style.cssText='position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:16px;';
+  m.innerHTML=`<div style="background:white;border-radius:12px;width:560px;max-width:100%;max-height:90vh;overflow-y:auto;">
+    <div style="background:#a21caf;color:white;padding:14px 20px;display:flex;justify-content:space-between;align-items:center;"><strong style="font-size:15px;"><i class="fas fa-hand-holding-usd"></i> Add to Debt</strong><button type="button" onclick="document.getElementById('inv-debt-modal').remove()" style="border:none;background:none;color:white;font-size:22px;cursor:pointer;" title="Close">&times;</button></div>
+    <div style="padding:16px 20px;font-size:13px;color:var(--gray-700);">
+      <div style="margin-bottom:6px;"><strong>${iEsc(invCurrentVisitData.patient_name)}</strong> · ${iEsc(invCurrentVisitData.visit_no)}</div>
+      <p style="margin:0 0 12px;">The lab and other services continue with these bills now, and the patient pays later. Anything ordered after this goes to Pending as usual.</p>
+      <div style="border:1px solid var(--gray-200);border-radius:8px;margin-bottom:12px;">${bills.map(b=>`<label style="display:flex;gap:10px;align-items:center;padding:9px 12px;border-bottom:1px solid var(--gray-100);cursor:pointer;">
+        <input type="checkbox" class="inv-debt-id" value="${parseInt(b.inv.id)}" data-due="${b.due}" checked onchange="invDebtSum()">
+        <span style="flex:1;"><strong>${iEsc(b.inv.invoice_no)}</strong><span style="display:block;font-size:11px;color:var(--gray-500);">${iEsc((b.inv._items||[]).map(i=>i.description).join(', '))}</span></span>
+        <strong style="white-space:nowrap;">${b.due.toLocaleString()} RWF</strong></label>`).join('')}</div>
+      <label for="inv-debt-note" style="font-weight:600;font-size:12px;">Why does the patient pay later? *</label>
+      <textarea id="inv-debt-note" rows="2" maxlength="200" style="width:100%;box-sizing:border-box;margin-top:4px;padding:8px 10px;border:1px solid var(--gray-200);border-radius:8px;font-size:13px;font-family:inherit;"></textarea>
+      <div id="inv-debt-msg" style="display:none;margin-top:10px;padding:8px 10px;border-radius:8px;font-size:12px;background:#fef2f2;color:#991b1b;border:1px solid #fecaca;"></div>
+      <button type="button" id="inv-debt-ok" onclick="invDebtSave()" style="width:100%;margin-top:14px;padding:12px;background:#a21caf;color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;font-size:14px;"></button>
+    </div></div>`;
+  document.body.appendChild(m);
+  invDebtSum();
+  document.getElementById('inv-debt-note').focus();
+}
+function invDebtSum(){
+  const t=[...document.querySelectorAll('.inv-debt-id:checked')], b=document.getElementById('inv-debt-ok');
+  b.disabled=!t.length; b.style.opacity=t.length?1:.5;
+  b.textContent='Add '+t.reduce((s,c)=>s+(+c.dataset.due),0).toLocaleString()+' RWF to Debt';
+}
+async function invDebtSave(){
+  const msg=t=>{ const e=document.getElementById('inv-debt-msg'); e.textContent=t; e.style.display='block'; };
+  const ids=[...document.querySelectorAll('.inv-debt-id:checked')].map(c=>+c.value), note=document.getElementById('inv-debt-note').value.trim();
+  if(note.length<3) return msg('Please write why the patient pays later.');
+  const btn=document.getElementById('inv-debt-ok'); btn.disabled=true;
+  try{
+    const j=await (await fetch(billAPI+'&action=add_debt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({visit_id:invCurrentVisitData.visit_id,invoice_ids:ids,note})})).json();
+    if(!j.success) throw new Error(j.message||'Something went wrong');
+    document.getElementById('inv-debt-modal').remove();
+    alert(j.message);
+    invRefreshMarks(); invLoad();
+  }catch(e){ msg(e.message); btn.disabled=false; }
+}
 
 async function invConfirmCovered(invoiceId, visitId){
   if(!confirm('Confirm this insurance-covered invoice? It will move to Paid.')) return;
@@ -1993,7 +2367,7 @@ function invUpdatePayBtn(totalDue){
   btn.disabled=false;
   btn.innerHTML='<i class="fas fa-check"></i> Confirm Payment — '+amount.toLocaleString()+' RWF';
   if(amount<totalDue){
-    hint.innerHTML='<span style="color:#d97706;font-weight:600;">⚠ Partial payment — remaining balance (debt): '+(totalDue-amount).toLocaleString()+' RWF. Invoice will be marked as <em>partial</em>.</span>';
+    hint.innerHTML='<span style="color:#d97706;font-weight:600;">⚠ Partial payment — still to pay: '+(totalDue-amount).toLocaleString()+' RWF. Invoice will be marked as <em>partial</em>.</span>';
     btn.style.background='#d97706';
   } else if(amount>totalDue){
     hint.innerHTML='<span style="color:#7c3aed;font-weight:600;">Surplus — refund to patient: '+(amount-totalDue).toLocaleString()+' RWF. Only '+totalDue.toLocaleString()+' RWF is recorded.</span>';
@@ -2031,7 +2405,7 @@ async function invPrintProformaGrouped(){
 
     const g=invDeptGroup(groups, inv);
     const total=parseFloat(inv.total||0);
-    const isIns=(inv.payment_type==='insurance'||inv.payment_type==='mixed');
+    const isIns=invHasInsurer(inv);
     const copayPct=parseFloat(inv.copayment_percentage??(isIns?15:100));
     const hasExplicit=items.some(it=>parseInt(it.apply_insurance||0)>0||parseFloat(it.insurance_price||0)>0);
 
@@ -2108,7 +2482,7 @@ async function invPrintProformaForVisit(visitId){
 
     const g=invDeptGroup(groups, inv);
     const total=parseFloat(inv.total||0);
-    const isIns=(inv.payment_type==='insurance'||inv.payment_type==='mixed');
+    const isIns=invHasInsurer(inv);
     const copayPct=parseFloat(inv.copayment_percentage??(isIns?15:100));
     const hasExplicit=items.some(it=>parseInt(it.apply_insurance||0)>0||parseFloat(it.insurance_price||0)>0);
 
@@ -2184,7 +2558,7 @@ async function invPrintSingleProforma(invoiceId){
 
   const items=inv.items||[];
   const total=parseFloat(inv.total||0);
-  const isIns=(inv.payment_type==='insurance'||inv.payment_type==='mixed');
+  const isIns=invHasInsurer(inv);
   const copayPct=parseFloat(inv.copayment_percentage??(isIns?15:100));
   const hasExplicit=items.some(it=>parseInt(it.apply_insurance||0)>0||parseFloat(it.insurance_price||0)>0);
 
@@ -2234,7 +2608,7 @@ async function invPrintPaidInvoice(invoiceId){
   let inv=null;
   try{ const j=await (await fetch(billAPI+'&id='+invoiceId)).json(); if(j.success&&j.data) inv=j.data; }catch(e){}
   if(!inv) return alert('Failed to load invoice');
-  const items=inv.items||[], isIns=inv.payment_type==='insurance'||inv.payment_type==='mixed';
+  const items=inv.items||[], isIns=invHasInsurer(inv);
   const copay=parseFloat(inv.copayment_percentage??(isIns?15:100));
   const hasExp=items.some(it=>parseInt(it.apply_insurance||0)>0||parseFloat(it.insurance_price||0)>0);
   let pat=0, ins=0;
@@ -2254,7 +2628,7 @@ async function invPrintPaidInvoice(invoiceId){
   invShowPrintPreviewModal(html,'Invoice — '+inv.invoice_no+' ('+(inv.first_name||'')+' '+(inv.last_name||'')+')','Invoice_'+inv.invoice_no);
 }
 
-invLoad();
+(async()=>{ await invLoad(); const u=new URLSearchParams(location.search); if(u.get('open')&&u.get('direct')) invShowVisit(u.get('open')); })();
 </script>
 
 <?php elseif ($subModule == 'partial' || $subModule == 'deferred'): ?>
@@ -2262,14 +2636,14 @@ invLoad();
   <div id="partial-list-section">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:12px;">
       <h3 style="font-size:16px;font-weight:600;"><?php echo $subModule == 'deferred'
-        ? '<i class="fas fa-clock" style="color:#a21caf;"></i> Deferred — Transferred to Finance / Unpaid'
+        ? '<i class="fas fa-hand-holding-usd" style="color:#a21caf;"></i> Debt — patients who pay later'
         : '<i class="fas fa-adjust" style="color:#7c3aed;"></i> Partial Payments'; ?></h3>
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
         <?php invMonthSelect('partial'); ?>
         <input type="date" id="partial-date-from" onchange="partialCurrentPage=1;partialLoad()" style="padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;">
         <span style="font-size:12px;color:var(--gray-400);">to</span>
         <input type="date" id="partial-date-to" onchange="partialCurrentPage=1;partialLoad()" style="padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;">
-        <input type="text" id="partial-search" placeholder="Search patient, visit..." oninput="partialSearchDebounce()" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;width:200px;">
+        <input type="text" id="partial-search" placeholder="Search patient, visit (all dates)..." oninput="partialSearchDebounce()" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;width:200px;">
         <button onclick="partialLoad()" style="padding:8px 14px;background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;cursor:pointer;font-size:12px;" title="Refresh"><i class="fas fa-sync-alt"></i></button>
       </div>
     </div>
@@ -2283,9 +2657,9 @@ invLoad();
           <th style="padding:10px 12px;text-align:left;">Insurance</th>
           <th style="padding:10px 12px;text-align:right;">Invoice Total</th>
           <th style="padding:10px 12px;text-align:right;color:#16a34a;">Paid</th>
-          <th style="padding:10px 12px;text-align:right;color:#7c3aed;">Deferred</th>
+          <th style="padding:10px 12px;text-align:right;color:#7c3aed;"><?php echo $subModule == 'deferred' ? 'Debt' : 'Deferred'; ?></th>
           <th style="padding:10px 12px;text-align:right;color:#dc2626;">Balance</th>
-          <th style="padding:10px 12px;text-align:left;">Created By</th>
+          <th style="padding:10px 12px;text-align:left;"><?php echo $subModule == 'deferred' ? 'Added to Debt' : 'Created By'; ?></th>
           <th style="padding:10px 12px;text-align:center;">Action</th>
         </tr></thead>
         <tbody id="partial-tbody"><tr><td colspan="11" style="padding:30px;text-align:center;color:var(--gray-400);"><i class="fas fa-spinner fa-spin"></i></td></tr></tbody>
@@ -2298,6 +2672,7 @@ invLoad();
   <div id="partial-visit-view" style="display:none;">
     <div style="margin-bottom:16px;display:flex;justify-content:space-between;align-items:center;">
       <button onclick="partialBackToList()" style="padding:8px 16px;background:var(--gray-100);color:var(--gray-700);border:1px solid var(--gray-200);border-radius:8px;cursor:pointer;font-size:13px;font-weight:500;"><i class="fas fa-arrow-left"></i> Back to List</button>
+      <button id="partial-rate-btn" onclick="invRateOpen()" title="Change the % the insurance pays for everything of this visit" style="padding:10px 18px;background:#4338ca;color:white;border:none;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;display:none;margin-left:auto;margin-right:8px;align-items:center;gap:6px;"><i class="fas fa-percent"></i> Change rate</button>
       <button id="partial-pay-btn" onclick="partialPayNow()" style="padding:10px 20px;background:#16a34a;color:white;border:none;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;display:none;"><i class="fas fa-money-bill"></i> Pay Outstanding Balance</button>
     </div>
     <div style="background:linear-gradient(135deg,#7c3aed,#a855f7);border-radius:10px;padding:18px 24px;color:white;margin-bottom:20px;display:flex;align-items:center;gap:16px;flex-wrap:wrap;">
@@ -2327,7 +2702,7 @@ invLoad();
           <div style="font-size:18px;font-weight:700;color:#bbf7d0;" id="partial-v-paid">0 RWF</div>
         </div>
         <div>
-          <div style="font-size:11px;opacity:0.8;">Deferred</div>
+          <div style="font-size:11px;opacity:0.8;"><?php echo $subModule == 'deferred' ? 'Debt' : 'Deferred'; ?></div>
           <div style="font-size:18px;font-weight:700;color:#ddd6fe;" id="partial-v-deferred">0 RWF</div>
         </div>
         <div>
@@ -2343,6 +2718,8 @@ invLoad();
 <script>
 const partialBillAPI='<?php echo rtrim(dirname($_SERVER["SCRIPT_NAME"]),"/"); ?>/api.php?endpoint=patients/billing';
 const partialMode='<?php echo $subModule; ?>'; // 'partial' or 'deferred' — same page, different filter
+// On the Debt page the debt is what the cashier collects; elsewhere a bill in Debt is not asked for
+const partialDebtOut=inv=>partialMode==='deferred'?0:Math.round(parseFloat(inv.debt_amount||0));
 let partialAllVisits=[], partialCurrentPage=1;
 const partialPageSize=20;
 let partialSearchTimer, partialCurrentVisitData=null;
@@ -2362,7 +2739,7 @@ function invUpdatePayBtn(totalDue){
   btn.disabled=false;
   btn.innerHTML='<i class="fas fa-check"></i> Confirm Payment — '+amount.toLocaleString()+' RWF';
   if(amount<totalDue){
-    hint.innerHTML='<span style="color:#d97706;font-weight:600;">⚠ Partial payment — remaining balance (debt): '+(totalDue-amount).toLocaleString()+' RWF. Invoice will be marked as <em>partial</em>.</span>';
+    hint.innerHTML='<span style="color:#d97706;font-weight:600;">⚠ Partial payment — still to pay: '+(totalDue-amount).toLocaleString()+' RWF. Invoice will be marked as <em>partial</em>.</span>';
     btn.style.background='#d97706';
   } else if(amount>totalDue){
     hint.innerHTML='<span style="color:#7c3aed;font-weight:600;">Surplus — refund to patient: '+(amount-totalDue).toLocaleString()+' RWF. Only '+totalDue.toLocaleString()+' RWF is recorded.</span>';
@@ -2374,10 +2751,10 @@ function invUpdatePayBtn(totalDue){
 }
 
 (function(){
-  invToday('partial-date-from','partial-date-to');
+  if(partialMode!=='deferred') invToday('partial-date-from','partial-date-to'); // every debt shows until it is paid, whatever its date
 })();
 
-function partialSearchDebounce(){clearTimeout(partialSearchTimer);partialSearchTimer=setTimeout(()=>{partialCurrentPage=1;partialApplyFilter();},300);}
+function partialSearchDebounce(){clearTimeout(partialSearchTimer);partialSearchTimer=setTimeout(()=>{partialCurrentPage=1;partialLoad();},400);} // reload: the server searches all dates
 
 async function partialLoad(){
   const tbody=document.getElementById('partial-tbody');
@@ -2386,11 +2763,16 @@ async function partialLoad(){
     // Fetch all invoices with partial/issued status
     const from=document.getElementById('partial-date-from').value;
     const to=document.getElementById('partial-date-to').value;
-    let partialUrl=partialBillAPI+'&status=all'+invCareQS();
-    if(from) partialUrl+='&date_from='+encodeURIComponent(from);
-    if(to)   partialUrl+='&date_to='+encodeURIComponent(to);
+    let partialUrl=partialBillAPI+'&status=all'+(partialMode==='deferred'?'&deferred=1':invCareQS()); // Debt: OPD and hospitalization together
+    const pq=(document.getElementById('partial-search').value||'').trim();
+    if(pq) partialUrl+='&search='+encodeURIComponent(pq); // a search looks through every date
+    else {
+      if(from) partialUrl+='&date_from='+encodeURIComponent(from);
+      if(to)   partialUrl+='&date_to='+encodeURIComponent(to);
+    }
     const r=await fetch(partialUrl);
     const j=await r.json();
+    if(pq!==(document.getElementById('partial-search').value||'').trim()) return; // typed on meanwhile: a newer load follows
     const invoices=j.data||[];
 
     // First pass: group ALL invoices by visit
@@ -2451,9 +2833,9 @@ async function partialLoad(){
         const deferredAmt=payRecords.length ? writtenOffPaid : Math.round(parseFloat(inv.writtenoff_amount||0));
         const unpaidAmt=Math.round(parseFloat(inv.unpaid_amount||0));
 
-        const debtAmt=Math.round(parseFloat(inv.debt_amount||0)); // with Finance — collected there, not here
+        const debtAmt=Math.round(parseFloat(inv.debt_amount||0)); // in Debt: collected on the Debt page only
         const effectivePaid=payRecords.length ? totalPaidByRecords : (paidAmt+deferredAmt);
-        let patientDue=Math.max(0, patientShare - effectivePaid - debtAmt);
+        let patientDue=Math.max(0, patientShare - effectivePaid - partialDebtOut(inv));
         if(patientDue <= 1.05){
           patientDue = 0;
         }
@@ -2466,6 +2848,7 @@ async function partialLoad(){
           hasPartialOrDeferred=true;
         }
 
+        inv._inDebt=debtAmt>0;
         visitTotal+=total;
         visitPaid+=paidAmt;
         visitDeferred+=(unpaidAmt+deferredAmt+debtAmt);
@@ -2473,8 +2856,10 @@ async function partialLoad(){
         visitBalance+=patientDue;
       });
 
-      // A visit fully handed to Finance has nothing left to collect here but still belongs in Deferred
-      if(hasPartialOrDeferred && (visitBalance > 1.05 || visitDebt > 0)){
+      if(hasPartialOrDeferred && (visitBalance > 1.05 || (partialMode==='deferred' && visitDebt > 0))){
+        if(partialMode!=='deferred') visit.invoices=visit.invoices.filter(i=>!i._inDebt);
+        const d=visit.invoices.filter(i=>i._inDebt).sort((a,b)=>String(b.debt_at||'').localeCompare(String(a.debt_at||'')))[0];
+        if(d) visit.debt_info={by:d.debt_by,at:String(d.debt_at||'').substring(0,16),note:d.debt_note};
         visit.total=visitTotal;
         visit.paid=visitPaid;
         visit.deferred=visitDeferred;
@@ -2501,9 +2886,9 @@ function partialApplyFilter(){
   const to=document.getElementById('partial-date-to').value;
   const q=(document.getElementById('partial-search').value||'').toLowerCase();
   let filtered=partialAllVisits;
-  if(from) filtered=filtered.filter(v=>v.date>=from);
-  if(to) filtered=filtered.filter(v=>v.date<=to);
-  if(q) filtered=filtered.filter(v=>v.patient_name.toLowerCase().includes(q)||v.patient_no.toLowerCase().includes(q)||v.visit_no.toLowerCase().includes(q)||(v.created_by||'').toLowerCase().includes(q));
+  if(from && !q) filtered=filtered.filter(v=>v.date>=from); // a search ignores the dates
+  if(to && !q) filtered=filtered.filter(v=>v.date<=to);
+  // the search itself is done by the server (name, patient no, phone, visit / invoice no, staff), see partialLoad
   partialRenderTable(filtered);
 }
 
@@ -2511,7 +2896,7 @@ function partialRenderTable(list){
   const tbody=document.getElementById('partial-tbody');
   const pgEl=document.getElementById('partial-pagination');
   if(!list.length){
-    tbody.innerHTML='<tr><td colspan="11" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-clock" style="font-size:20px;display:block;margin-bottom:8px;color:#7c3aed;"></i>No '+(partialMode==='deferred'?'deferred':'partial')+' payments found.</td></tr>';
+    tbody.innerHTML='<tr><td colspan="11" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-clock" style="font-size:20px;display:block;margin-bottom:8px;color:#7c3aed;"></i>No '+(partialMode==='deferred'?'debts':'partial payments')+' found.</td></tr>';
     pgEl.innerHTML='';return;
   }
   const totalPages=Math.ceil(list.length/partialPageSize);
@@ -2530,7 +2915,7 @@ function partialRenderTable(list){
     <td style="padding:10px 12px;text-align:right;color:#16a34a;font-weight:600;">${v.paid.toLocaleString()} RWF</td>
     <td style="padding:10px 12px;text-align:right;color:#7c3aed;font-weight:600;">${v.deferred>0?v.deferred.toLocaleString()+' RWF':'—'}</td>
     <td style="padding:10px 12px;text-align:right;color:#dc2626;font-weight:700;">${v.balance.toLocaleString()} RWF</td>
-    <td style="padding:10px 12px;font-size:12px;color:var(--gray-700);">${iEsc(v.created_by||'—')}</td>
+    <td style="padding:10px 12px;font-size:12px;color:var(--gray-700);">${v.debt_info?`${iEsc(v.debt_info.by||'—')}<div style="font-size:11px;color:var(--gray-500);">${iEsc(v.debt_info.at)}</div><div style="font-size:11px;">${iEsc(v.debt_info.note||'')}</div>`:iEsc(v.created_by||'—')}</td>
     <td style="padding:10px 12px;text-align:center;"><button style="padding:5px 12px;background:#7c3aed;color:white;border:none;border-radius:6px;font-size:11px;cursor:pointer;font-weight:500;"><i class="fas fa-eye"></i> View</button></td>
   </tr>`).join('');
 
@@ -2543,6 +2928,7 @@ function partialRenderTable(list){
 }
 
 function partialBackToList(){
+  if(invFromList){ location.href=invListURL(); return; }
   document.getElementById('partial-visit-view').style.display='none';
   document.getElementById('partial-list-section').style.display='block';
 }
@@ -2551,6 +2937,7 @@ async function partialShowVisit(visitId){
   const visit=partialAllVisits.find(v=>String(v.visit_id)===String(visitId));
   if(!visit) return;
   partialCurrentVisitData=visit;
+  invRateBtnShow('partial-rate-btn',visit.visit_id,visit.invoices);
   document.getElementById('partial-list-section').style.display='none';
   document.getElementById('partial-visit-view').style.display='block';
   document.getElementById('partial-v-avatar').textContent=(visit.patient_name||'?').charAt(0).toUpperCase();
@@ -2626,7 +3013,7 @@ async function partialShowVisit(visitId){
     const _paidAmt=_payRecords.length ? _completedPaid : Math.round(parseFloat(inv.paid_amount||0));
     const _deferredAmt=_payRecords.length ? _writtenOff : Math.round(parseFloat(inv.writtenoff_amount||0));
     const _debt=Math.round(parseFloat(inv.debt_amount||0));
-    let _patientDue=Math.max(0,_patientShare - (_payRecords.length ? _paidByRecords : (_paidAmt+_deferredAmt)) - _debt);
+    let _patientDue=Math.max(0,_patientShare - (_payRecords.length ? _paidByRecords : (_paidAmt+_deferredAmt)) - partialDebtOut(inv));
     if (isPaid || _patientDue <= 1.05) {
       _patientDue = 0;
     }
@@ -2641,7 +3028,7 @@ async function partialShowVisit(visitId){
     const patientShare=_patientShare;
     const totalPaidByPatient=_paidAmt;
     const patientDue=_patientDue;
-    const isIns=(inv.payment_type||'').toLowerCase()==='insurance'||(inv.payment_type||'').toLowerCase()==='mixed';
+    const isIns=invHasInsurer(inv);
     const insurancePays=isIns?Math.max(0,total-patientShare):0;
     const payRecords=_payRecords;
     const statusColors={issued:'#fef3c7',partial:'#dbeafe',paid:'#dcfce7',draft:'#f3f4f6'};
@@ -2658,7 +3045,7 @@ async function partialShowVisit(visitId){
         <div style="font-size:11px;font-weight:700;color:var(--gray-600);text-transform:uppercase;margin-bottom:6px;">Payment Breakdown</div>`;
       completed.forEach(r=>{
         breakdown+=`<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0;">
-          <span><i class="fas fa-check-circle" style="color:#16a34a;margin-right:4px;"></i>${(r.payment_method||'cash').replace(/_/g,' ')} ${r.payment_date?'('+r.payment_date+')':''} ${r.receipt_number?'— '+r.receipt_number:''}</span>
+          <span><i class="fas fa-check-circle" style="color:#16a34a;margin-right:4px;"></i>${parseFloat(r.amount_paid)<0?'<strong style="color:#7c3aed">Refund</strong> ':''}${(r.payment_method||'cash').replace(/_/g,' ')} ${r.payment_date?'('+r.payment_date+')':''} ${r.receipt_number?'— '+r.receipt_number:''}</span>
           <span style="font-weight:600;color:#16a34a;">${parseFloat(r.amount_paid).toLocaleString()} RWF</span></div>`;
       });
       writtenOff.forEach(r=>{
@@ -2680,7 +3067,7 @@ async function partialShowVisit(visitId){
 
     const coverPct = Math.max(0, 100 - copayPct);
     const insBadgeText = isIns 
-      ? `${(inv.company_name || 'Insurance').toUpperCase()} (${coverPct}%) COPAY(${copayPct}%)` 
+      ? `${(inv.company_name || "Insurance").toUpperCase()}${+inv.beri_share > 0 ? "" : ` (${coverPct}%) COPAY(${copayPct}%)`}` 
       : 'SELF-PAY';
 
     let totalInsCovers = 0;
@@ -2732,6 +3119,7 @@ async function partialShowVisit(visitId){
             <span style="padding:3px 8px;border-radius:6px;font-size:11px;font-weight:700;background:${isIns?'#dbeafe':'#f3f4f6'};color:${isIns?'#1e40af':'#374151'};"><i class="${isIns?'fas fa-shield-alt':'fas fa-user'}"></i> ${iEsc(insBadgeText)}</span>
             <button onclick="invPrintSingleProforma('${inv.id}')" style="padding:3px 9px;background:#e0f2fe;color:#0369a1;border:1px solid #bae6fd;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;margin-left:4px;" title="Print Proforma for this invoice"><i class="fas fa-print"></i> Proforma</button>
             <button onclick="invOpenAuditLogModal('${inv.id}')" style="padding:3px 9px;background:#f3f4f6;color:#4b5563;border:1px solid #e5e7eb;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;margin-left:4px;" title="View Invoice Edit History &amp; Audit Trail"><i class="fas fa-history"></i> Logs</button>
+            ${invRevertBtn(inv, items)}
           </div>
           <div style="font-size:11px;color:var(--gray-600);margin-top:6px;display:flex;gap:14px;flex-wrap:wrap;align-items:center;">
             <span><i class="fas fa-user-edit" style="color:#7c3aed;"></i> Created by: <strong style="color:var(--gray-800);">${iEsc(inv.created_by_name || 'Staff / System')}</strong></span>
@@ -2745,11 +3133,11 @@ async function partialShowVisit(visitId){
             <span style="font-weight:600;">${total.toLocaleString()} RWF</span>
           </div>
           ${isIns?`<div style="display:flex;justify-content:space-between;gap:16px;margin-bottom:2px;">
-            <span style="color:#059669;font-weight:500;">Insurance covers (${coverPct}%):</span>
+            <span style="color:#059669;font-weight:500;">Insurance covers${invPct(inv,coverPct)}:</span>
             <span style="color:#059669;font-weight:600;">${Math.round(totalInsCovers).toLocaleString()} RWF</span>
           </div>`:''}
           <div style="display:flex;justify-content:space-between;gap:16px;margin-bottom:2px;">
-            <span style="color:#2563eb;font-weight:500;">Patient share (${copayPct}%):</span>
+            <span style="color:#2563eb;font-weight:500;">Patient share${isIns?invPct(inv,copayPct):''}:</span>
             <span style="font-weight:600;color:#2563eb;">${Math.round(totalPatientPays).toLocaleString()} RWF</span>
           </div>
           <div style="display:flex;justify-content:space-between;gap:16px;margin-bottom:2px;">
@@ -2761,7 +3149,7 @@ async function partialShowVisit(visitId){
             <span style="font-weight:600;color:#7c3aed;">${unpaidAmt.toLocaleString()} RWF</span>
           </div>`:''}
           ${_debt>0?`<div style="display:flex;justify-content:space-between;gap:16px;margin-bottom:2px;">
-            <span style="color:#a21caf;"><i class="fas fa-hand-holding-usd"></i> With Finance (debt):</span>
+            <span style="color:#a21caf;"><i class="fas fa-hand-holding-usd"></i> In Debt${inv.debt_note?' ('+iEsc(inv.debt_note)+')':''}:</span>
             <span style="font-weight:600;color:#a21caf;">${_debt.toLocaleString()} RWF</span>
           </div>`:''}
           <div style="display:flex;justify-content:space-between;gap:16px;border-top:1px solid var(--gray-200);padding-top:4px;margin-top:2px;">
@@ -2778,7 +3166,7 @@ async function partialShowVisit(visitId){
           <th style="padding:8px 12px;text-align:center;font-weight:600;color:var(--gray-600);width:50px;">Qty</th>
           <th style="padding:8px 12px;text-align:right;font-weight:600;color:var(--gray-600);width:90px;">Unit Price</th>
           <th style="padding:8px 12px;text-align:right;font-weight:600;color:var(--gray-600);width:90px;">Total</th>
-          ${isIns?`<th style="padding:8px 12px;text-align:right;font-weight:600;color:#059669;background:#f0fdf4;width:130px;">Insurance (${coverPct}%)</th><th style="padding:8px 12px;text-align:right;font-weight:600;color:#2563eb;background:#eff6ff;width:120px;">Patient (${copayPct}%)</th>`:''}
+          ${isIns?`<th style="padding:8px 12px;text-align:right;font-weight:600;color:#059669;background:#f0fdf4;width:130px;">Insurance${invPct(inv,coverPct)}</th><th style="padding:8px 12px;text-align:right;font-weight:600;color:#2563eb;background:#eff6ff;width:120px;">Patient${invPct(inv,copayPct)}</th>`:''}
         </tr></thead>
         <tbody>${items.length?itemRows:`<tr><td colspan="${isIns?7:5}" style="padding:12px;text-align:center;color:var(--gray-400);">No items</td></tr>`}</tbody>
         <tfoot><tr style="border-top:2px solid var(--gray-200);background:var(--gray-50);font-weight:700;">
@@ -2815,13 +3203,13 @@ async function partialPayNow(){
       const completedPaid=payRecords.filter(r=>r.status==='completed').reduce((s,r)=>s+Math.round(parseFloat(r.amount_paid||0)),0);
       const writtenOffPaid=payRecords.filter(r=>r.status==='written_off').reduce((s,r)=>s+Math.round(parseFloat(r.amount_paid||0)),0);
       const paidAmt=payRecords.length ? (completedPaid + writtenOffPaid) : (Math.round(parseFloat(i.paid_amount||0)) + Math.round(parseFloat(i.writtenoff_amount||0)));
-      return Math.max(0, patientShare - paidAmt - Math.round(parseFloat(i.debt_amount||0))) > 0;
+      return Math.max(0, patientShare - paidAmt - partialDebtOut(i)) > 0;
     })
   };
   await invPayAll();
 }
 
-partialLoad();
+invOpenFromList(partialLoad, ()=>partialAllVisits, partialShowVisit, 'partial-search', ['partial-date-from','partial-date-to']);
 </script>
 
 <?php elseif ($subModule == 'paid'): ?>
@@ -2835,7 +3223,7 @@ partialLoad();
         <input type="date" id="paid-date-from" onchange="paidCurrentPage=1;paidLoad()" style="padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;">
         <span style="font-size:12px;color:var(--gray-400);">to</span>
         <input type="date" id="paid-date-to" onchange="paidCurrentPage=1;paidLoad()" style="padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;">
-        <input type="text" id="paid-search" placeholder="Search visit no, patient..." oninput="paidSearchDebounce()" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;width:200px;">
+        <input type="text" id="paid-search" placeholder="Search visit no, patient (all dates)..." oninput="paidSearchDebounce()" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;width:200px;">
         <button onclick="paidLoad()" style="padding:8px 14px;background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;cursor:pointer;font-size:12px;" title="Refresh"><i class="fas fa-sync-alt"></i></button>
       </div>
     </div>
@@ -2867,6 +3255,7 @@ partialLoad();
   <div id="paid-visit-view" style="display:none;">
     <div style="margin-bottom:16px;display:flex;justify-content:space-between;align-items:center;">
       <button onclick="paidBackToList()" style="padding:8px 16px;background:var(--gray-100);color:var(--gray-700);border:1px solid var(--gray-200);border-radius:8px;cursor:pointer;font-size:13px;font-weight:500;"><i class="fas fa-arrow-left"></i> Back to List</button>
+      <button id="paid-rate-btn" onclick="invRateOpen()" title="Change the % the insurance pays for everything of this visit" style="padding:10px 18px;background:#4338ca;color:white;border:none;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;display:none;margin-left:auto;margin-right:8px;align-items:center;gap:6px;"><i class="fas fa-percent"></i> Change rate</button>
       <button id="paid-download-btn" onclick="paidDownloadGrouped()" style="padding:10px 20px;background:var(--primary-color);color:white;border:none;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;"><i class="fas fa-eye"></i> Preview & Download</button>
     </div>
     <div style="background:linear-gradient(135deg,#16a34a,#059669);border-radius:10px;padding:18px 24px;color:white;margin-bottom:20px;display:flex;align-items:center;gap:16px;flex-wrap:wrap;">
@@ -2899,7 +3288,7 @@ let paidCurrentVisitData=null;
   invToday('paid-date-from','paid-date-to');
 })();
 
-function paidSearchDebounce(){clearTimeout(paidSearchTimer);paidSearchTimer=setTimeout(()=>{paidCurrentPage=1;paidApplyFilter();},300);}
+function paidSearchDebounce(){clearTimeout(paidSearchTimer);paidSearchTimer=setTimeout(()=>{paidCurrentPage=1;paidLoad();},400);} // reload: the server searches all dates
 
 async function paidLoad(){
   const tbody=document.getElementById('paid-tbody');
@@ -2908,10 +3297,15 @@ async function paidLoad(){
     const from=document.getElementById('paid-date-from').value;
     const to=document.getElementById('paid-date-to').value;
     let paidUrl='<?php echo rtrim(dirname($_SERVER["SCRIPT_NAME"]),"/"); ?>/api.php?endpoint=patients/billing&status=paid'+invCareQS();
-    if(from) paidUrl+='&date_from='+encodeURIComponent(from);
-    if(to)   paidUrl+='&date_to='+encodeURIComponent(to);
+    const pdq=(document.getElementById('paid-search').value||'').trim();
+    if(pdq) paidUrl+='&search='+encodeURIComponent(pdq); // a search looks through every date
+    else {
+      if(from) paidUrl+='&date_from='+encodeURIComponent(from);
+      if(to)   paidUrl+='&date_to='+encodeURIComponent(to);
+    }
     const r=await fetch(paidUrl);
     const j=await r.json();
+    if(pdq!==(document.getElementById('paid-search').value||'').trim()) return; // typed on meanwhile: a newer load follows
     // paid invoices always list here, even when the visit still has unpaid ones in Pending
     const invoices=j.data||[];
     const grouped={};
@@ -2958,6 +3352,7 @@ async function paidLoad(){
       grouped[key].total+=invTotal;
       grouped[key].patient_paid+=patAmt;
       grouped[key].collected+=paidAmt;
+      grouped[key].rate_due=(grouped[key].rate_due||0)+Math.round(parseFloat(inv.rate_due||0));   // rate changed after payment: still to collect
       grouped[key].insurance_owes+=insAmt;
       const d=(inv.visit_date||'').substring(0,10);
       if(d&&(!grouped[key].date||d>grouped[key].date)) grouped[key].date=d;
@@ -2980,16 +3375,14 @@ async function paidLoad(){
 }
 
 function paidApplyFilter(){
-  const q=(document.getElementById('paid-search').value||'').toLowerCase();
-  let filtered=paidAllVisits; // date range already applied by the server (visit, invoice or payment date)
-  if(q) filtered=filtered.filter(v=>v.patient_name.toLowerCase().includes(q)||v.patient_no.toLowerCase().includes(q)||v.visit_no.toLowerCase().includes(q)||(v.received_by||'').toLowerCase().includes(q)||(v.created_by||'').toLowerCase().includes(q));
+  const filtered=paidAllVisits; // date range and search already applied by the server (a search covers every date)
   paidRenderTable(filtered);
 }
 
 function paidGoPage(p){paidCurrentPage=p;paidApplyFilter();}
 
 function paidRenderTable(list){
-  invCard('paid-totals',[['Total amount',list.reduce((a,v)=>a+v.total,0),'#065f46'],['Patient paid',list.reduce((a,v)=>a+v.patient_paid,0),'#2563eb'],['Insurance share',list.reduce((a,v)=>a+(v.insurance_owes||0),0),'#7c3aed']]);
+  invCard('paid-totals',[['Total amount',list.reduce((a,v)=>a+v.total,0),'#065f46'],['Patient paid',list.reduce((a,v)=>a+v.patient_paid-(v.rate_due||0),0),'#2563eb'],['Insurance share',list.reduce((a,v)=>a+(v.insurance_owes||0),0),'#7c3aed'],...(list.some(v=>v.rate_due>0)?[['Owed after rate change',list.reduce((a,v)=>a+(v.rate_due||0),0),'#c2410c']]:[])]);
   const tbody=document.getElementById('paid-tbody');
   const pgEl=document.getElementById('paid-pagination');
   if(!list.length){tbody.innerHTML='<tr><td colspan="13" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-receipt" style="font-size:20px;display:block;margin-bottom:8px;"></i>No paid invoices found for this period.</td></tr>';pgEl.innerHTML='';return;}
@@ -3007,7 +3400,7 @@ function paidRenderTable(list){
     <td style="padding:10px 12px;font-size:12px;">${iEsc(v.age||'—')}</td>
     <td style="padding:10px 12px;font-size:12px;">${v.insurance.toLowerCase()!=='self-pay'?`<span style="padding:3px 8px;border-radius:12px;font-size:11px;font-weight:600;background:#dbeafe;color:#1e40af;"><i class="fas fa-shield-alt" style="margin-right:3px;"></i>${iEsc(v.insurance)}</span>`:`<span style="padding:3px 8px;border-radius:12px;font-size:11px;background:#f3f4f6;color:#4b5563;">Self-pay</span>`}</td>
     <td style="padding:10px 12px;text-align:center;"><span style="background:#d1fae5;color:#065f46;padding:2px 8px;border-radius:10px;font-size:12px;font-weight:600;">${v.invoices.length}</span></td>
-    <td style="padding:10px 12px;text-align:right;font-weight:600;color:#2563eb;">${v.patient_paid.toLocaleString()} RWF</td>
+    <td style="padding:10px 12px;text-align:right;font-weight:600;color:#2563eb;">${v.patient_paid.toLocaleString()} RWF${v.rate_due>0?`<div style="font-size:11px;font-weight:700;color:#c2410c;" title="The insurance rate was changed after payment">owes ${v.rate_due.toLocaleString()}</div>`:''}</td>
     <td style="padding:10px 12px;text-align:right;font-weight:600;color:${v.insurance_owes>0?'#7c3aed':'var(--gray-400)'};">${v.insurance_owes>0?v.insurance_owes.toLocaleString()+' RWF':'—'}</td>
     <td style="padding:10px 12px;text-align:right;font-weight:700;color:#065f46;">${v.total.toLocaleString()} RWF</td>
     <td style="padding:10px 12px;font-size:12px;color:#166534;font-weight:500;">
@@ -3024,6 +3417,7 @@ function paidRenderTable(list){
 }
 
 function paidBackToList(){
+  if(invFromList){ location.href=invListURL(); return; }
   document.getElementById('paid-visit-view').style.display='none';
   document.getElementById('paid-list-section').style.display='block';
 }
@@ -3033,6 +3427,7 @@ async function paidShowVisit(visitId){
   const visit=paidAllVisits.find(v=>String(v.visit_id)===String(visitId))||paidAllVisits.find(v=>!v.visit_id&&v.invoices.some(i=>String(i.id)===String(visitId)));
   if(!visit)return;
   paidCurrentVisitData=visit;
+  invRateBtnShow('paid-rate-btn',visit.visit_id,visit.invoices);
   document.getElementById('paid-list-section').style.display='none';
   document.getElementById('paid-visit-view').style.display='block';
   document.getElementById('paid-v-avatar').textContent=(visit.patient_name||'?').charAt(0).toUpperCase();
@@ -3068,17 +3463,30 @@ async function paidShowVisit(visitId){
   container.innerHTML='<div style="text-align:center;padding:20px;color:var(--gray-400);"><i class="fas fa-spinner fa-spin"></i> Loading...</div>';
   let html='';
   const _cs={last:null,any:(visit.invoices).some(x=>x.care==='hosp')};
-  for(const inv of visit.invoices){
+  // Exams / services added after payment land on a new unpaid invoice: list those first, in red, so they stand out from the paid ones
+  let unpaidInvs=[];
+  if(visit.visit_id){
+    try{const r=await fetch('<?php echo rtrim(dirname($_SERVER["SCRIPT_NAME"]),"/"); ?>/api.php?endpoint=patients/billing&visit_id='+encodeURIComponent(visit.visit_id)+'&status=pending');const j=await r.json();if(j.success&&Array.isArray(j.data))unpaidInvs=j.data;}catch(e){}
+  }
+  if(unpaidInvs.length){
+    html+=`<div style="margin-bottom:14px;padding:10px 14px;background:#fef2f2;border:1px solid #fca5a5;border-left:5px solid #dc2626;border-radius:8px;font-size:13px;color:#991b1b;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+      <span><i class="fas fa-exclamation-triangle"></i> <strong>${unpaidInvs.length} new unpaid invoice${unpaidInvs.length>1?'s':''}</strong> added to this visit after payment (shown in red below).</span>
+      <a href="${invListURL()}&q=${encodeURIComponent(visit.visit_no||'')}&open=${encodeURIComponent(visit.visit_id)}" style="padding:5px 12px;background:#dc2626;color:#fff;border-radius:6px;font-size:12px;font-weight:700;text-decoration:none;"><i class="fas fa-money-bill"></i> Collect payment</a>
+    </div>`;
+  }
+  const _grp={};
+  for(const inv of [...visit.invoices, ...unpaidInvs.map(x=>Object.assign(x,{_unpaid:true}))]){ // paid first, the new ones after them in the same category card
+    const unpaidCard=!!inv._unpaid;
     let items=[];
     try{const r=await fetch('<?php echo rtrim(dirname($_SERVER["SCRIPT_NAME"]),"/"); ?>/api.php?endpoint=patients/billing&id='+inv.id);const j=await r.json();if(j.success&&j.data&&j.data.items)items=j.data.items;}catch(e){}
     const total=Math.round(parseFloat(inv.total||0)),paid=Math.round(parseFloat(inv.paid_amount||0));
     const method=(inv.payment_method||'cash').replace(/_/g,' ');
     const receivedBy = inv.payment_received_by_name || inv.received_by_name || inv.created_by_name || '—';
-    const isIns = (inv.payment_type||'').toLowerCase()==='insurance' || (inv.payment_type||'').toLowerCase()==='mixed';
+    const isIns = invHasInsurer(inv);
     const copayPct = parseFloat(inv.copayment_percentage ?? (isIns ? 10 : 100));
     const coverPct = Math.max(0, 100 - copayPct);
     const insBadgeText = isIns 
-      ? `${(inv.company_name || 'Insurance').toUpperCase()} (${coverPct}%) COPAY(${copayPct}%)` 
+      ? `${(inv.company_name || "Insurance").toUpperCase()}${+inv.beri_share > 0 ? "" : ` (${coverPct}%) COPAY(${copayPct}%)`}` 
       : 'SELF-PAY';
 
     let totalInsCovers = 0;
@@ -3093,7 +3501,7 @@ async function paidShowVisit(visitId){
       if (isIns) {
         return `<tr style="border-bottom:1px solid var(--gray-100);">
           <td style="padding:8px 12px;">
-            <div style="font-weight:500;">${iEsc(it.description)}</div>
+            <div style="font-weight:500;">${iEsc(it.description)}${invPrivBtn(it,inv)}</div>
             ${it.service_code ? `<span style="font-size:10px;color:var(--gray-400);font-family:monospace;">${iEsc(it.service_code)}</span>` : ''}
           </td>
           <td style="padding:8px 12px;text-align:center;"><span style="padding:1px 6px;border-radius:8px;font-size:10px;background:#f3e8ff;color:#6b21a8;">${iEsc(it.category||'—')}</span></td>
@@ -3106,7 +3514,7 @@ async function paidShowVisit(visitId){
       } else {
         return `<tr style="border-bottom:1px solid var(--gray-100);">
           <td style="padding:8px 12px;">
-            <div style="font-weight:500;">${iEsc(it.description)}</div>
+            <div style="font-weight:500;">${iEsc(it.description)}${invPrivBtn(it,inv)}</div>
             ${it.service_code ? `<span style="font-size:10px;color:var(--gray-400);font-family:monospace;">${iEsc(it.service_code)}</span>` : ''}
           </td>
           <td style="padding:8px 12px;text-align:center;"><span style="padding:1px 6px;border-radius:8px;font-size:10px;background:#f3e8ff;color:#6b21a8;">${iEsc(it.category||'—')}</span></td>
@@ -3120,22 +3528,30 @@ async function paidShowVisit(visitId){
     if (paid > 0 && Math.abs(totalPatientPays - paid) <= 1.05) {
       totalPatientPays = paid;
     }
+    const owed = unpaidCard ? Math.max(0, Math.round(totalPatientPays - paid)) : 0;
+    const _kind = unpaidCard?'new':'paid', _ss = invSecStyle(_kind);
+    const rowsHtml = invTintRows(itemRows,_kind);
 
-    html+=invCareHdr(inv,_cs)+`<div style="border:1px solid var(--gray-200);border-radius:10px;margin-bottom:16px;overflow:hidden;">
-      <div style="background:var(--gray-50);padding:12px 16px;display:flex;justify-content:space-between;align-items:flex-start;border-bottom:1px solid var(--gray-200);flex-wrap:wrap;gap:8px;">
+    invGroupAdd(_grp, invCatKey(items), {total, ins:totalInsCovers, pat:totalPatientPays, paid, due:unpaidCard?owed:Math.round(parseFloat(inv.rate_due||0)), isNew:unpaidCard, isIns, html:`<div style="box-shadow:inset 5px 0 0 ${_ss.stripe};">
+      <div style="background:${_ss.bg};padding:12px 16px 12px 20px;display:flex;justify-content:space-between;align-items:flex-start;border-bottom:1px solid ${_ss.bd};flex-wrap:wrap;gap:8px;">
         <div>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <span style="font-weight:700;font-size:14px;color:var(--primary-color);">${iEsc(inv.invoice_no)}</span> 
-            <span style="padding:3px 8px;border-radius:8px;font-size:10px;font-weight:600;background:#dcfce7;color:#166534;">PAID</span> 
-            <span style="padding:2px 6px;border-radius:6px;font-size:10px;background:#f3f4f6;color:#374151;">${method}</span>
+            <span style="font-weight:700;font-size:14px;color:${unpaidCard?'#b91c1c':'var(--primary-color)'};">${iEsc(inv.invoice_no)}</span>
+            ${invCareTag(inv,_cs)}
+            ${unpaidCard
+              ? `<span style="padding:3px 8px;border-radius:8px;font-size:10px;font-weight:700;background:#dc2626;color:#fff;"><i class="fas fa-plus-circle"></i> NEW — NOT PAID</span>`
+              : `<span style="padding:3px 8px;border-radius:8px;font-size:10px;font-weight:600;background:#dcfce7;color:#166534;">PAID</span>
+            <span style="padding:2px 6px;border-radius:6px;font-size:10px;background:#f3f4f6;color:#374151;">${method}</span>`}
             <span style="padding:3px 8px;border-radius:6px;font-size:11px;font-weight:700;background:${isIns?'#dbeafe':'#f3f4f6'};color:${isIns?'#1e40af':'#374151'};"><i class="${isIns?'fas fa-shield-alt':'fas fa-user'}"></i> ${iEsc(insBadgeText)}</span>
             <button onclick="invOpenAuditLogModal('${inv.id}')" style="padding:3px 9px;background:#f3f4f6;color:#4b5563;border:1px solid #e5e7eb;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;margin-left:4px;" title="View Invoice Edit History &amp; Audit Trail"><i class="fas fa-history"></i> Logs</button>
-            ${window.invCanEditPaid?`<button onclick="invOpenRevertModal('${inv.id}','${iEsc(inv.invoice_no)}')" style="padding:3px 9px;background:#fef2f2;color:#dc2626;border:1px solid #fecaca;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;" title="Undo payment: back to Pending"><i class="fas fa-undo"></i> Revert to Pending</button>`:''}
+            ${invRevertBtn(inv, items)}
           </div>
           <div style="font-size:11px;color:var(--gray-600);margin-top:6px;display:flex;gap:14px;flex-wrap:wrap;align-items:center;">
             <span><i class="fas fa-user-edit" style="color:#16a34a;"></i> Created by: <strong style="color:var(--gray-800);">${iEsc(inv.created_by_name || 'Staff / System')}</strong></span>
-            <span><i class="fas fa-user-check" style="color:#166534;"></i> Payment Received by: <strong style="color:#166534;">${iEsc(inv.payment_received_by_name || inv.received_by_name || receivedBy || 'Cashier')}</strong></span>
-            ${inv.created_at ? `<span style="color:var(--gray-400);"><i class="far fa-clock"></i> ${iEsc(inv.created_at.substring(0,16))}</span>` : ''}
+            ${unpaidCard
+              ? `<span style="color:#b91c1c;font-weight:600;"><i class="fas fa-hourglass-half"></i> Awaiting payment</span>`
+              : `<span><i class="fas fa-user-check" style="color:#166534;"></i> Payment Received by: <strong style="color:#166534;">${iEsc(inv.payment_received_by_name || inv.received_by_name || receivedBy || 'Cashier')}</strong></span>`}
+            ${inv.created_at ? `<span style="color:${unpaidCard?'#b91c1c':'var(--gray-400)'};"><i class="far fa-clock"></i> ${iEsc(inv.created_at.substring(0,16))}</span>` : ''}
           </div>
         </div>
         <div style="text-align:right;font-size:12px;min-width:200px;">
@@ -3144,17 +3560,24 @@ async function paidShowVisit(visitId){
             <span style="font-weight:600;">${total.toLocaleString()} RWF</span>
           </div>
           ${isIns?`<div style="display:flex;justify-content:space-between;gap:16px;margin-bottom:2px;">
-            <span style="color:#059669;font-weight:500;">Insurance covers (${coverPct}%):</span>
+            <span style="color:#059669;font-weight:500;">Insurance covers${invPct(inv,coverPct)}:</span>
             <span style="color:#059669;font-weight:600;">${Math.round(totalInsCovers).toLocaleString()} RWF</span>
           </div>`:''}
           <div style="display:flex;justify-content:space-between;gap:16px;margin-bottom:2px;">
-            <span style="color:#2563eb;font-weight:500;">Patient share (${copayPct}%):</span>
+            <span style="color:#2563eb;font-weight:500;">Patient share${isIns?invPct(inv,copayPct):''}:</span>
             <span style="font-weight:600;color:#2563eb;">${Math.round(totalPatientPays).toLocaleString()} RWF</span>
           </div>
-          <div style="display:flex;justify-content:space-between;gap:16px;border-top:1px solid var(--gray-200);padding-top:4px;margin-top:2px;">
+          ${unpaidCard ? `${paid>0?`<div style="display:flex;justify-content:space-between;gap:16px;margin-bottom:2px;">
+            <span style="color:#16a34a;">Paid so far:</span>
+            <span style="font-weight:600;color:#16a34a;">${paid.toLocaleString()} RWF</span>
+          </div>`:''}
+          <div style="display:flex;justify-content:space-between;gap:16px;border-top:1px solid #fca5a5;padding-top:4px;margin-top:2px;">
+            <span style="font-weight:700;color:#b91c1c;">Still owed:</span>
+            <span style="font-weight:700;color:#b91c1c;">${owed.toLocaleString()} RWF</span>
+          </div>` : `<div style="display:flex;justify-content:space-between;gap:16px;border-top:1px solid var(--gray-200);padding-top:4px;margin-top:2px;">
             <span style="font-weight:700;color:#065f46;">Paid:</span>
             <span style="font-weight:700;color:#065f46;">${paid.toLocaleString()} RWF</span>
-          </div>
+          </div>${invRateDueRow(inv)}${invSurplusRow(inv)}`}
         </div>
       </div>
       <table style="width:100%;border-collapse:collapse;font-size:12px;">
@@ -3164,22 +3587,23 @@ async function paidShowVisit(visitId){
           <th style="padding:8px 12px;text-align:center;font-weight:600;color:var(--gray-600);width:50px;">Qty</th>
           <th style="padding:8px 12px;text-align:right;font-weight:600;color:var(--gray-600);width:90px;">Unit Price</th>
           <th style="padding:8px 12px;text-align:right;font-weight:600;color:var(--gray-600);width:90px;">Total</th>
-          ${isIns?`<th style="padding:8px 12px;text-align:right;font-weight:600;color:#059669;background:#f0fdf4;width:130px;">Insurance (${coverPct}%)</th><th style="padding:8px 12px;text-align:right;font-weight:600;color:#2563eb;background:#eff6ff;width:120px;">Patient (${copayPct}%)</th>`:''}
+          ${isIns?`<th style="padding:8px 12px;text-align:right;font-weight:600;color:#059669;background:#f0fdf4;width:130px;">Insurance${invPct(inv,coverPct)}</th><th style="padding:8px 12px;text-align:right;font-weight:600;color:#2563eb;background:#eff6ff;width:120px;">Patient${invPct(inv,copayPct)}</th>`:''}
         </tr></thead>
-        <tbody>${items.length?itemRows:`<tr><td colspan="${isIns?7:5}" style="padding:12px;text-align:center;color:var(--gray-400);">No items</td></tr>`}</tbody>
-        <tfoot><tr style="border-top:2px solid var(--gray-200);background:var(--gray-50);font-weight:700;">
+        <tbody>${items.length?rowsHtml:`<tr><td colspan="${isIns?7:5}" style="padding:12px;text-align:center;color:var(--gray-400);">No items</td></tr>`}</tbody>
+        ${items.length>1?`<tfoot><tr style="border-top:2px solid var(--gray-200);background:var(--gray-50);font-weight:700;">
           <td colspan="4" style="padding:8px 12px;">Total</td>
           <td style="padding:8px 12px;text-align:right;">${total.toLocaleString()} RWF</td>
           ${isIns?`<td style="padding:8px 12px;text-align:right;color:#059669;background:#f0fdf4;">${Math.round(totalInsCovers).toLocaleString()} RWF</td><td style="padding:8px 12px;text-align:right;color:#2563eb;background:#eff6ff;">${Math.round(totalPatientPays).toLocaleString()} RWF</td>`:''}
-        </tr></tfoot>
+        </tr></tfoot>`:''}
       </table>
-    </div>`;
+    </div>`});
   }
+  html+=invGroupsHtml(_grp); // one card per category: lab tests together, imaging together, medicines together
   container.innerHTML=html;
   window.scrollTo({top:0,behavior:'smooth'});
 }
 
-paidLoad();
+invOpenFromList(paidLoad, ()=>paidAllVisits, paidShowVisit, 'paid-search', ['paid-date-from','paid-date-to']);
 
 // Modal: pick which invoices go into the download. Resolves to chosen invoices, or null if cancelled.
 function paidPickInvoices(invs){
@@ -3226,7 +3650,7 @@ async function paidDownloadGrouped(){
     invDocTag(items, inv).forEach(it=>{it._invoice_no=inv.invoice_no;g.items.push(it);});
     const invTotal=Math.round(parseFloat(inv.total||0));
     const copay=parseFloat(inv.copayment_percentage??100);
-    const isIns=(inv.payment_type||inv.visit_payment_type||'').toLowerCase()==='insurance';
+    const isIns=(inv.payment_type||inv.visit_payment_type||'').toLowerCase()==='insurance'||+inv.beri_share>0;
     g.grandTotal+=invTotal;
     const invPatShare=calculatePatientShare(inv);
     g.grandPatientPaid+=invPatShare;
@@ -3335,7 +3759,7 @@ function paidGenerateGroupedPDF(visit, items, grandTotal, grandPatientPaid, gran
   const html = invDocumentHTML({
     fi: visit.fi, hs: hospital || {},
     patient: { name: visit.patient_name, patient_no: visit.patient_no, phone: first.phone, gender: first.gender, dob: first.date_of_birth, visit_type: first.visit_type },
-    insurer: (visit.invoices || []).map(i => i.company_name).find(Boolean) || '',
+    insurer: invInsurerName(visit.invoices || []),
     invoiceNos: (visit.invoices || []).map(i => i.invoice_no).filter(Boolean).join(', '),
     items, total: grandTotal, patient_share: grandPatientPaid, insurance_share: grandInsOwes,
     paid: receipts.reduce((s, r) => s + (parseFloat(r.amount_paid) || 0), 0),

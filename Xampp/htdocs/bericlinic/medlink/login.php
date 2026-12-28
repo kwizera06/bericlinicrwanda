@@ -1,13 +1,12 @@
 <?php
-// login.php - Session-based authentication with 3-hour inactivity timeout
+// login.php - Session-based authentication with 30-minute inactivity timeout
 require_once __DIR__ . '/includes/session.php';
 app_session_start();
 
-// Page a role lands on after login (admins and every other role keep the dashboard).
+// Page a role lands on after login (admins, receptionists and every other role not listed keep the dashboard).
 // ponytail: 'accountant' is the only finance role in the database; 'cashier' is listed for when that role is created.
 function landing_page(array $roleSlugs): string {
     $landing = [
-        'receptionist' => 'patients.php?module=receptionist&sub=registration',
         'storekeeper'  => 'inventory.php?module=inventory&sub=stock&action=receive',
         'cashier'      => 'invoicing.php?module=finance&sub=invoices',
         'accountant'   => 'invoicing.php?module=finance&sub=invoices',
@@ -19,19 +18,22 @@ function landing_page(array $roleSlugs): string {
 
 $error_message = '';
 $success_message = '';
+$signed_in_name = '';   // somebody is still signed in on this browser
 
 // Handle logout FIRST — before checking if logged in
 if (isset($_GET['logout'])) {
     app_session_reset();
-    $success_message = 'You have been successfully logged out.';
+    if (empty($_GET['timeout'])) $success_message = 'You have been successfully logged out.';
 } else {
-    // If already logged in and session is valid, redirect to dashboard
+    // Somebody is still signed in on this browser. Signing in always wins: the earlier person is signed out first, so the new
+    // person never continues in the earlier account. Just opening the page asks who is there instead of going in silently.
     if (isset($_SESSION['user_id']) && isset($_SESSION['last_activity'])) {
-        $inactive = time() - $_SESSION['last_activity'];
-        if ($inactive < 10800) { // 10800 seconds = 3 hours
-            $_SESSION['last_activity'] = time();
-            header('Location: ' . landing_page($_SESSION['user_data']['role_slugs'] ?? []));
-            exit();
+        if (!app_session_expired()) {
+            if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+                app_session_new_person(['otp_pending', 'otp_verified']);
+            } else {
+                $signed_in_name = trim(($_SESSION['user_data']['first_name'] ?? '') . ' ' . ($_SESSION['user_data']['last_name'] ?? '')) ?: 'Another user';
+            }
         } else {
             // Session expired, destroy it
             app_session_reset();
@@ -42,7 +44,7 @@ if (isset($_GET['logout'])) {
 
 // Check if user was redirected due to session timeout
 if (isset($_GET['timeout']) && $_GET['timeout'] == '1') {
-    $error_message = 'Your session has expired due to 3 hours of inactivity. Please log in again.';
+    $error_message = 'Your session has expired due to 30 minutes of inactivity. Please log in again.';
 }
 
 // Forgot password: a 6-digit code emailed through EmailJS, then an optional new password, then sign in.
@@ -99,8 +101,8 @@ function complete_login(PDO $pdo, array $user, bool $passwordReset = false): voi
 
     $pdo->prepare("UPDATE users SET last_login = NOW() WHERE id = ?")->execute([$user['id']]);
 
-    // Regenerate session ID to prevent session fixation
-    session_regenerate_id(true);
+    // A new, empty session with a new id: nothing of an earlier user, and no session fixation
+    app_session_new_person();
 
     $_SESSION['user_id'] = $user['id'];
     $_SESSION['employee_id'] = $user['employee_id'];
@@ -785,6 +787,13 @@ $otp_email_masked = $otp_pending ? substr($otp_pending['email'], 0, 1) . '***' .
                         <button type="submit" class="login-button"><span class="button-text">Send Code</span></button>
                     </form>
                     <?php else: ?>
+                    <?php if ($signed_in_name !== ''): $sn = htmlspecialchars($signed_in_name); ?>
+                    <div id="signedInNote" style="background:#fffbeb;border:1px solid #fcd34d;border-radius:10px;padding:14px 16px;margin-bottom:20px;font-size:14px;line-height:1.5;color:#78350f;">
+                        <b><?php echo $sn; ?></b> is still signed in on this computer.
+                        <a href="<?php echo htmlspecialchars(landing_page($_SESSION['user_data']['role_slugs'] ?? [])); ?>" style="display:block;margin:10px 0;padding:10px;border-radius:8px;background:#fff;border:1px solid #fcd34d;text-align:center;font-weight:600;color:#78350f;text-decoration:none;">I am <?php echo $sn; ?>, continue</a>
+                        If this is not you, sign in below with your own username. <?php echo $sn; ?> will be signed out.
+                    </div>
+                    <?php endif; ?>
                     <form id="loginForm" method="POST" action="login.php" autocomplete="off">
                         <div class="form-group">
                             <label for="email">

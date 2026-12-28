@@ -435,7 +435,7 @@ function dtTeethHtml(sel, clickable){
 }
 
 // ---------- engine ----------
-let dtT = null, dtTypeKey = '', dtV = {}, dtHs = {}, dtRef = null, dtList = [], dtTimer;
+let dtT = null, dtTypeKey = '', dtV = {}, dtHs = {}, dtRef = null, dtList = [], dtTimer, dtEditId = 0;   // dtEditId: id of the saved form being corrected (Surgery & Anaesthesia)
 
 async function dtMount(sub){
   dtTypeKey = Object.keys(DT_TEMPLATES).find(k => DT_TEMPLATES[k].sub === sub);
@@ -448,6 +448,7 @@ async function dtMount(sub){
         <h3 style="font-size:16px;font-weight:600;"><i class="fas fa-file-alt" style="color:var(--primary-color);"></i> ${dtEsc(dtT.label)}</h3>
         <div style="display:flex;gap:8px;">
           ${btn('dtOpenForm', 'var(--primary-color)', 'fa-edit', 'Fill Details')}
+          ${dtT.buttons ? dtT.buttons(btn) : typeof SX_PAGE !== 'undefined' && SX_PAGE ? btn('dtSaveClick', '#0f766e', 'fa-save', 'Save') : ''}
           ${btn('dtPrint', '#059669', 'fa-print', 'Print')}
           ${btn('dtPDF', '#1e40af', 'fa-file-pdf', 'PDF')}
         </div>
@@ -474,7 +475,7 @@ async function dtMount(sub){
   dtT.fields.forEach(f => {
     if(f.type === 'physician') dtV[f.key] = stripDr(window._loggedUserName || '');
     else if(f.type === 'rows') dtV[f.key] = [f.newRow()];
-    else if(f.type === 'teeth') dtV[f.key] = [];
+    else if(f.type === 'teeth' || f.type === 'checks') dtV[f.key] = [];
     else if(f.def != null) dtV[f.key] = typeof f.def === 'function' ? f.def() : f.def;
     else if(f.key === 'issued') dtV[f.key] = today;
   });
@@ -482,6 +483,8 @@ async function dtMount(sub){
   dtRenderForm();
   dtRef = await getNextDocRef(dtTypeKey);
   dtPreview();
+  const eid = +new URLSearchParams(location.search).get('edit');
+  if(eid && typeof dtLoadEdit === 'function') await dtLoadEdit(eid);
 }
 
 function dtOpenForm(){ document.getElementById('dt-form-modal').style.display = 'flex'; }
@@ -490,7 +493,7 @@ function dtCloseForm(){ document.getElementById('dt-form-modal').style.display =
 function dtFieldHtml(f){
   if(f.type === 'section') return `<div style="grid-column:1/-1;font-size:12px;font-weight:700;color:var(--primary-color);text-transform:uppercase;border-bottom:1px solid var(--gray-200);padding-bottom:4px;margin-top:4px;">${dtEsc(f.label)}</div>`;
   const id = 'dt-' + f.key, val = dtEsc(dtV[f.key] ?? '');
-  const wide = f.full || ['textarea','rows','teeth'].includes(f.type);
+  const wide = f.full || ['textarea','rows','teeth','checks'].includes(f.type);
   let input;
   switch(f.type){
     case 'select':
@@ -508,6 +511,17 @@ function dtFieldHtml(f){
       break;
     case 'rows': case 'teeth':
       input = `<div id="${id}"></div>`;
+      break;
+    case 'esign': {   // electronic signature: records who signed, their role and when
+      const at = dtV[f.key + '_at'];
+      input = `<div style="display:flex;gap:6px;"><input id="${id}" value="${val}" readonly placeholder="Not signed" style="${DT_INPUT}background:var(--gray-50);">
+        <button type="button" onclick="dtSign('${f.key}')" style="padding:0 14px;background:#059669;color:white;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600;white-space:nowrap;"><i class="fas fa-signature"></i> Sign</button>
+        <button type="button" onclick="dtSign('${f.key}',true)" title="Remove signature" style="padding:0 10px;background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;cursor:pointer;">&times;</button></div>
+        <div id="${id}-info" style="font-size:11px;color:#059669;margin-top:2px;">${at ? dtEsc((dtV[f.key + '_role'] || '') + ' · ' + dtDate(at)) : ''}</div>`;
+      break;
+    }
+    case 'checks':
+      input = `<div style="display:grid;gap:4px;">${f.options.map((o, i) => `<label style="font-size:12px;display:flex;gap:6px;align-items:flex-start;"><input type="checkbox" ${(dtV[f.key] || []).includes(o) ? 'checked' : ''} onchange="dtCheck('${f.key}',${i},this.checked)"> ${dtEsc(o)}</label>`).join('')}</div>`;
       break;
     default:
       input = `<input id="${id}" type="${f.type || 'text'}" value="${val}" ${f.calc ? 'readonly' : ''} oninput="dtSet('${f.key}',this.value)" style="${DT_INPUT}${f.calc ? 'background:var(--gray-50);' : ''}">`;
@@ -544,12 +558,28 @@ function dtRenderRows(f){
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">${f.cols.map(c => {
       const on = `oninput="dtRowSet('${f.key}',${i},'${c.key}',this.value)"`;
       const v = dtEsc(r[c.key] ?? '');
-      const inp = c.type === 'textarea'
+      const inp = c.type === 'checkbox'
+        ? `<input type="checkbox" ${r[c.key] ? 'checked' : ''} onchange="dtRowSet('${f.key}',${i},'${c.key}',this.checked ? 'Yes' : '')">`
+        : c.type === 'textarea'
         ? `<textarea rows="2" ${on} style="${DT_INPUT}resize:vertical;">${v}</textarea>`
         : `<input type="${c.type || 'text'}" value="${v}" ${on} style="${DT_INPUT}">`;
       return `<div${c.type === 'textarea' ? ' style="grid-column:1/-1;"' : ''}><label style="display:block;font-size:11px;font-weight:600;margin-bottom:3px;">${dtEsc(c.label)}</label>${inp}</div>`;
     }).join('')}</div>`).join('')
     + `<button type="button" onclick="dtRowAdd('${f.key}')" style="margin-top:12px;padding:8px 14px;background:var(--gray-50);border:1px dashed var(--gray-300,#d1d5db);border-radius:6px;cursor:pointer;font-size:12px;width:100%;"><i class="fas fa-plus"></i> Add entry</button>`;
+}
+function dtSign(k, clear){
+  const on = !clear;
+  dtV[k] = on ? (window._loggedUserName || '') : '';
+  dtV[k + '_role'] = on ? (window._loggedUserRole || '') : '';
+  dtV[k + '_at'] = on ? dtNow() : '';
+  const el = document.getElementById('dt-' + k); if(el) el.value = dtV[k];
+  const info = document.getElementById('dt-' + k + '-info'); if(info) info.textContent = on ? dtV[k + '_role'] + ' · ' + dtDate(dtV[k + '_at']) : '';
+  dtPreview();
+}
+function dtCheck(k, i, on){
+  const o = dtRowsField(k).options[i], a = dtV[k] || (dtV[k] = []), at = a.indexOf(o);
+  if(on && at < 0) a.push(o); else if(!on && at >= 0) a.splice(at, 1);
+  dtSet(k, a);
 }
 function dtRowsField(k){ return dtT.fields.find(f => f.key === k); }
 function dtRowSet(k, i, c, val){ dtV[k][i][c] = val; dtPreview(); }
@@ -593,10 +623,11 @@ async function dtPick(k, who, i){
   const ins = (p.insurance || [])[0] || {};
   const map = who === 'employee'
     ? {position: p.position, department: p.department_name, start: p.date_joined}
-    : {dob: p.date_of_birth, age: dtAge(p.date_of_birth), sex: fem ? 'F' : 'M', hf: p.patient_no,
+    : {allergies: p.allergies, dob: p.date_of_birth, age: dtAge(p.date_of_birth), sex: fem ? 'F' : 'M', hf: p.patient_no, phone: p.phone, address: p.address,
        province: p.province_name, district: p.district_name, sector: p.sector_name, cell: p.cell_name, village: p.village_name,
        insurance: ins.company_name || p.insurance_company, insurance_id: ins.member_number || ins.policy_number};
   map[k] = (p.first_name + ' ' + p.last_name).trim();
+  if(who === 'patient') dtV._pid = p.id;   // Obstetrics & Gynecology links records by patient id
   map.title = fem ? 'Mme' : 'Mr';
   dtT.fields.forEach(f => {
     if(map[f.key] == null || map[f.key] === '') return;
@@ -604,6 +635,7 @@ async function dtPick(k, who, i){
     const el = document.getElementById('dt-' + f.key);
     if(el) el.value = map[f.key];
   });
+  if(dtT.afterPick && await dtT.afterPick(dtV)) dtRenderForm();   // e.g. carry case details from a linked form
   dtSet(k, dtV[k]);
 }
 
@@ -647,6 +679,7 @@ function dtFrame(title, body, sign, issued){
 }
 
 function dtPreview(){
+  if(!document.getElementById('dt-preview')) return;   // register pages have a form but no preview
   const h = dtHelpers(dtV, dtT);
   document.getElementById('dt-preview').innerHTML = dtFrame(dtT.title, dtT.body(h), dtT.sign ? dtT.sign(h) : '', dtV.issued || new Date().toISOString().split('T')[0]);
   renderDocQRCode('dt-qr-code', dtRef, 68);
@@ -664,6 +697,7 @@ function dtSummary(){
       return;
     }
     if(f.type === 'teeth'){ if(val?.length) out.push(['Teeth', val.join(', ')]); return; }
+    if(f.type === 'checks'){ if(val?.length) out.push([f.label || 'Checklist', val.length + ' of ' + f.options.length + ' ticked']); return; }
     const s = String(val ?? '').trim();
     if(s) out.push([f.label.replace(/\s*\*$/, ''), /date/.test(f.type || '') ? dtDate(s) : s]);
   });
@@ -679,6 +713,8 @@ async function dtSave(){
   return ref || 'DOC';
 }
 
+async function dtSaveClick(){ const r = await dtSave(); if(r) alert((dtEditId ? 'Updated: ' : 'Saved: ') + r); }
+
 async function dtPrint(){
   if(!await dtSave()) return;
   const content = document.getElementById('dt-preview').innerHTML;
@@ -691,7 +727,7 @@ async function dtPrint(){
   win.document.close();
   win.focus();
   setTimeout(() => { win.print(); }, 500);
-  dtRef = await getNextDocRef(dtTypeKey);
+  if(!dtEditId) dtRef = await getNextDocRef(dtTypeKey);
   dtPreview();
 }
 
@@ -705,7 +741,7 @@ async function dtPDF(){
     html2canvas: {scale:2, useCORS:true},
     jsPDF: {unit:'mm', format:'a4', orientation:'portrait'}
   }).from(document.getElementById('dt-preview')).save().then(async () => {
-    dtRef = await getNextDocRef(dtTypeKey);
+    if(!dtEditId) dtRef = await getNextDocRef(dtTypeKey);
     dtPreview();
   });
 }

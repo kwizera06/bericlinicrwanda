@@ -69,3 +69,21 @@ function servicePrice(PDO $pdo, int $serviceId, ?int $insuranceCompanyId = null,
     $q->execute([$serviceId]);
     return (float)$q->fetchColumn();
 }
+
+/**
+ * Pick lists of doctors and nurses (the screens send priced=1) show only what can be billed: a service with a tariff /
+ * facility price or an insurer price, a medicine or consumable with a selling price or an insurer price. Admin screens
+ * (Tariff, Inventory, Pharmacy) still list everything, so prices can be set there.
+ */
+function catalogPricedSql(string $a = 'sc'): string {
+    return "($a.price_non_insured > 0 OR $a.price_public > 0 OR $a.price_private > 0 OR $a.primary_health_facility > 0
+             OR $a.secondary_health_facility > 0 OR $a.tertiary_health_facility > 0
+             OR EXISTS (SELECT 1 FROM insurance_procedure_prices ipp_ JOIN insurance_companies ic_ ON ic_.id = ipp_.insurance_id WHERE ipp_.service_id = $a.id AND ipp_.price > 0))";
+}
+/** Medicines / consumables in the pick lists: priced ones, and also any item that is in stock in a store (even without a price yet). */
+function itemPricedSql(string $a = 'i'): string {
+    return "($a.selling_price > 0 OR EXISTS (SELECT 1 FROM item_insurance_prices iip_ JOIN insurance_companies ic_ ON ic_.id = iip_.insurance_id WHERE iip_.item_id = $a.id AND iip_.price > 0)
+             OR EXISTS (SELECT 1 FROM stock_batches sbp_ WHERE sbp_.item_id = $a.id AND sbp_.is_active = 1 AND sbp_.quantity > 0))";
+}
+/** True when the request comes from a doctor / nurse pick list. */
+function wantsPricedOnly(): bool { return ($_GET['priced'] ?? '') === '1'; }

@@ -1,6 +1,7 @@
 <?php
 // public/nursing.php
 require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/includes/clinical_guard.php';
 $subModule = isset($_GET['sub']) ? $_GET['sub'] : 'patients';
 // Prices are visible only to billing roles (includes/price_visibility.php)
 if (!can_see_prices($pdo)) echo '<style>.ns-price{display:none !important;}</style>';
@@ -67,6 +68,7 @@ if (!can_see_prices($pdo)) echo '<style>.ns-price{display:none !important;}</sty
 const nsAPI = (typeof _apiBase !== 'undefined' ? _apiBase : 'api.php')+'?endpoint=ward/ward-management';
 const nsRecAPI = (typeof _apiBase !== 'undefined' ? _apiBase : 'api.php')+'?endpoint=consultation/consult&action=nursing';
 const nsUserId = <?php echo isset($_SESSION['user_id']) ? (int)$_SESSION['user_id'] : 0; ?>;
+const nsCanPrescribe = <?php echo cg_can_prescribe($pdo) ? 'true' : 'false'; ?>; // the server checks again
 let nsCurrentPatient = null;
 
 async function nsLoadPatients(){
@@ -105,6 +107,17 @@ async function nsSelectPatient(patientId, visitId, assignId, name, ward, room, b
       <button onclick="nsShowForm('vitals')" class="ns-type-btn" id="ns-btn-vitals" style="padding:6px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;cursor:pointer;background:white;"><i class="fas fa-heartbeat"></i> Vital</button>
       <button onclick="nsShowForm('sample')" class="ns-type-btn" id="ns-btn-sample" style="padding:6px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;cursor:pointer;background:white;"><i class="fas fa-vial"></i> Sample</button>
       <button onclick="nsShowForm('note')" class="ns-type-btn" id="ns-btn-note" style="padding:6px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;cursor:pointer;background:white;"><i class="fas fa-sticky-note"></i> Notes</button>
+      <button onclick="nsShowForm('rx')" class="ns-type-btn" id="ns-btn-rx" title="Take-home medicine bought outside the clinic" style="padding:6px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;cursor:pointer;background:white;"><i class="fas fa-prescription"></i> Prescription</button>
+    </div>
+
+    <!-- Take-home prescription: typed freely, not from our stock, never billed -->
+    <div id="ns-form-rx" style="display:none;margin-bottom:12px;">
+      <div style="font-size:12px;color:#1e40af;background:#eff6ff;border:1px solid #bfdbfe;border-radius:6px;padding:8px 12px;margin-bottom:10px;"><i class="fas fa-house-medical"></i> Take-home medicine the patient buys outside. It is not taken from our stock and not billed.</div>
+      <div id="ns-rx-write" style="display:${nsCanPrescribe?'':'none'};">
+        <datalist id="ns-rx-names"></datalist>
+        <div id="ns-rx-rows"></div>
+        <button type="button" onclick="nsRxAddRow()" style="padding:6px 12px;border:1px dashed var(--gray-300);border-radius:6px;font-size:12px;cursor:pointer;background:white;color:var(--primary-color);"><i class="fas fa-plus"></i> Add medicine</button>
+      </div>
     </div>
 
     <!-- Medication form -->
@@ -156,17 +169,22 @@ async function nsSelectPatient(patientId, visitId, assignId, name, ward, room, b
       <div><label style="font-size:12px;font-weight:500;color:var(--gray-700);margin-bottom:4px;display:block;">Dosage/Qty</label><input type="text" id="ns-dosage" placeholder="e.g. 500mg x2" style="width:100%;padding:8px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;"></div>
       <div><label style="font-size:12px;font-weight:500;color:var(--gray-700);margin-bottom:4px;display:block;">Quantity</label><input type="number" id="ns-qty" value="1" min="1" onchange="nsUpdatePrice()" style="width:100%;padding:8px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;"></div>
     </div>
-    <div style="margin-bottom:12px;">
-      <label style="font-size:12px;font-weight:500;color:var(--gray-700);margin-bottom:4px;display:block;">Notes</label>
+    <div id="ns-notes-row" style="margin-bottom:12px;">
+      <label id="ns-notes-label" style="font-size:12px;font-weight:500;color:var(--gray-700);margin-bottom:4px;display:block;">Notes</label>
       <textarea id="ns-notes" rows="2" placeholder="Additional notes..." style="width:100%;padding:8px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;resize:vertical;"></textarea>
     </div>
     <div id="ns-charge-box" class="ns-price" style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:6px;padding:8px 12px;margin-bottom:12px;display:flex;justify-content:space-between;font-size:13px;">
       <span style="color:#065f46;font-weight:600;">Charge:</span>
       <span style="font-weight:700;color:#065f46;" id="ns-charge">0 RWF</span>
     </div>
-    <button onclick="nsSaveRecord()" style="width:100%;padding:10px;background:#16a34a;color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;font-size:13px;">
+    <button id="ns-save-btn" onclick="nsSaveRecord()" style="width:100%;padding:10px;background:#16a34a;color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;font-size:13px;">
       <i class="fas fa-save"></i> <span id="ns-save-label">Save & Create Invoice</span>
     </button>
+
+    <div id="ns-rx-saved" style="display:none;margin-top:16px;border-top:1px solid var(--gray-200);padding-top:12px;">
+      <h4 style="font-size:12px;font-weight:600;color:var(--gray-600);margin-bottom:8px;">Take-home prescriptions of this visit</h4>
+      <div id="ns-rx-list" style="font-size:12px;color:var(--gray-500);">Loading...</div>
+    </div>
 
     <!-- Recent records for this patient -->
     <div style="margin-top:16px;border-top:1px solid var(--gray-200);padding-top:12px;">
@@ -196,6 +214,18 @@ function nsShowForm(type){
   document.getElementById('ns-notes').placeholder = type==='note'?'Write a note about the patient...':'Additional notes...';
   document.getElementById('ns-save-label').textContent = type==='note'?'Save Note':'Save & Create Invoice';
   if(type==='sample') nsLoadSampleOrders();
+  const rx = type==='rx';
+  document.getElementById('ns-form-rx').style.display = document.getElementById('ns-rx-saved').style.display = rx?'':'none';
+  document.getElementById('ns-notes-row').style.display = document.getElementById('ns-save-btn').style.display = rx&&!nsCanPrescribe?'none':'';
+  document.getElementById('ns-notes-label').textContent = rx?'Instructions for the patient':'Notes';
+  if(rx){
+    document.getElementById('ns-dq-row').style.display = document.getElementById('ns-charge-box').style.display = 'none';
+    document.getElementById('ns-notes').placeholder = 'e.g. Take after meals, come back after 7 days...';
+    document.getElementById('ns-save-label').textContent = 'Save Prescription';
+    document.getElementById('ns-rx-names').innerHTML = nsRxNames().map(n=>`<option value="${nsRxAttr(n)}"></option>`).join('');
+    if(nsCanPrescribe && !document.querySelector('.ns-rx-row')) nsRxAddRow();
+    nsRxLoad();
+  }
   nsUpdatePrice();
 }
 
@@ -212,6 +242,7 @@ function nsUpdatePrice(){
 
 async function nsSaveRecord(){
   if(!nsCurrentPatient) return alert('Select a patient first.');
+  if(nsRecordType==='rx') return nsRxSave();
   
   let description = '', itemId = null, serviceId = null, unitPrice = 0;
   const qty = parseInt(document.getElementById('ns-qty').value)||1;
@@ -298,6 +329,96 @@ async function nsSaveRecord(){
   } catch(e){ alert('Failed: '+e.message+sampleNote); }
 }
 
+// ---- Take-home prescription (bought outside the clinic) ----
+const nsRxAPI = (typeof _apiBase !== 'undefined' ? _apiBase : 'api.php')+'?endpoint=consultation/consult&action=take_home_rx';
+const nsRxAttr = s => nEsc(s).replace(/"/g,'&quot;');
+let nsRxData = null, nsRxBusy = false;
+// Names typed before on this computer; same list as the take-home section of the consultation
+function nsRxNames(){ try{ return JSON.parse(localStorage.getItem('rxNames')||'[]'); }catch(e){ return []; } }
+function nsRxAddRow(){
+  const f = (cls,label,ph,extra) => `<div><label style="font-size:11px;font-weight:600;color:var(--gray-500);">${label}</label><input class="${cls}" placeholder="${ph}" ${extra||'type="text" maxlength="100"'} style="width:100%;padding:8px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;"></div>`;
+  document.getElementById('ns-rx-rows').insertAdjacentHTML('beforeend', `<div class="ns-rx-row" style="border:1px solid var(--gray-200);border-radius:6px;padding:10px;margin-bottom:8px;">
+    <div style="display:flex;gap:8px;align-items:end;margin-bottom:6px;">
+      <div style="flex:1;">${f('rx-med','Medicine *','Type the medicine name...','type="text" maxlength="255" list="ns-rx-names" autocomplete="off"')}</div>
+      <button type="button" onclick="this.closest('.ns-rx-row').remove()" title="Remove this medicine" aria-label="Remove this medicine" style="padding:8px 10px;border:1px solid #fecaca;border-radius:6px;background:white;color:#dc2626;cursor:pointer;"><i class="fas fa-trash"></i></button>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;">
+      ${f('rx-dose','Dosage *','500mg')}${f('rx-freq','Frequency *','3x/day')}${f('rx-dur','Duration','7 days')}${f('rx-qty','Quantity *','21','type="number" min="1"')}
+    </div></div>`);
+}
+async function nsRxSave(){
+  if(nsRxBusy) return;
+  const pt = nsCurrentPatient;
+  const items = [...document.querySelectorAll('.ns-rx-row')].map(r => { const v = c => r.querySelector(c).value.trim();
+    return {medication:v('.rx-med'), dosage:v('.rx-dose'), frequency:v('.rx-freq'), duration:v('.rx-dur'), quantity:v('.rx-qty')}; });
+  if(items.some(i => !i.medication && (i.dosage||i.frequency||i.duration||i.quantity))) return alert('Write the medicine name on every line.');
+  const body = {visit_id: pt.visitId, items: items.filter(i => i.medication), notes: document.getElementById('ns-notes').value.trim()};
+  if(!body.items.length) return alert('Add at least one medicine.');
+  const btn = document.getElementById('ns-save-btn');
+  nsRxBusy = btn.disabled = true;
+  try{
+    const send = async () => (await fetch(nsRxAPI, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)})).json();
+    let j = await send();
+    if(!j.success && j.code==='allergy_conflict'){
+      const why = (prompt(j.message+'\n\nReason to continue anyway:')||'').trim();
+      if(!why) return;
+      body.allergy_override_reason = why;
+      j = await send();
+    }
+    if(!j.success) return alert('Error: '+j.message);
+    const names = nsRxNames();
+    body.items.forEach(i => { if(!names.some(n => n.toLowerCase()===i.medication.toLowerCase())) names.push(i.medication); });
+    try{ localStorage.setItem('rxNames', JSON.stringify(names.slice(-500))); }catch(e){}
+    alert('Prescription '+j.data.prescription_no+' saved. You can print it from the list below.');
+    if(nsCurrentPatient!==pt) return; // another patient was opened meanwhile
+    document.getElementById('ns-rx-rows').innerHTML = '';
+    document.getElementById('ns-notes').value = '';
+    nsShowForm('rx');
+  } catch(e){ alert('Failed: '+e.message); }
+  finally{ nsRxBusy = btn.disabled = false; }
+}
+async function nsRxLoad(){
+  const pt = nsCurrentPatient, div = document.getElementById('ns-rx-list');
+  try{
+    const j = await (await fetch(nsRxAPI+'&visit_id='+pt.visitId)).json();
+    if(nsCurrentPatient!==pt) return;
+    if(!j.success) throw new Error(j.message);
+    nsRxData = j.data;
+    div.innerHTML = j.data.prescriptions.map((x,i) => `<div style="border:1px solid var(--gray-200);border-radius:6px;padding:8px 10px;margin-bottom:8px;">
+      <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap;">
+        <span><strong style="color:var(--gray-800);">${nEsc(x.prescription_no)}</strong> · ${nEsc(x.doctor_name)} · ${new Date(x.created_at.replace(' ','T')).toLocaleString()}</span>
+        <span><button type="button" onclick="nsRxPrint(${i})" style="padding:3px 10px;border:1px solid var(--gray-200);border-radius:4px;background:white;cursor:pointer;font-size:11px;"><i class="fas fa-print"></i> Print</button>
+        ${x.can_cancel?`<button type="button" onclick="nsRxCancel(${i})" style="padding:3px 10px;border:1px solid #fecaca;border-radius:4px;background:white;color:#dc2626;cursor:pointer;font-size:11px;"><i class="fas fa-ban"></i> Cancel</button>`:''}</span>
+      </div>
+      ${x.items.map(m => `<div style="margin-top:4px;color:var(--gray-700);"><strong>${nEsc(m.medication_name)}</strong> — ${nEsc([m.dosage,m.frequency,m.duration].filter(Boolean).join(', '))} · Qty ${+m.quantity}</div>`).join('')}
+      ${x.notes?`<div style="margin-top:4px;white-space:pre-wrap;">${nEsc(x.notes)}</div>`:''}</div>`).join('') || '<div style="color:var(--gray-400);">No take-home prescription yet.</div>';
+  } catch(e){ div.textContent = 'Could not load prescriptions: '+e.message; }
+}
+async function nsRxCancel(i){
+  const x = nsRxData.prescriptions[i];
+  if(!confirm('Cancel prescription '+x.prescription_no+'?')) return;
+  try{
+    const j = await (await fetch(nsRxAPI+'&id='+x.id, {method:'DELETE'})).json();
+    if(!j.success) alert(j.message);
+  } catch(e){ alert('Failed: '+e.message); }
+  nsRxLoad();
+}
+function nsRxPrint(i){
+  const x = nsRxData.prescriptions[i], p = nsRxData.patient;
+  const w = window.open('','_blank','width=800,height=700');
+  if(!w) return alert('Allow pop-ups for this site to print.');
+  w.document.write('<!DOCTYPE html><html><head><title>'+nEsc(x.prescription_no)+'</title><style>body{font-family:Arial,sans-serif;font-size:13px;padding:24px}h2{text-align:center;margin:10px 0}table{width:100%;border-collapse:collapse;margin-top:12px}th,td{border:1px solid #94a3b8;padding:6px 8px;text-align:left}th{background:#f1f5f9}.sig{margin-top:60px;display:flex;justify-content:space-between}.sig div{border-top:1px solid #64748b;padding-top:4px;width:40%;font-size:12px}</style></head><body>'
+    +letterhead()+'<h2>Take-home Prescription</h2>'
+    +'<div><b>'+nEsc(p.name)+'</b> | Patient No: '+nEsc(p.patient_no)+' | Gender: '+nEsc(p.gender)+(p.date_of_birth?' | Age: '+nEsc(patAge(p.date_of_birth)):'')+'</div>'
+    +'<div style="margin-top:4px;">Prescription No: <b>'+nEsc(x.prescription_no)+'</b> | Visit: '+nEsc(p.visit_no)+' | Date: '+new Date(x.created_at.replace(' ','T')).toLocaleDateString()+'</div>'
+    +'<table><thead><tr><th>#</th><th>Medicine</th><th>Dosage</th><th>Frequency</th><th>Duration</th><th>Qty</th></tr></thead><tbody>'
+    +x.items.map((m,n)=>'<tr><td>'+(n+1)+'</td><td>'+nEsc(m.medication_name)+'</td><td>'+nEsc(m.dosage)+'</td><td>'+nEsc(m.frequency)+'</td><td>'+nEsc(m.duration||'-')+'</td><td>'+(+m.quantity)+'</td></tr>').join('')
+    +'</tbody></table>'+(x.notes?'<div style="margin-top:12px;white-space:pre-wrap;"><b>Instructions:</b> '+nEsc(x.notes)+'</div>':'')
+    +'<div class="sig"><div>Prescriber: '+nEsc(x.doctor_name)+'</div><div>Signature / stamp</div></div></body></html>');
+  w.document.close();
+  printWhenReady(w);
+}
+
 // Lab orders of this visit still waiting for a sample (picker source)
 async function nsLoadSampleOrders(){
   document.getElementById('ns-sample-order').value=''; document.getElementById('ns-sample-order-text').value='';
@@ -351,9 +472,9 @@ async function nsLoadRecent(){
 // --- Select with search inside (same as the consultation order boxes), one component for every picker ---
 const _nsApi = () => (typeof _apiBase !== 'undefined' ? _apiBase : 'api.php');
 const nsP = {
-  med: {rows:[], fetch: async q => { const j=await (await fetch(_nsApi()+'?endpoint=pharmacy/items&is_medication=1&search='+encodeURIComponent(q)+'&limit=50')).json(); return (j.success&&j.data||[]).map(m=>({id:m.id,name:m.name,price:parseFloat(m.selling_price||0)})); },
+  med: {rows:[], fetch: async q => { const j=await (await fetch(_nsApi()+'?endpoint=pharmacy/items&priced=1&is_medication=1&search='+encodeURIComponent(q)+'&limit=50')).json(); return (j.success&&j.data||[]).map(m=>({id:m.id,name:m.name,price:parseFloat(m.selling_price||0)})); },
         pick: r => { nsSet('ns-med-item',r.id); nsSet('ns-med-search',r.name); nsSet('ns-med-price',r.price); } },
-  svc: {rows:[], fetch: async q => { const j=await (await fetch(_nsApi()+'?endpoint=patients/billing&action=services&category=nursing,procedure,other,consultation&search='+encodeURIComponent(q))).json(); return (j.success&&j.data||[]).map(s=>({id:s.id,name:s.name,price:parseFloat(s.unit_price||0)})); },
+  svc: {rows:[], fetch: async q => { const j=await (await fetch(_nsApi()+'?endpoint=patients/billing&action=services&priced=1&category=nursing,procedure,other,consultation&search='+encodeURIComponent(q))).json(); return (j.success&&j.data||[]).map(s=>({id:s.id,name:s.name,price:parseFloat(s.unit_price||0)})); },
         pick: r => { nsSet('ns-svc-item',r.id); nsSet('ns-svc-search',r.name); nsSet('ns-svc-price',r.price); } },
   ord: {rows:null, fetch: async q => (nsP.ord.rows||[]).filter(o=>o.name.toLowerCase().includes(q.toLowerCase())),
         pick: r => { nsSet('ns-sample-order',r.id); nsSet('ns-sample-order-text',r.name); } }
@@ -649,7 +770,7 @@ schedLoad();
       <input type="date" id="nsr-date-from" onchange="nsrLoad()" style="padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;">
       <span style="font-size:12px;color:var(--gray-400);">to</span>
       <input type="date" id="nsr-date-to" onchange="nsrLoad()" style="padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;">
-      <input type="text" id="nsr-search" placeholder="Search patient..." oninput="nsrFilter()" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;width:160px;">
+      <input type="text" id="nsr-search" placeholder="Search patient (all dates)..." oninput="nsrFilter()" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;width:160px;">
       <button onclick="nsrLoad()" style="padding:8px 14px;background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;cursor:pointer;font-size:12px;"><i class="fas fa-sync-alt"></i></button>
     </div>
   </div>
@@ -687,23 +808,21 @@ async function nsrLoad(){
   const dateTo=document.getElementById('nsr-date-to').value;
   try{
     let url=(typeof _apiBase !== 'undefined' ? _apiBase : 'api.php')+'?endpoint=consultation/consult&action=nursing_records&limit=500';
-    if(dateFrom) url+='&date_from='+dateFrom;
-    if(dateTo) url+='&date_to='+dateTo;
+    const q=(document.getElementById('nsr-search').value||'').trim();
+    if(q) url+='&q='+encodeURIComponent(q); // a search looks through every date
+    else { if(dateFrom) url+='&date_from='+dateFrom; if(dateTo) url+='&date_to='+dateTo; }
     const r=await fetch(url);
     const j=await r.json();
+    if(q!==(document.getElementById('nsr-search').value||'').trim()) return; // typed on meanwhile: a newer load follows
     nsrAllData=j.success?j.data||[]:[];
-    nsrFilter();
+    nsrRenderGrouped(nsrAllData);
   }catch(e){container.innerHTML='<div style="padding:20px;text-align:center;color:#dc2626;">Error loading</div>';}
   document.getElementById('nsr-detail-section').style.display='none';
   document.getElementById('nsr-list-section').style.display='block';
 }
 
-function nsrFilter(){
-  const q=(document.getElementById('nsr-search').value||'').toLowerCase();
-  let filtered=nsrAllData;
-  if(q) filtered=filtered.filter(r=>(r.patient_name||'').toLowerCase().includes(q));
-  nsrRenderGrouped(filtered);
-}
+let _nsrT;
+function nsrFilter(){ clearTimeout(_nsrT); _nsrT=setTimeout(nsrLoad,400); } // the server searches all dates
 
 function nsrRenderGrouped(records){
   const container=document.getElementById('nsr-grouped-list');

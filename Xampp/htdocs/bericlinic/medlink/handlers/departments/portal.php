@@ -516,6 +516,8 @@ if ($method === 'POST' && $action === 'submit_form_response') {
     $tStmt = $pdo->prepare("SELECT id FROM department_form_templates WHERE id = ? AND department_id = ?");
     $tStmt->execute([$templateId, $deptId]);
     if (!$tStmt->fetch()) error('Template not found', 404);
+    require_once __DIR__ . '/../../includes/clinical_guard.php';
+    cg_require_open($pdo, (int)$visitId, 'add forms to it'); // responses are append-only; none once the visit is closed
 
     $rStmt = $pdo->prepare("
         INSERT INTO department_form_responses (template_id, visit_id, submitted_by, submitted_at, created_at)

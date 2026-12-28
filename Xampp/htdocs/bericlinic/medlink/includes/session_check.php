@@ -1,11 +1,11 @@
 <?php
 /**
- * session_check.php - Session validation and 3-hour inactivity timeout enforcement
+ * session_check.php - Session validation and 30-minute inactivity timeout enforcement (SESSION_TIMEOUT in session.php)
  * 
  * Include this file at the top of every protected page.
  * It will immediately redirect to login.php if:
  *   - No active session exists
- *   - Session has been inactive for more than 3 hours
+ *   - Session has been inactive for more than 30 minutes
  * 
  * Usage: require_once __DIR__ . '/session_check.php';
  *   (from includes/ directory)
@@ -17,9 +17,6 @@
 require_once __DIR__ . '/session.php';
 app_session_start();
 
-// Session timeout in seconds (3 hours)
-define('SESSION_TIMEOUT', 10800);
-
 /**
  * Check if user is authenticated and session is still valid
  */
@@ -30,9 +27,8 @@ function checkSessionValidity() {
         return;
     }
     
-    // Check inactivity timeout (3 hours)
-    $inactive_duration = time() - $_SESSION['last_activity'];
-    if ($inactive_duration > SESSION_TIMEOUT) {
+    // Check inactivity timeout
+    if (app_session_expired()) {
         destroyAndRedirect('timeout');
         return;
     }

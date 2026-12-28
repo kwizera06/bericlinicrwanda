@@ -2,12 +2,18 @@
 // handlers/requisitions/requisitions.php
 require_once __DIR__ . '/../../includes/database.php';
 require_once __DIR__ . '/../../includes/controls.php';
+require_once __DIR__ . '/../../includes/request_schema.php'; // dept_store_id()
+require_once __DIR__ . '/../../includes/finance_posting.php'; // fin_post_stock(), fin_store_acct()
 if(session_status() === PHP_SESSION_NONE && !isset($_SESSION)) session_start();
 function jr($d,$s=200){http_response_code($s);echo json_encode($d);exit();}
 function ok($d=null,$m='Success',$s=200){jr(['success'=>true,'message'=>$m,'data'=>$d],$s);}
 function err($m,$s=400){jr(['success'=>false,'message'=>$m],$s);}
 // Approving or rejecting a requisition is limited to these roles (as in Michel's system; storekeper = medlink's spelling of the storekeeper role)
-function req_can_review():bool{return (bool)array_intersect($_SESSION['user_data']['role_slugs']??[],['admin','inventory_manager','managing_director','storekeeper','storekeper']);}
+// Approving, rejecting or issuing a requisition: administrators and storekeepers only, whatever the department (isStockOfficer() in includes/auth.php)
+require_once __DIR__ . '/../../includes/auth.php';
+function req_can_review():bool{return isStockOfficer();}
+// Main Store quantities are shown only to the stock staff (canSeeStoreStock() in includes/auth.php); others see "Available" / "Out of stock"
+function req_see_stock():bool{global $pdo;return canSeeStoreStock($pdo);}
 
 $method=$_SERVER['REQUEST_METHOD'];
 $input=json_decode(file_get_contents('php://input'),true)??[];
@@ -38,6 +44,12 @@ function fetchReq(PDO $pdo, int $id):?array{
     $s->execute([$id]);$r=$s->fetch(PDO::FETCH_ASSOC);
     if(!$r) return null;
 
+    // Department staff see their own department's requisitions only; the stock staff see every department
+    if(!req_can_review()){
+        $me=(int)($_SESSION['user_id']??0);$md=req_my_dept($pdo,$me);
+        if((int)$r['requested_by']!==$me && (!$md || (int)$r['department_id']!==$md)) return null;
+    }
+
     // Get items with category & current stock in store
     $storeId = (int)$r['store_id'];
     $items=$pdo->prepare("
@@ -50,15 +62,21 @@ function fetchReq(PDO $pdo, int $id):?array{
                    NULLIF(it.unit_price, 0),
                    0
                ) AS unit_price,
-               COALESCE((SELECT SUM(sb.quantity) FROM stock_batches sb WHERE sb.item_id=ri.item_id AND sb.store_id=? AND sb.is_active=1), 0) AS current_stock
+               COALESCE((SELECT SUM(sb.quantity) FROM stock_batches sb WHERE sb.item_id=ri.item_id AND sb.store_id=? AND sb.is_active=1), 0) AS current_stock,
+               COALESCE((SELECT SUM(sb.quantity) FROM stock_batches sb WHERE sb.item_id=ri.item_id AND sb.store_id=? AND sb.is_active=1), 0) AS dept_stock
         FROM requisition_items ri
         JOIN items it ON it.id=ri.item_id
         LEFT JOIN item_categories ic ON ic.id=it.category_id
         LEFT JOIN item_uoms u2 ON u2.id=it.uom_id
         WHERE ri.requisition_id=?
     ");
-    $items->execute([$storeId, $storeId, $storeId, $id]);
+    // What the requesting department's own store holds now, so the storekeeper can judge the request before issuing
+    $deptStore = !empty($r['department_id']) ? patient_stock_store_id($pdo, (int)$r['department_id']) : 0;
+    $items->execute([$storeId, $storeId, $storeId, $deptStore, $id]);
     $r['items']=$items->fetchAll(PDO::FETCH_ASSOC);
+    $r['dept_store_id'] = $deptStore ?: null;
+    if (!req_see_stock()) foreach ($r['items'] as &$it) { $it['in_stock'] = (float)$it['current_stock'] > 0 ? 1 : 0; $it['current_stock'] = null; $it['dept_stock'] = null; }
+    unset($it);
     return $r;
 }
 
@@ -73,8 +91,10 @@ function reqCheckStock(PDO $pdo, int $storeId, array $items):void{
         $itemName=$n->fetchColumn() ?: "Item #{$itmId}";
         $k=$pdo->prepare("SELECT COALESCE(SUM(quantity), 0) FROM stock_batches WHERE item_id = ? AND store_id = ? AND is_active = 1 AND quantity > 0");
         $k->execute([$itmId,$storeId]);$avail=(float)$k->fetchColumn();
-        if($avail<=0) err("Warning: Cannot request '{$itemName}'. Item is completely out of stock in {$storeName} (0 available).",422);
-        if($qty>$avail) err("Warning: Cannot request '{$itemName}'. Requested quantity ({$qty}) exceeds available stock in {$storeName} ({$avail} available).",422);
+        if($avail<=0) err("Warning: Cannot request '{$itemName}'. Item is out of stock in {$storeName}.",422);
+        if($qty>$avail) err(req_see_stock()
+            ? "Warning: Cannot request '{$itemName}'. Requested quantity ({$qty}) exceeds available stock in {$storeName} ({$avail} available)."
+            : "Warning: {$storeName} does not have {$qty} of '{$itemName}'. Request a smaller quantity or ask the storekeeper.",422);
     }
 }
 
@@ -107,6 +127,55 @@ function reqCanModify(array $r):bool{
     return (int)$r['requested_by']===(int)($_SESSION['user_id']??0) || req_can_review();
 }
 
+// Department staff are tied to their own department; reviewers (store / admin roles) work for every department. 0 = not tied.
+function req_my_dept(PDO $pdo,int $uid):int{
+    if(req_can_review()||$uid<=0) return 0;
+    $q=$pdo->prepare('SELECT department_id FROM users WHERE id=?');$q->execute([$uid]);
+    return (int)$q->fetchColumn();
+}
+
+// Source store and requesting department for a new / edited requisition. Department stores are never a source:
+// departments are supplied from the shared (Main) store, and staff can only request for their own department.
+function req_resolve(PDO $pdo,array $input,int $uid):array{
+    $storeId=(int)($input['store_id']??0);
+    $st=$pdo->prepare("SELECT type FROM stores WHERE id=? AND is_active=1");$st->execute([$storeId]);
+    $type=$st->fetchColumn();
+    if($type===false) err('Source store not found',422);
+    if($type==='department') err('Items are requested from the Main Store, not from a department store',422);
+    $mine=req_my_dept($pdo,$uid);
+    $dept=$mine ?: (!empty($input['department_id'])?(int)$input['department_id']:null);
+    return [$storeId,$dept];
+}
+
+// Move one approved quantity from a source batch into the department's own store: same batch number / expiry / cost.
+function req_to_dept_store(PDO $pdo,int $destStore,int $itemId,int $srcBatchId,float $qty,int $srcStore,int $reqId,string $reqNo,int $uid):void{
+    $bi=$pdo->prepare('SELECT batch_number,expiry_date,unit_cost,selling_price,received_date FROM stock_batches WHERE id=?');$bi->execute([$srcBatchId]);$src=$bi->fetch(PDO::FETCH_ASSOC);
+    $mv=$pdo->prepare("INSERT INTO stock_movements(item_id,batch_id,from_store_id,to_store_id,movement_type,reference_type,reference_id,quantity,unit_cost,notes,created_by,created_at) VALUES(?,?,?,?,?,'requisition',?,?,?,?,?,NOW())");
+    // Owed stock first: the department gave this item before it arrived, so its store is negative. Fill those negative batches
+    // before anything new is added; the arriving batch's cost replaces the placeholder's (usually 0) on what is settled.
+    $neg=$pdo->prepare('SELECT id,quantity FROM stock_batches WHERE item_id=? AND store_id=? AND is_active=1 AND quantity<0 ORDER BY id FOR UPDATE');
+    $neg->execute([$itemId,$destStore]);
+    foreach($neg->fetchAll(PDO::FETCH_ASSOC) as $n){
+        if($qty<=0.0001) break;
+        $settle=min($qty,-(float)$n['quantity']);
+        $pdo->prepare('UPDATE stock_batches SET quantity=quantity+?, unit_cost=IF(unit_cost>0,unit_cost,?), updated_at=NOW() WHERE id=?')->execute([$settle,(float)$src['unit_cost'],$n['id']]);
+        $mv->execute([$itemId,$srcBatchId,$srcStore,$destStore,'transfer_out',$reqId,$settle,(float)$src['unit_cost'],"Transferred to department on requisition $reqNo (settles owed stock)",$uid?:null]);
+        $mv->execute([$itemId,(int)$n['id'],$srcStore,$destStore,'transfer_in',$reqId,$settle,(float)$src['unit_cost'],"Owed stock settled by requisition $reqNo",$uid?:null]);
+        $qty-=$settle;
+    }
+    if($qty<=0.0001) return;
+    $f=$pdo->prepare('SELECT id FROM stock_batches WHERE item_id=? AND store_id=? AND batch_number <=> ? AND expiry_date <=> ? AND unit_cost=? AND is_active=1 LIMIT 1 FOR UPDATE');
+    $f->execute([$itemId,$destStore,$src['batch_number'],$src['expiry_date'],$src['unit_cost']]);
+    if($did=(int)$f->fetchColumn()) $pdo->prepare('UPDATE stock_batches SET quantity=quantity+?, updated_at=NOW() WHERE id=?')->execute([$qty,$did]);
+    else{
+        $pdo->prepare('INSERT INTO stock_batches(item_id,store_id,batch_number,quantity,unit_cost,selling_price,expiry_date,received_date,created_by) VALUES(?,?,?,?,?,?,?,?,?)')
+            ->execute([$itemId,$destStore,$src['batch_number'],$qty,$src['unit_cost'],$src['selling_price'],$src['expiry_date'],$src['received_date'],$uid?:null]);
+        $did=(int)$pdo->lastInsertId();
+    }
+    $mv->execute([$itemId,$srcBatchId,$srcStore,$destStore,'transfer_out',$reqId,$qty,(float)$src['unit_cost'],"Transferred to department on requisition $reqNo",$uid?:null]);
+    $mv->execute([$itemId,$did,$srcStore,$destStore,'transfer_in',$reqId,$qty,(float)$src['unit_cost'],"Received from requisition $reqNo",$uid?:null]);
+}
+
 try {
 
 // ===== GET =====
@@ -129,6 +198,10 @@ if($method==='GET'){
             $params[] = "%$search%";
             $params[] = "%$search%";
             $params[] = "%$search%";
+        }
+        // Request picker: every item the source store carries (medical and non-medical), in stock or not; in-stock ones are listed first
+        if (!empty($_GET['in_stock']) && $storeId > 0) {
+            $where[] = "EXISTS (SELECT 1 FROM stock_batches sb WHERE sb.item_id = i.id AND sb.store_id = $storeId AND sb.is_active = 1)";
         }
         $whereSQL = 'WHERE ' . implode(' AND ', $where);
         $storeStockSelect = $storeId > 0 
@@ -158,28 +231,67 @@ if($method==='GET'){
                    $unitCostSelect AS unit_cost,
                    $unitCostSelect AS unit_price,
                    COALESCE(i.selling_price, 0) AS selling_price,
+                   CASE WHEN i.is_medication = 1 OR ic.name IN ('Medications','Medical','Laboratory','Nursing') THEN 'medical' ELSE 'non_medical' END AS kind,
                    $storeStockSelect AS stock
             FROM items i
             LEFT JOIN item_categories ic ON ic.id = i.category_id
             LEFT JOIN item_uoms u ON u.id = i.uom_id
             $whereSQL
-            ORDER BY i.name ASC
+            ORDER BY (stock > 0) DESC, i.name ASC
             LIMIT 1000
         ");
         $stmt->execute($params);
-        ok(['items' => $stmt->fetchAll(PDO::FETCH_ASSOC)]);
+        $list = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        if (!req_see_stock()) foreach ($list as &$it) { $it['in_stock'] = (float)$it['stock'] > 0 ? 1 : 0; $it['stock'] = null; }
+        unset($it);
+        ok(['items' => $list, 'see_stock' => req_see_stock()]);
     }
 
-    // Helper: Stores
+    // Helper: Stores (sources only: department stores receive, they are not requested from). Main Store first.
     if($action==='stores'){
-        $stmt = $pdo->query("SELECT id, name, code FROM stores WHERE is_active = 1 ORDER BY name");
+        $stmt = $pdo->query("SELECT id, name, code FROM stores WHERE is_active = 1 AND type <> 'department' ORDER BY (UPPER(code)='MAIN') DESC, name");
         ok($stmt->fetchAll(PDO::FETCH_ASSOC));
     }
 
-    // Helper: Departments
+    // Helper: Departments (department staff only see their own)
     if($action==='departments'){
-        $stmt = $pdo->query("SELECT id, name FROM departments WHERE is_active = 1 ORDER BY name");
+        $mine = req_my_dept($pdo, (int)$userId);
+        if ($mine) { $stmt = $pdo->prepare("SELECT id, name FROM departments WHERE id = ?"); $stmt->execute([$mine]); }
+        else $stmt = $pdo->query("SELECT id, name FROM departments WHERE is_active = 1 ORDER BY name");
         ok($stmt->fetchAll(PDO::FETCH_ASSOC));
+    }
+
+    // A department's own store: what it currently holds. Staff see their own department; reviewers can pick any.
+    if($action==='my_store'){
+        $mine = req_my_dept($pdo, (int)$userId);
+        $deptId = $mine ?: (int)($_GET['department_id'] ?? 0);
+        if (!$deptId && !req_can_review()) err('Your account is not assigned to a department. Ask the administrator to set it.', 422);
+        $depts = $mine ? [] : $pdo->query("SELECT d.id, d.name FROM departments d JOIN stores s ON s.code = CONCAT('DEPT-', d.id) AND s.is_active = 1 WHERE d.is_active = 1 ORDER BY d.name")->fetchAll(PDO::FETCH_ASSOC);
+        if (!$deptId) ok(['department' => null, 'departments' => $depts, 'rows' => []]);
+        $d = $pdo->prepare("SELECT id, name FROM departments WHERE id = ?");
+        $d->execute([$deptId]); $dept = $d->fetch(PDO::FETCH_ASSOC);
+        if (!$dept) err('Department not found', 404);
+        // Its own store, or the Nursing store it works from when it has none
+        $dept['store_id'] = patient_stock_store_id($pdo, $deptId) ?: null;
+        $sn = $pdo->prepare("SELECT name FROM stores WHERE id = ?"); $sn->execute([(int)$dept['store_id']]);
+        $own = $pdo->prepare("SELECT 1 FROM stores WHERE code = ? AND is_active = 1"); $own->execute(['DEPT-' . $deptId]);
+        $dept['store_name'] = $dept['store_id'] ? $sn->fetchColumn() . ($own->fetchColumn() ? '' : ' (shared: ' . $dept['name'] . ' has no store of its own)') : null;
+        $rows = [];
+        if ($dept['store_id']) {
+            $q = trim($_GET['search'] ?? '');
+            $sql = "SELECT i.id AS item_id, i.item_code, i.name AS item_name, ic.name AS category_name, u.name AS uom_name,
+                       SUM(b.quantity) AS quantity, SUM(b.quantity * b.unit_cost) AS value,
+                       MIN(CASE WHEN b.expiry_date IS NOT NULL AND b.quantity > 0 THEN b.expiry_date END) AS next_expiry, COUNT(*) AS batches
+                    FROM stock_batches b JOIN items i ON i.id = b.item_id
+                    LEFT JOIN item_categories ic ON ic.id = i.category_id LEFT JOIN item_uoms u ON u.id = i.uom_id
+                    WHERE b.store_id = ? AND b.is_active = 1 AND b.quantity <> 0"   // negative = given to patients before the stock arrived ("owed")
+                 . ($q !== '' ? " AND (i.name LIKE ? OR i.item_code LIKE ? OR i.generic_name LIKE ?)" : '')
+                 . " GROUP BY i.id HAVING ABS(SUM(b.quantity)) > 0.0001 ORDER BY (SUM(b.quantity) < 0) DESC, i.name";
+            $st = $pdo->prepare($sql);
+            $st->execute($q !== '' ? [$dept['store_id'], "%$q%", "%$q%", "%$q%"] : [$dept['store_id']]);
+            $rows = $st->fetchAll(PDO::FETCH_ASSOC);
+        }
+        ok(['department' => $dept, 'departments' => $depts, 'rows' => $rows]);
     }
 
     // List
@@ -219,6 +331,14 @@ if($method==='GET'){
         $p[] = $sTerm; $p[] = $sTerm; $p[] = $sTerm; $p[] = $sTerm; $p[] = $sTerm;
     }
 
+    // Department staff: their own requests and those of their department, never other departments'
+    $scopeW='';$scopeP=[];
+    if(!req_can_review()){
+        $md=req_my_dept($pdo,(int)$userId);
+        $scopeW=$md?'(r.requested_by=? OR r.department_id=?)':'r.requested_by=?';
+        $scopeP=$md?[(int)$userId,$md]:[(int)$userId];
+        $w[]=$scopeW;$p=array_merge($p,$scopeP);
+    }
     $ws=$w?'WHERE '.implode(' AND ',$w):'';
     $cnt=$pdo->prepare("
         SELECT COUNT(DISTINCT r.id) 
@@ -256,12 +376,13 @@ if($method==='GET'){
     $s->execute($p);
 
     // Stats
-    $stats=$pdo->query("SELECT COUNT(*) AS total,
+    $stats=$pdo->prepare("SELECT COUNT(*) AS total,
         SUM(CASE WHEN status='submitted' THEN 1 ELSE 0 END) AS pending_approval,
         SUM(CASE WHEN status='approved' THEN 1 ELSE 0 END) AS approved,
         SUM(CASE WHEN status='rejected' THEN 1 ELSE 0 END) AS rejected,
         SUM(CASE WHEN status IN ('issued','partial') THEN 1 ELSE 0 END) AS issued
-    FROM requisitions")->fetch(PDO::FETCH_ASSOC);
+    FROM requisitions r".($scopeW?" WHERE $scopeW":''));
+    $stats->execute($scopeP);$stats=$stats->fetch(PDO::FETCH_ASSOC);
 
     ok(['requisitions'=>$s->fetchAll(PDO::FETCH_ASSOC),'stats'=>$stats,'pagination'=>['total'=>$total,'page'=>$page,'limit'=>$limit,'total_pages'=>(int)ceil($total/max($limit,1))]]);
 }
@@ -271,8 +392,9 @@ if($method==='POST'){
 
     // Submit for approval
     if($action==='submit'&&$id){
-        $chk=$pdo->prepare("SELECT id,status FROM requisitions WHERE id=?");$chk->execute([$id]);$r=$chk->fetch(PDO::FETCH_ASSOC);
+        $chk=$pdo->prepare("SELECT id,status,requested_by FROM requisitions WHERE id=?");$chk->execute([$id]);$r=$chk->fetch(PDO::FETCH_ASSOC);
         if(!$r) err('Not found',404);
+        if(!reqCanModify($r)) err('You can only submit your own requisitions',403);
         if($r['status']!=='draft') err('Only draft requisitions can be submitted',422);
         $pdo->prepare("UPDATE requisitions SET status='submitted', submitted_at=NOW() WHERE id=?")->execute([$id]);
         ok(fetchReq($pdo,$id),'Submitted for approval');
@@ -290,6 +412,11 @@ if($method==='POST'){
 
         $storeId = (int)$r['store_id'];
         $remarks = trim($input['remarks']??'');
+
+        // Approved stock goes into the requesting department's own store (DEPT-<id>), so the department sees and gives it from there.
+        // A department without a store works from the Nursing store, so its stock goes there. No department: consumed straight from the source.
+        $destStore = !empty($r['department_id']) ? patient_stock_store_id($pdo, (int)$r['department_id']) : 0;
+        if ($destStore === $storeId) $destStore = 0;
 
         // Fetch requisition items with details
         $itemsStmt = $pdo->prepare("
@@ -367,6 +494,9 @@ if($method==='POST'){
                         $pdo->prepare("UPDATE stock_batches SET quantity = quantity - ?, updated_at = NOW() WHERE id = ?")
                             ->execute([$deduct, $batchId]);
 
+                        if ($destStore) {
+                            req_to_dept_store($pdo, $destStore, $itemId, $batchId, $deduct, $storeId, $id, $r['requisition_no'], (int)$userId);
+                        } else
                         // Record movement in stock_movements (positive quantity with from_store_id)
                         $pdo->prepare("
                             INSERT INTO stock_movements (item_id, batch_id, from_store_id, to_store_id, movement_type, reference_type, reference_id, quantity, unit_cost, notes, created_by, created_at)
@@ -399,9 +529,17 @@ if($method==='POST'){
                 $totalRequisitionCost += $itemTotalCost;
             }
 
-            // CREATE JOURNAL ENTRY (Debit Expense, Credit Inventory)
             $jeReference = null;
-            if ($totalRequisitionCost > 0) {
+            if ($destStore && $totalRequisitionCost > 0) {
+                // To a department store: a stock MOVEMENT only, never an expense. The cost is charged when the medicine is given to the patient.
+                // The value just moves between inventory accounts (Dr the department stores' account / Cr the source store's account);
+                // nothing is posted when both stores share one account.
+                $jeId = fin_post_stock($pdo, 'requisition', (string)$id, $destStore, $totalRequisitionCost, fin_store_acct($pdo, $storeId),
+                    "Requisition {$r['requisition_no']}: stock moved from {$r['store_name']} to " . ($r['dept_name'] ?: 'department') . " store (no expense)",
+                    null, !empty($r['department_id']) ? (int)$r['department_id'] : null);
+                if ($jeId) { $q = $pdo->prepare("SELECT reference FROM journal_entries WHERE id = ?"); $q->execute([$jeId]); $jeReference = $q->fetchColumn() ?: null; }
+            } elseif ($totalRequisitionCost > 0) {
+                // No department to receive it: consumed straight from the source store, so it is an expense (Debit Expense, Credit Inventory)
                 // Find Expense Account (Default 1266 / 5010 or 5200 / 5340)
                 $expAcc = $pdo->query("
                     SELECT id FROM chart_of_accounts 
@@ -453,7 +591,9 @@ if($method==='POST'){
             ")->execute([$userId, $remarks, $userId, $remarks, $id]);
 
             $pdo->commit();
-            ok(['requisition' => fetchReq($pdo, $id), 'journal_reference' => $jeReference, 'total_cost' => $totalRequisitionCost], 'Requisition approved, stock reduced and journal entry recorded');
+            ok(['requisition' => fetchReq($pdo, $id), 'journal_reference' => $jeReference, 'total_cost' => $totalRequisitionCost],
+                $destStore ? 'Requisition approved: stock moved to the department store (no expense; it is charged when given to the patient)'
+                           : 'Requisition approved, stock reduced and expense recorded');
         } catch (Exception $e) {
             $pdo->rollBack();
             err('Failed to approve requisition: ' . $e->getMessage(), 500);
@@ -474,6 +614,7 @@ if($method==='POST'){
 
     // Issue (if already approved and need secondary issue stamp)
     if($action==='issue'&&$id){
+        if(!req_can_review()) err('Only the storekeeper or an administrator can issue stock',403);
         $chk=$pdo->prepare("SELECT id,status,requested_by FROM requisitions WHERE id=?");$chk->execute([$id]);$r=$chk->fetch(PDO::FETCH_ASSOC);
         if(!$r) err('Not found',404);
         if(!in_array($r['status'],['approved','partial'])) err('Only approved requisitions can be marked as issued',422);
@@ -497,11 +638,11 @@ if($method==='POST'){
         if(!in_array($r['status'],['draft','submitted','rejected'])) err('Only draft, submitted or rejected requisitions can be edited',422);
         foreach(['store_id','items'] as $f){if(empty($input[$f])) err("$f required",422);}
         if(!is_array($input['items'])) err('At least one item required',422);
-        $storeId=(int)$input['store_id'];
+        [$storeId,$deptId]=req_resolve($pdo,$input,(int)$userId);
         reqCheckStock($pdo,$storeId,$input['items']);
         $pdo->beginTransaction();
         $pdo->prepare("UPDATE requisitions SET store_id=?, department_id=?, purpose=?, priority=?, status=IF(status='rejected','draft',status) WHERE id=?")
-            ->execute([$storeId,!empty($input['department_id'])?(int)$input['department_id']:null,trim($input['purpose']??''),$input['priority']??'normal',$id]);
+            ->execute([$storeId,$deptId,trim($input['purpose']??''),$input['priority']??'normal',$id]);
         $pdo->prepare("DELETE FROM requisition_items WHERE requisition_id=?")->execute([$id]);
         reqInsertItems($pdo,$id,$storeId,$input['items']);
         $pdo->commit();
@@ -514,16 +655,28 @@ if($method==='POST'){
         foreach(['store_id','items'] as $f){if(empty($input[$f])) err("$f required",422);}
         if(!is_array($input['items'])||count($input['items'])===0) err('At least one item required',422);
 
-        $targetStoreId = (int)$input['store_id'];
+        [$targetStoreId, $deptId] = req_resolve($pdo, $input, (int)$userId);
         reqCheckStock($pdo, $targetStoreId, $input['items']);
 
-        // Generate requisition number
-        $cnt=(int)$pdo->query("SELECT COUNT(*) FROM requisitions")->fetchColumn();
-        $reqNo='REQ-'.date('Ymd').'-'.str_pad($cnt+1,4,'0',STR_PAD_LEFT);
-
-        $pdo->prepare("INSERT INTO requisitions (requisition_no,requested_by,department_id,store_id,purpose,priority,status) VALUES (?,?,?,?,?,?,'draft')")
-            ->execute([$reqNo,$userId,!empty($input['department_id'])?(int)$input['department_id']:null,$targetStoreId,trim($input['purpose']??''),$input['priority']??'normal']);
+        // Requisition number: highest number of today + 1 (never a count: deleted drafts made it repeat a number still in use).
+        // A named lock keeps two departments saving at once from taking the same number; a clash left anyway takes the next one.
+        $prefix='REQ-'.date('Ymd').'-';
+        $pdo->query("SELECT GET_LOCK('docno_requisitions', 5)")->fetchColumn();
+        $last=$pdo->prepare("SELECT MAX(CAST(SUBSTRING(requisition_no, ?) AS UNSIGNED)) FROM requisitions WHERE requisition_no LIKE ?");
+        $last->execute([strlen($prefix)+1, $prefix.'%']);
+        $seq=(int)$last->fetchColumn();
+        for($try=0;;$try++){
+            $reqNo=$prefix.str_pad($seq+1+$try,4,'0',STR_PAD_LEFT);
+            try{
+                $pdo->prepare("INSERT INTO requisitions (requisition_no,requested_by,department_id,store_id,purpose,priority,status) VALUES (?,?,?,?,?,?,'draft')")
+                    ->execute([$reqNo,$userId,$deptId,$targetStoreId,trim($input['purpose']??''),$input['priority']??'normal']);
+                break;
+            }catch(PDOException $e){
+                if(($e->errorInfo[1]??0)!=1062 || $try>=20){ $pdo->query("SELECT RELEASE_LOCK('docno_requisitions')"); throw $e; }
+            }
+        }
         $reqId=(int)$pdo->lastInsertId();
+        $pdo->query("SELECT RELEASE_LOCK('docno_requisitions')");
 
         reqInsertItems($pdo, $reqId, $targetStoreId, $input['items']);
 

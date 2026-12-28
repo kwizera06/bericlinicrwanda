@@ -28,6 +28,12 @@ $prefixes = [
     'external_transfer' => 'ETF'
 ];
 
+// Surgery & Anaesthesia forms (nmc_sur_01 .. nmc_ana_05, nmc_pacu_01 ..) -> SUR01, ANA01, PACU01 ...
+// Obstetrics & Gynecology forms (nmc_obg_01 .. 12) -> OBG01 ...
+foreach (['sur' => 16, 'ana' => 5, 'pacu' => 3, 'obg' => 12] as $grp => $n) {
+    for ($i = 1; $i <= $n; $i++) $prefixes[sprintf('nmc_%s_%02d', $grp, $i)] = strtoupper($grp) . sprintf('%02d', $i);
+}
+
 // Atomically reserve the next reference for a prefix/day. A plain MAX+1 preview
 // returned the same number to two concurrent callers, so callers now consume a
 // counter row (the document table's UNIQUE key remains the final guard).
@@ -147,6 +153,10 @@ try {
             $where[] = "document_type = ?";
             $params[] = $type;
         }
+        // Surgery & Anaesthesia forms (nmc_*) only appear in their own page's list
+        $types = array_values(array_filter(array_map('trim', explode(',', (string)($_GET['types'] ?? ''))), fn($t) => preg_match('/^nmc_(sur|ana|pacu|obg)_\d{2}$/', $t)));
+        if ($type === '' && $types) { $where[] = 'document_type IN (' . implode(',', array_fill(0, count($types), '?')) . ')'; $params = array_merge($params, $types); }
+        elseif ($type === '') $where[] = (($_GET['scope'] ?? '') === 'surgery' ? "document_type LIKE 'nmc\\_%'" : "document_type NOT LIKE 'nmc\\_%'");
 
         $whereSQL = $where ? 'WHERE ' . implode(' AND ', $where) : '';
 
@@ -182,6 +192,19 @@ try {
 
         if (!$docType) error('document_type required', 422);
         if (!$patientName) error('patient_name required', 422);
+        $isObg = strpos($docType, 'nmc_obg_') === 0;   // Obstetrics & Gynecology: draft until submitted, rules in obgyn/workflow.php
+        if ($isObg) {
+            require_once __DIR__ . '/../obgyn/workflow.php'; obg_schema($pdo);
+            $docData['_status'] = ($docData['_status'] ?? '') === 'submitted' ? 'submitted' : 'draft';
+            $pt = obg_patient($pdo, $docData);
+            if ($pt) $docData['_pid'] = (int)$pt['id'];
+            if ($docData['_status'] === 'submitted' && ($err = obg_gate($pdo, $docType, $docData, $pt))) error($err, 409);
+        }
+        if (strpos($docType, 'nmc_') === 0 && !$isObg) {   // Surgery & Anaesthesia: gated forms (F9, F12) wait for the steps before them
+            require_once __DIR__ . '/../surgery/workflow.php'; sxw_schema($pdo);
+            $docData['case_ref'] = sxw_case($pdo, (string)($docData['case_ref'] ?? ''), $patientName);
+            if ($err = sxw_check_save($pdo, $docType, $docData['case_ref'], $patientName)) error($err, 409);
+        }
 
         // Generate or validate reference
         $prefix = $prefixes[$docType] ?? 'DOC';
@@ -203,10 +226,70 @@ try {
         $stmt = $pdo->prepare("INSERT INTO medical_documents (reference_no, document_type, patient_name, physician_name, document_data, created_at) VALUES (?, ?, ?, ?, ?, NOW())");
         $stmt->execute([$refNo, $docType, $patientName, $physicianName, json_encode($docData)]);
 
+        $newId = (int)$pdo->lastInsertId();
+        $links = null;
+        if ($isObg && $docData['_status'] === 'submitted') {
+            $docData['reference_no'] = $refNo; $docData['_submitted_by'] = sxw_user($pdo)[1]; $docData['_submitted_at'] = date('c');
+            $links = obg_apply($pdo, $docType, $refNo, $docData, $pt);
+            $pdo->prepare("UPDATE medical_documents SET document_data = ? WHERE id = ?")->execute([json_encode($docData), $newId]);
+        }
+        if ($docType === 'nmc_sur_04') sxw_refusal_saved($pdo, (string)($docData['case_ref'] ?? ''), $patientName);
         success([
-            'id' => (int)$pdo->lastInsertId(),
-            'reference_no' => $refNo
+            'id' => $newId,
+            'reference_no' => $refNo,
+            'links' => $links
         ], 'Document saved. Reference: ' . $refNo);
+    }
+
+    // PUT / DELETE: Surgery & Anaesthesia forms only (other documents stay save-only). A copy that was signed is locked.
+    if ($method === 'PUT' || $method === 'DELETE') {
+        require_once __DIR__ . '/../surgery/workflow.php'; sxw_schema($pdo);
+        $input = json_decode(file_get_contents('php://input'), true) ?? [];
+        $id = (int)($_GET['id'] ?? $input['id'] ?? 0);
+        $q = $pdo->prepare("SELECT id, document_type, document_data FROM medical_documents WHERE id = ?"); $q->execute([$id]);
+        $row = $q->fetch();
+        if (!$row) error('Document not found', 404);
+        if (strpos($row['document_type'], 'nmc_') !== 0) error('Only Surgery & Anaesthesia forms can be edited or deleted', 405);
+        $old = json_decode((string)$row['document_data'], true) ?: [];
+        if (strpos($row['document_type'], 'nmc_obg_') === 0) {   // Obstetrics & Gynecology: a submitted form is locked; a correction keeps the original in _amendments
+            require_once __DIR__ . '/../obgyn/workflow.php'; obg_schema($pdo);
+            $wasSubmitted = ($old['_status'] ?? '') === 'submitted';
+            if ($method === 'DELETE') {
+                if ($wasSubmitted) error('A submitted form cannot be deleted. Amend it instead (the original is kept).', 423);
+                $pdo->prepare("DELETE FROM medical_documents WHERE id = ?")->execute([$id]); success(null, 'Deleted');
+            }
+            $data = is_array($input['document_data'] ?? null) ? $input['document_data'] : [];
+            $name = trim((string)($input['patient_name'] ?? '')); if ($name === '') error('patient_name required', 422);
+            $reason = trim((string)($input['amend_reason'] ?? ''));
+            if ($wasSubmitted && $reason === '') error('Signed and locked. Use Amend and give a reason; the original entry is kept.', 423);
+            $data['reference_no'] = $old['reference_no'] ?? $row['reference_no'] ?? '';
+            $data['_amendments'] = $old['_amendments'] ?? [];
+            $links = null;
+            if ($wasSubmitted) {
+                $snap = $old; unset($snap['_amendments']);
+                $data['_status'] = 'submitted';
+                $data['_amendments'][] = ['at' => date('c'), 'by' => sxw_user($pdo)[1], 'reason' => $reason, 'snapshot' => $snap];
+                foreach (['_submitted_by', '_submitted_at'] as $k) if (isset($old[$k])) $data[$k] = $old[$k];
+            } else {
+                $data['_status'] = ($data['_status'] ?? '') === 'submitted' ? 'submitted' : 'draft';
+                $pt = obg_patient($pdo, $data); if ($pt) $data['_pid'] = (int)$pt['id'];
+                if ($data['_status'] === 'submitted') {
+                    if ($err = obg_gate($pdo, $row['document_type'], $data, $pt)) error($err, 409);
+                    $data['_submitted_by'] = sxw_user($pdo)[1]; $data['_submitted_at'] = date('c');
+                    $links = obg_apply($pdo, $row['document_type'], $data['reference_no'], $data, $pt);
+                }
+            }
+            $pdo->prepare("UPDATE medical_documents SET patient_name = ?, physician_name = ?, document_data = ? WHERE id = ?")->execute([$name, trim((string)($input['physician_name'] ?? '')), json_encode($data), $id]);
+            success(['id' => $id, 'links' => $links], 'Updated');
+        }
+        if (sxw_locked($pdo, $row['document_type'], (string)($old['case_ref'] ?? ''), $id)) error('Signed and locked. Use Amend on the Case Flow page (with a reason) to correct it.', 423);
+        if ($method === 'DELETE') { $pdo->prepare("DELETE FROM medical_documents WHERE id = ?")->execute([$id]); success(null, 'Deleted'); }
+        $data = is_array($input['document_data'] ?? null) ? $input['document_data'] : [];
+        $name = trim((string)($input['patient_name'] ?? '')); if ($name === '') error('patient_name required', 422);
+        $data['case_ref'] = (string)($data['case_ref'] ?? ($old['case_ref'] ?? ''));
+        $data['reference_no'] = $old['reference_no'] ?? ($data['reference_no'] ?? '');
+        $pdo->prepare("UPDATE medical_documents SET patient_name = ?, physician_name = ?, document_data = ? WHERE id = ?")->execute([$name, trim((string)($input['physician_name'] ?? '')), json_encode($data), $id]);
+        success(['id' => $id], 'Updated');
     }
 
     error('Method not allowed', 405);

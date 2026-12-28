@@ -1,5 +1,18 @@
 <?php
 // Imaging worklist: ultrasound / X-ray orders from the consultation. "Write report" opens the same report modal as the consultation.
+// Lab technicians do lab tests only: imaging requests are closed to them (page, sidebar and API).
+require_once __DIR__ . '/includes/session_check.php';
+require_once __DIR__ . '/includes/database.php';
+require_once __DIR__ . '/includes/page_guard.php';
+if (pg_is_lab_only($pdo, (int)($_SESSION['user_id'] ?? 0))) {
+    http_response_code(403);
+    echo '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>403 Forbidden</title></head>'
+       . '<body style="font-family:system-ui,Segoe UI,sans-serif;padding:40px;max-width:640px;margin:auto">'
+       . '<h1 style="font-size:24px">403 — Access denied</h1>'
+       . '<p>Imaging requests are not open to laboratory technicians.</p>'
+       . '<p><a href="lab.php?module=lab&amp;sub=test-requests">Back to Test Orders</a></p></body></html>';
+    exit;
+}
 require_once __DIR__ . '/includes/header.php';
 ?>
 <style>
@@ -96,7 +109,7 @@ async function imLoad() {
       <td>${imEsc(r.ordered_by_name)}</td>
       <td>${imThumbs(i)}</td>
       <td><span class="im-pill ${d ? 'im-done' : 'im-wait'}">${d ? 'Reported' : 'Waiting'}</span></td>
-      <td><button class="im-btn" onclick="imOpen(${i})"><i class="fas fa-file-medical"></i> ${d ? 'Edit report' : 'Write report'}</button></td>
+      <td><button class="im-btn" onclick="imOpen(${i})"><i class="fas fa-file-medical"></i> ${d ? 'Edit report' : 'Write report'}</button>${window.RM ? RM.btns('imaging', r.id, 'imLoad') : ''}</td>
     </tr>`;
   }).join('') : '<tr><td colspan="7" style="text-align:center;color:var(--gray-400);padding:24px">No imaging requests.</td></tr>';
 }

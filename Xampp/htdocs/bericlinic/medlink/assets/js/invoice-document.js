@@ -6,7 +6,7 @@ const INVDOC_GROUPS = { lab: 'Exam', laboratory: 'Exam', radiology: 'Imaging', i
 
 // Tag each line with its own invoice's payer, so lines of different invoices keep their own split
 function invDocTag(items, inv) {
-  const isIns = ['insurance', 'mixed'].includes(String(inv.payment_type || '').toLowerCase());
+  const isIns = ['insurance', 'mixed'].includes(String(inv.payment_type || '').toLowerCase()) || +inv.beri_share > 0; // BERI employee's Self Pay bill: BERI pays 85%
   const copay = parseFloat(inv.copayment_percentage ?? (isIns ? 15 : 100));
   return (items || []).map(it => ({ ...it, _isIns: isIns, _copay: isIns ? copay : 100 }));
 }
@@ -54,7 +54,8 @@ function invDocumentHTML(d) {
   const lines = items.map(it => {
     const s = calcInvoiceItemShares(it, !!it._isIns, it._copay ?? 100, explicit);
     const pct = s.lineTotal > 0 ? Math.round(s.patShare / s.lineTotal * 100) : (it._copay ?? 100);
-    return { ...s, pct, description: String(it.description || '').replace(/^Consultation Fee\s*[—–-]\s*/i, 'Consultation - '), category: String(it.category || 'other').toLowerCase() };
+    return { ...s, pct, // BERI employee: the "[Ins. pays .. | Pt. pays ..]" note written at ordering no longer applies
+      description: String(it.description || '').replace(/^Consultation Fee\s*[—–-]\s*/i, 'Consultation - ').replace(it.beri_patient_pct != null ? /\s*\[[^\]]*Pt\. pays[^\]]*\]/ : /$^/, ''), category: String(it.category || 'other').toLowerCase(), priv: +it.is_private };
   });
   const insurerName = insured ? (d.insurer || (ins && ins.company) || 'Insurance') : 'PRIVATE';
   const headPct = insured ? ((d.items.find(it => it._isIns) || {})._copay ?? (ins && ins.copayment_percentage) ?? 100) : 100;
@@ -67,14 +68,14 @@ function invDocumentHTML(d) {
   const consults = lines.filter(l => l.category === 'consultation');
   if (consults.length) tables += box(
     head('Type of Consultation', 'center') + head('%', 'right') + head('Balance', 'right') + head('Patient', 'right') + head('Insurance', 'right'),
-    consults.map(l => `<tr style="page-break-inside:avoid;">${cell(iEsc(l.description))}${cell(l.pct + '%', 'right')}${cell(whole(l.lineTotal), 'right')}${cell(whole(l.patShare), 'right')}${cell(whole(l.insShare), 'right')}</tr>`).join(''));
+    consults.map(l => `<tr style="page-break-inside:avoid;">${cell(iEsc(l.description) + (l.priv ? ' <strong>(PRIVATE)</strong>' : ''))}${cell(l.pct + '%', 'right')}${cell(whole(l.lineTotal), 'right')}${cell(whole(l.patShare), 'right')}${cell(whole(l.insShare), 'right')}</tr>`).join(''));
   const groups = {};
   lines.filter(l => l.category !== 'consultation').forEach(l => { const g = INVDOC_GROUPS[l.category] || cap(l.category); (groups[g] = groups[g] || []).push(l); });
   Object.keys(groups).forEach(g => {
     const sum = k => groups[g].reduce((s, l) => s + l[k], 0);
     tables += box(
       head(iEsc(g), 'center') + head('%', 'right') + head('Qty', 'center') + head('P/U', 'right') + head('T/P', 'right') + head('Patient', 'right') + head('Insurance', 'right'),
-      groups[g].map(l => `<tr style="page-break-inside:avoid;">${cell(iEsc(l.description))}${cell(l.pct + '%', 'right')}${cell(l.qty, 'center')}${cell(whole(l.unitPrice), 'right')}${cell(whole(l.lineTotal), 'right')}${cell(money(l.patShare), 'right')}${cell(money(l.insShare), 'right')}</tr>`).join('')
+      groups[g].map(l => `<tr style="page-break-inside:avoid;">${cell(iEsc(l.description) + (l.priv ? ' <strong>(PRIVATE)</strong>' : ''))}${cell(l.pct + '%', 'right')}${cell(l.qty, 'center')}${cell(whole(l.unitPrice), 'right')}${cell(whole(l.lineTotal), 'right')}${cell(money(l.patShare), 'right')}${cell(money(l.insShare), 'right')}</tr>`).join('')
       + `<tr>${cell('Total', 'center', true)}${cell('')}${cell('')}${cell('')}${cell(money(sum('lineTotal')), 'right', true)}${cell(money(sum('patShare')), 'right', true)}${cell(money(sum('insShare')), 'right', true)}</tr>`);
   });
   if (!tables) tables = box(head('Exam', 'center'), `<tr>${cell('No billable items found.', 'center')}</tr>`);
@@ -92,7 +93,7 @@ function invDocumentHTML(d) {
       ${letterhead()}
       <div style="display:grid;grid-template-columns:1.2fr 1.1fr 1fr;gap:10px;margin:8px 0 14px;">
         <div>${info('Name', name)}${info('Gender', cap(fv.gender || p.gender))}${info('Patient No', fv.patient_no || p.patient_no)}</div>
-        <div>${info('Insurance', insurerName + ' - ' + Math.round(headPct) + '%')}${insured ? info('Member No', ins && ins.member_number) : ''}</div>
+        <div>${info('Insurance', insurerName + (d.items.some(it => it.beri_patient_pct != null) ? '' : ' - ' + Math.round(headPct) + '%'))}${insured ? info('Member No', ins && ins.member_number) : ''}</div>
         <div style="text-align:right;">${info('Date of birth', dob)}${info('Phone', fv.phone || p.phone)}${info('Status', status)}</div>
       </div>
       <div style="text-align:center;margin-bottom:6px;font-size:12px;">Invoice n<sup>o</sup> <strong>${iEsc(d.invoiceNos || '—')}</strong></div>

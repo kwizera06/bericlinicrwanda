@@ -1,6 +1,6 @@
 <?php
 if (!defined('MEDLINK_API') && PHP_SAPI !== 'cli') { http_response_code(403); exit('Forbidden'); }
-// handlers/reports/hmis.php — HMIS Monthly Report auto-generator
+// handlers/reports/hmis.php — HMIS Monthly / Weekly Report auto-generator
 require_once __DIR__ . '/../../includes/database.php';
 require_once __DIR__ . '/../../includes/finance_posting.php';
 require_once __DIR__ . '/../../includes/hmis_access.php';
@@ -21,6 +21,9 @@ if($_SERVER['REQUEST_METHOD']!=='GET') err('GET only',405);
 $year  = isset($_GET['year'])  ? (int)$_GET['year']  : (int)date('Y');
 $month = isset($_GET['month']) ? (int)$_GET['month'] : (int)date('n');
 if($year<2000||$year>2100||$month<1||$month>12) err('Invalid year/month',422);
+// Weekly report: ?year=&week= is an ISO week (Monday to Sunday); $year is then the ISO week-year. Without it the report is monthly.
+$week = isset($_GET['week']) ? (int)$_GET['week'] : null;
+if($week!==null && ($week<1 || $week>53 || (int)(new DateTime())->setISODate($year,$week)->format('o')!==$year)) err('Invalid week for this year',422);
 
 // HMIS access follows the Reports > HMIS page grant in Roles & Access.
 require_once __DIR__ . '/../../includes/auth.php';
@@ -31,6 +34,12 @@ if (!isUserAdmin($pdo) && !canUsePage($pdo, 'report.php?module=reports&sub=hmis'
 $from = sprintf('%04d-%02d-01',$year,$month);
 $to   = date('Y-m-t', strtotime($from));
 $days = (int)date('t', strtotime($from));
+if($week!==null){
+    $monday = (new DateTime())->setISODate($year,$week);
+    $from = $monday->format('Y-m-d');
+    $to   = $monday->modify('+6 days')->format('Y-m-d');
+    $days = 7;
+}
 $hmisRefTs = min(strtotime($to.' 23:59:59'), time());
 
 // insurance_companies.id of "Private" = self-pay (same as FIN_PRIVATE_INSURER in includes/finance_posting.php)
@@ -92,9 +101,11 @@ $stmtV=$pdo->prepare("
            v.status, v.department_id, v.chief_complaint, v.referred_from, v.referred_from_name, ".L_PAT.", ".L_DOC_V.",
            p.gender, p.date_of_birth, p.address, p.national_id, p.nationality,
            p.province_id, p.district_id, p.sector_id, p.cell_id, p.village_id,
-           sec.name as sector_name, dist.name as district_name, prov.name as province_name
+           sec.name as sector_name, dist.name as district_name, prov.name as province_name,
+           (LOWER(COALESCE(dep.name,'')) LIKE 'laborator%' AND NOT EXISTS (SELECT 1 FROM consultations cx WHERE cx.visit_id=v.id)) AS lab_only
     FROM visits v
     JOIN patients p ON p.id=v.patient_id
+    LEFT JOIN departments dep ON dep.id=v.department_id
     LEFT JOIN provinces prov ON prov.id=p.province_id
     LEFT JOIN districts dist ON dist.id=p.district_id
     LEFT JOIN sectors sec ON sec.id=p.sector_id
@@ -121,7 +132,10 @@ $allConsults=$stmtC->fetchAll(PDO::FETCH_ASSOC);
 // ── Per-patient first-visit lookup ─────────────────────────────────────
 // The first visit is the earliest visit DATE, not the lowest auto-increment id.
 // Imported/backdated visits would otherwise make a returning patient look new.
-$stmtFirst=$pdo->query("SELECT patient_id, id FROM visits WHERE status<>'cancelled' ORDER BY patient_id, visit_date, id");
+// Lab-only visits (Laboratory department, no consultation) are not consultations, so they never make the patient's first OPD visit.
+$stmtFirst=$pdo->query("SELECT v.patient_id, v.id FROM visits v LEFT JOIN departments dep ON dep.id=v.department_id
+    WHERE v.status<>'cancelled' AND NOT (LOWER(COALESCE(dep.name,'')) LIKE 'laborator%' AND NOT EXISTS (SELECT 1 FROM consultations cx WHERE cx.visit_id=v.id))
+    ORDER BY v.patient_id, v.visit_date, v.id");
 $firstVisit=[];
 foreach($stmtFirst->fetchAll(PDO::FETCH_ASSOC) as $r){
     $pid=(int)$r['patient_id'];
@@ -131,6 +145,7 @@ foreach($stmtFirst->fetchAll(PDO::FETCH_ASSOC) as $r){
 // ── OPD visits only ────────────────────────────────────────────────────
 $opdTypes=['outpatient','follow_up','opd','consultation','emergency',''];
 $opdVisits=array_filter($allVisits, function($v) use($opdTypes){
+    if(!empty($v['lab_only'])) return false; // came only for lab tests: counted in the Laboratory section, not as an OPD case
     $t=strtolower($v['visit_type']??'');
     return in_array($t,$opdTypes)||$t==='';
 });
@@ -233,34 +248,54 @@ $data['origin'] = [
 $diagMap2=hmis_priority_rules();
 $diagMap=$diagMap2;
 
+// Eye / ear / oral rows. Words as written in the diagnosis list (English, French, dental FDI tooth numbers 11-85).
+// "!x" excludes, "~x" is a regular expression (see matchAny in includes/hmis_dxmap.php).
 $eyeMap=[
-    ['glaucoma','H40'],['cataract','H29'],['refractive','H52'],['pinguecula'],
-    ['uveitis','H20'],['presbyopia'],['diabetic retinopathy','H36'],
-    ['retinopathy.*prematurity'],['allergic conjunctivitis'],
-    ['infectious conjunctivitis','conjunctivit'],
-    ['eye trauma','S05'],['pterygium'],['other eye','H57'],['eye cases consulted','eye screened'],
+    ['glaucoma','glaucome','H40'],['cataract','catarac','H29'],['refractive','myopia','myopie','hypermetrop','astigmat','ametrop','H52'],['pinguecula'],
+    ['uveitis','uveit','H20'],['presbyopia','presbyt'],['diabetic retinopathy','H36'],
+    ['retinopathy.*prematurity'],['allergic conjunctivitis','~conj[ou]nctivit.*(allerg|atopi)','~(allerg|atopi).*conj[ou]nctivit'],
+    ['infectious conjunctivitis','~conj[ou]nctivit','!allerg','!atopi'],
+    ['eye trauma','S05','~(eye|ocul|oeil|orbit).*(trauma|injur|contusion)'],['pterygium','pterygion'],
+    ['other eye','H57','ptosis','chalazion','orgelet','~\bstye\b','blephar','kerat','eyelid','paupi','~\boeil\b','~\bocular\b','dry eye'],
+    ['eye cases consulted','eye screened'],
 ];
 $earMap=[
-    ['otitis externa'],['external ear'],['suppurative otitis','otite moyenne'],
-    ['hearing impairment','deafness','surdité'],['acute mastoiditis'],['chronic mastoiditis'],['other ear'],
+    ['otitis externa','otite externe'],['external ear','earlobe','pavillon'],
+    ['~(otit|otite).*(suppur|supprat)','~(suppur|supprat).*(otit|otite)','otite moyenne suppur','!non suppur','!non-suppur','!non supp'],
+    ['hearing impairment','hearing loss','deafness','surdité','surdite'],['acute mastoiditis'],['chronic mastoiditis'],
+    ['other ear','cerumen','ear wax','earwax','~non[- ]suppur','otite aigu','otite non','~\boreille\b'],
 ];
 $oralMap=[
-    ['oro-buccal','orobuccal','dental cases','oral cases'],['periodontal','K05'],
-    ['tooth development','K00'],['impacted teeth','K01'],['dental caries','caries','K02'],
-    ['hard tissues.*teeth','K03'],['pulp','periapical','K04'],['gingivitis','K05'],
-    ['gingiva','edentulous','K06'],['malocclusion','dentofacial','K07'],
-    ['other teeth','other oral','K08'],
+    ['oro-buccal','orobuccal','dental cases','oral cases'],
+    ['periodont','parodont','pericoronit','percoronit','~hopeless\s*[1-8][1-8]','~\blpip\b','~\bsrp\b','K05'],
+    ['tooth development','deciduous','decidous','exfoliat','~(\b[1-8][1-8]\b.*eruption|eruption.*\b[1-8][1-8]\b|(delayed|normal|ectopic|tooth) eruption)','erupting','erupted','~ectopic\s*(of\s*)?[1-8][1-8]','enamel hypoplasia','dentinogenesis','amelogenesis','teething','~\bpe?s?ri?s?is?t[ae]n','!non erupted','K00'],
+    ['impacted teeth','impacted tooth','non erupted','unerupted','~impact(ed|ion)\s+(of\s+)?[1-8][1-8]\b','~\b[1-8][1-8]\b.*impact','dent de sagesse','wisdom','dent incluse','~\binclus.*\b[1-8][1-8]\b','K01'],
+    ['dental caries','caries','carie','decay','~(dentinal|enamel|deep|early|carious)\s*cavit','~cavit(y|ies)\s*(of\s*)?[1-8][1-8]','K02'],
+    ['hard tissues.*teeth','tooth wear','~sensitiv.*(teeth|tooth|\b[1-8][1-8]\b)','~(teeth|tooth)\s*(hyper)?sensitiv','attrition','~ab+ras+ion','~\berosion\b.*\b[1-8][1-8]\b','K03'],
+    ['pulp','periapical','apical','~\bsip\b','~\baip\b','~necrotic\s*[1-8][1-8]','~\brct\b','root canal','dental abscess','abcès dentaire','abces dentaire','~ab?c[eè]?s+.*\b[1-8][1-8]\b','K04'],
+    ['gingivit','gingivt','~\bgpig\b','~\blpig\b','K05'],
+    ['gingiva','edentul','edentol','gingival recession','K06'],
+    ['malocclusion','dentofacial','crowding','orthodont','ortho treatment','overjet','overbite','diastema','open bite','cross bite','crossbite','K07'],
+    ['other teeth','other oral','retained root','root reminant','root remnant','~mobil+i?ty?.*\b[1-8][1-8]\b','tooth mobility','physiological mobil','~avulsion.*\b[1-8][1-8]\b','avulsed tooth','tooth avulsion','~missing (of\s*)?[1-8][1-8]','~previously treated','enamel fracture','~dentin(al)?\s*fracture','ellis',
+     '~fracture.*\b[1-8][1-8]\b','~trauma.*\b[1-8][1-8]\b','tooth mobility','stomatit','apht','dry socket','retained dental root','~intrusion\s*[1-8][1-8]','~cellulitis of\s*[1-8][1-8]','~oral\s*candid','candidose oro','herpes gingiv','tooth loss','K08'],
 ];
 // "Total eye cases" and "Total oro-buccal cases" are totals of their tables: a consultation that matches any row counts.
-$eyeMap[13]=array_values(array_unique(array_merge(...array_merge(array_slice($eyeMap,0,13),[$eyeMap[13]]))));
-$oralMap[0]=array_values(array_unique(array_merge(...$oralMap)));
+// Exclusions ("!x") belong to their own row only, so they are left out of the totals.
+$posKw = fn(array $rows) => array_values(array_unique(array_filter(array_merge(...$rows), fn($k) => $k === '' || $k[0] !== '!')));
+$eyeMap[13]=$posKw($eyeMap);
+$oralMap[0]=$posKw($oralMap);
 $dentalProcMap=[
-    ['examination.*oral','clinical oral','1000'],['radiograph','2100'],
-    ['polishing','cleaning','11100'],['caries.*control','pain control','20100'],
-    ['restoration','23000'],['periodontal.*surgical','42000'],['root plan','43400'],
+    ['examination.*oral','clinical oral','dental consultation','consultation dentaire','dental exam','oral exam','1000'],
+    ['radiograph','cbct','panoram','~\bopg\b','dental x','periapical x','2100'],
+    ['polishing','cleaning','scaling','11100'],
+    ['caries.*control','pain control','pulpotomy','pulp cap','temporary filling','desensiti','fluoride','flouride','root canal','apexi','20100'],
+    ['restoration','permanent filling','glass ionomer','~filling with (glass|gic|composite)','core build','reconstruction of fractured crown','coronal radicular','crown and bridge','veneer','23000'],
+    ['periodontal.*surgical','gingivectomy','gingivoplasty','~curr?etage of periodontal','frenectomy','operculectomy','42000'],
+    ['root plan','43400'],
     ['denture complete','51000'],['denture.*repair','55000'],
-    ['tissue conditioning','56500'],['extraction.*erupted','71000'],
-    ['residual root','72300'],
+    ['tissue conditioning','56500'],
+    ['extraction.*erupted','extraction adult','extraction of decidous','extraction of deciduous','extraction of an ectopic','extraction of ankylosed','71000'],
+    ['residual root','retained root','~extraction of (retained|residual) root','72300'],
 ];
 
 if (!function_exists('ageSexBuckets3')) {
@@ -528,13 +563,14 @@ $data['malaria'] = [
 
 // ── IV. Chronic ─────────────────────────────────────────────────────────
 $chrMap=[
-  1=>['cancer','neoplas','~\bC[0-9]{2}'],
-  2=>['asthma','asthme','J45','J46'],
-  3=>['chronic respirat','J40','J41','J42','J43','J44','J47'],
-  4=>['diabetes type 1','E10'],
-  5=>['diabetes type 2','E11'],
-  6=>['gestational diab','diabète sur gross','O24'],
-  7=>['hypertension','I10','I11','I12'],
+  1=>['cancer','neoplas','carcinom','malignan','lymphom','leukemi','leucémi','sarcom','myelom','metasta','~\bC[0-9]{2}'],
+  2=>['asthma','asthme','J45','J46','!asthmatiform'],
+  3=>['chronic respirat','copd','bpco','J40','J41','J42','J43','J44','J47'],
+  4=>['~diab[eè]te?s?\W*(type)?\W*(1|i)\b','insulino-d','insulinod','E10','!gestation','!grossesse','!pregnan'],
+  // type 2, and any diabetes whose type is not written (most adults)
+  5=>['~diab[eè]t','E11','!~diab[eè]te?s?\W*(type)?\W*(1|i)\b','!insulino-d','!insulinod','!insipid','!gestation','!grossesse','!pregnan'],
+  6=>['gestational diab','diabète sur gross','~diab[eè]t.*(gestation|grossesse|pregnan)','O24'],
+  7=>['hypertension','hypertensi','I10','I11','I12','!intracran','!portal','!pulmonary','!blouse blanche','!white coat'],
 ];
 $chrCounts=[];
 foreach($chrMap as $n=>$kws){
@@ -575,11 +611,12 @@ foreach($allConsults as $c){
     $age=calcAge($c['date_of_birth']??null);
     $bkt=$age<5?'u5':'5p';
     $injRow=null;
-    if(matchAny($hay,['road traffic','road accid','cycling','traffic accid','V0','V1','V2','V3','V4','V5','V6','V7','V8','V9'])){
+    if(matchAny($hay,['road traffic','road accid','cycling','traffic accid','~accident de (la )?route','~\bmoto\b','motorcycl','~\bV[0-9]{2}'])){
         $injCounts['road'][$bkt]++; $injRow=0;
-    } elseif(matchAny($hay,['burn','fire','brûlure','T20','T21','T22','T23','T24','T25','T26','T27','T28','T29','T30','T31'])){
+    } elseif(matchAny($hay,['burn','~\bfire\b','brûlure','brulure','T20','T21','T22','T23','T24','T25','T26','T27','T28','T29','T30','T31','!post burn','!contracture'])){
         $injCounts['burns'][$bkt]++; $injRow=1;
-    } elseif(matchAny($hay,['trauma','injur','wound','plaie','blessure','T07','T14'])){
+    } elseif(matchAny($hay,['trauma','injur','wound','plaie','blessure','contusion','fracture','dislocat','luxation','sprain','entorse','~\bbite\b','morsure','gun shot','T07','T14',
+        '!atraumat','!post operative','!post-operative','!postoperative','!dehiscence','!diabetic','!chronic wound','!abscess wound','!other than fracture'])){
         $injCounts['other'][$bkt]++; $injRow=2;
     }
     if($injRow!==null) lg('injuries',lg_cell('hmis-inj-tbody',$injRow,$age<5?0:1),recC($c));
@@ -1001,7 +1038,7 @@ $checkParamHasPosNeg = function(array $keywords) use ($allLabParams): bool {
 $stmtOrders = $pdo->prepare("SELECT mo.id, mo.description, mo.result, mo.status, mo.patient_id, v.visit_no,
     CONCAT_WS(' ',p.first_name,p.last_name) AS pname, p.patient_no,
     COALESCE((SELECT CONCAT_WS(' ',u.first_name,u.last_name) FROM users u WHERE u.id=mo.ordered_by), NULLIF(v.doctor_name,'')) AS doctor,
-    v.visit_date, TIMESTAMPDIFF(YEAR, p.date_of_birth, v.visit_date) as age
+    v.visit_date, TIMESTAMPDIFF(YEAR, p.date_of_birth, v.visit_date) as age, p.gender
     FROM medical_orders mo
     JOIN visits v ON v.id = mo.visit_id
     LEFT JOIN patients p ON p.id = mo.patient_id
@@ -1067,6 +1104,12 @@ $evalOrder = function(array $order): array {
             elseif (in_array($lval, ['negative', 'négatif', 'non-reactive', 'neg'])) {
                 if ($res['status'] !== 'pos') $res['status'] = 'neg';
             }
+        }
+        // The lab's own "Overall result" (Positive / Negative) decides over what the findings' words suggest
+        foreach ($decoded as $param) {
+            if (($param['test_name'] ?? '') !== 'Overall result') continue;
+            $ov = ['Positive' => 'pos', 'Negative' => 'neg'][$param['value'] ?? ''] ?? null;
+            if ($ov) $res['status'] = $ov;
         }
     } else {
         $lres = strtolower($raw);
@@ -1239,8 +1282,9 @@ $lab['stool_parasites'] = $stoolParasites;
 
 // 4. Urine
 $urineMap = [
-    '41' => ['keywords' => ['sugar','glucose urine','glucosir'], 'defaultPN' => true],
-    '42' => ['keywords' => ['albumin','protein urine','albuminur','proteinur'], 'defaultPN' => true],
+    // Urine only: a blood sugar ("GLYCEMIA (RANDOM BLOOD SUGAR)") or a serum ALBUMIN is not a urine test
+    '41' => ['keywords' => ['urine glucose','glucose urine','urine sugar','glucosur','glucosir','dipstick glucose'], 'defaultPN' => true],
+    '42' => ['keywords' => ['albuminur','proteinur','protein urine','urine protein','urine albumin','dipstick albumin','albumine urin'], 'defaultPN' => true],
     '43' => ['keywords' => ['pregnancy test','urine preg','test de grossesse'], 'defaultPN' => true],
 ];
 foreach ($urineMap as $k => $cfg) {
@@ -1254,16 +1298,26 @@ foreach ($urineMap as $k => $cfg) {
 }
 
 // 5. Bacteriology
+// One test name can cover both sexes ("Cervical/vaginal/urethral swab"): a woman's swab is vaginal/cervical, a man's urethral.
+// Without "stain"/"gram" it is the fresh (direct) exam, with it the Gram stain.
+$swabSite = function(array $o) use ($matchKeywords): ?string {
+    $d = $o['description'];
+    $vag = $matchKeywords($d, ['vaginal','cervical','fv']); $ure = $matchKeywords($d, ['urethral','uretral','urétral','uretre','fu']);
+    if ($vag && $ure) return strtoupper(substr((string)($o['gender'] ?? ''), 0, 1)) === 'M' ? 'ure' : 'vag';
+    return $vag ? 'vag' : ($ure ? 'ure' : null);
+};
+$isGram  = fn($d) => $matchKeywords($d, ['gram','stain','coloration']);
+$isFresh = fn($d) => $matchKeywords($d, ['fresh','frais','direct','swab','prélèvement','prelevement']) && !$isGram($d);
 $bactMap = [
-    'b51af' => fn($d) => $matchKeywords($d, ['vaginal','cervical','fv']) && $matchKeywords($d, ['fresh','frais']),
-    'b51ag' => fn($d) => $matchKeywords($d, ['vaginal','cervical','fv']) && $matchKeywords($d, ['gram']),
-    'b52af' => fn($d) => $matchKeywords($d, ['urethral','uretre','fu']) && $matchKeywords($d, ['fresh','frais']),
-    'b52ag' => fn($d) => $matchKeywords($d, ['urethral','uretre','fu']) && $matchKeywords($d, ['gram']),
-    'b53af' => fn($d) => $matchKeywords($d, ['urine']) && $matchKeywords($d, ['fresh','frais','sediment']),
-    'b53ag' => fn($d) => $matchKeywords($d, ['urine']) && $matchKeywords($d, ['gram','ecbu','culture']),
+    'b51af' => fn($o) => $swabSite($o) === 'vag' && $isFresh($o['description']),
+    'b51ag' => fn($o) => $swabSite($o) === 'vag' && $isGram($o['description']),
+    'b52af' => fn($o) => $swabSite($o) === 'ure' && $isFresh($o['description']),
+    'b52ag' => fn($o) => $swabSite($o) === 'ure' && $isGram($o['description']),
+    'b53af' => fn($o) => $matchKeywords($o['description'], ['urine','urinalysis']) && $matchKeywords($o['description'], ['fresh','frais','sediment','urine sed','microscop']),
+    'b53ag' => fn($o) => $matchKeywords($o['description'], ['urine','ecbu']) && $matchKeywords($o['description'], ['gram','culture']),
 ];
 foreach ($bactMap as $bk => $fn) {
-    $bOrders = array_filter($labOrders, fn($o) => $fn($o['description']));
+    $bOrders = array_filter($labOrders, fn($o) => $fn($o));
     foreach ($bOrders as $o) $assignOrder($o['id']);
     $s = $summarizeOrders($bOrders, ['gram stain', 'swab'], true, $bk);
     $s['dip'] = count(array_filter($bOrders, fn($o) => !empty($o['eval']['dip'])));
@@ -1275,21 +1329,22 @@ foreach ($bactMap as $bk => $fn) {
 $bloodMap = [
     'b61'  => ['keywords' => ['rpr','vdrl','syphilis','tpha'], 'defaultPN' => true],
     'b62'  => ['keywords' => ['hiv','vih'], 'defaultPN' => true],
-    'b63'  => ['keywords' => ['esr','sedimentation','vs'], 'defaultPN' => false],
+    'b63'  => ['keywords' => ['esr','sedimentation rate','vitesse de s'], 'defaultPN' => false],
     'b64'  => ['keywords' => ['full blood','fbc','nfs','cbc','hemogramme'], 'defaultPN' => false],
     'b65'  => ['keywords' => ['alat','gpt','alanine','sgpt'], 'defaultPN' => false],
-    'b66'  => ['keywords' => ['creatinine','creat'], 'defaultPN' => false],
-    'b67'  => ['keywords' => ['blood glucose','glucose gen','glycemia','glycémie','glycemie'], 'defaultPN' => false],
+    'b66'  => ['keywords' => ['creatinin','créatinin'], 'defaultPN' => false], // not CREATINE PHOSPHO KINASE (CPK)
+    'b67'  => ['keywords' => ['blood glucose','glucose gen','glycemia','glycémie','glycemie','blood sugar','glucose tolerance','hyperglycemie provoquee'], 'defaultPN' => false],
     'b68'  => ['keywords' => ['amylase'], 'defaultPN' => false],
     'b69'  => ['keywords' => ['cd4'], 'defaultPN' => false],
-    'b610' => ['keywords' => ['pregnancy test blood','serum pregnancy','bhcg'], 'defaultPN' => true],
-    'b611' => ['keywords' => ['crag','cryptococcal'], 'defaultPN' => true],
-    'b612' => ['keywords' => ['hbv','hepatitis b','hepatite b','hbs','aghbs'], 'defaultPN' => true],
-    'b613' => ['keywords' => ['hcv','hepatitis c','hepatite c','anti-hcv'], 'defaultPN' => true],
+    'b610' => ['keywords' => ['pregnancy test blood','serum pregnancy','bhcg','beta hcg','b-hcg','β-hcg'], 'defaultPN' => true],
+    'b611' => ['keywords' => ['crag','cryptococ'], 'defaultPN' => true],
+    // Hepatitis screening tests only: an immunity test (anti-HBs) or a viral load of a known patient is not a screening
+    'b612' => ['keywords' => ['hbv','hepatitis b','hepatite b','hbs','aghbs'], 'defaultPN' => true, 'not' => ['anti-hbs','surface antibody','viral load','dna','anti-hbe','hbe ']],
+    'b613' => ['keywords' => ['hcv','hepatitis c','hepatite c','anti-hcv'], 'defaultPN' => true, 'not' => ['viral load','rna']],
 ];
 foreach ($bloodMap as $k => $cfg) {
-    $kws = $cfg['keywords'];
-    $bOrders = array_filter($labOrders, fn($o) => $matchKeywords($o['description'], $kws));
+    $kws = $cfg['keywords']; $not = $cfg['not'] ?? [];
+    $bOrders = array_filter($labOrders, fn($o) => $matchKeywords($o['description'], $kws) && !($not && $matchKeywords($o['description'], $not)));
     foreach ($bOrders as $o) $assignOrder($o['id']);
     $lab[$k] = $summarizeOrders($bOrders, $kws, $cfg['defaultPN'], $k);
 }
@@ -1325,14 +1380,14 @@ $surgery=[];
 // Map category_index => keywords to match in surgeries.procedure_name or consultations.diagnosis
 $surgMap=[
   'general_0'=>['appendicectomy','appendectomy'],
-  'general_1'=>['hernioraphy','herniorrhaphy'],
+  'general_1'=>['hernioraphy','herniorrhaphy','herniorraphy'],
   'general_2'=>['laparotomy'],
   'general_3'=>['thyroidectomy'],
   'general_4'=>['adenomectomy'],
   'general_5'=>['breast surgery','mastectomy'],
   'general_6'=>['hydrocele'],
   'general_7'=>['testis torsion','testicular torsion'],
-  'general_8'=>['hemorrhoidectomy','haemorrhoidectomy'],
+  'general_8'=>['hemorrhoidectomy','haemorrhoidectomy','hemorrohoidectomy'],
   'general_9'=>['tissue debridement'],
   'general_10'=>['skin graft'],
   'general_11'=>['hernia repair'],
@@ -1373,24 +1428,36 @@ $surgMap=[
   'other_2'=>['cystostomy'],
   'other_3'=>['chest tube'],
   'other_4'=>['tracheostomy','cricothyroidotomy'],
-  'other_5'=>['circumcision'],
-  'other_6'=>['suturing wound','wound suture'],
-  'other_7'=>['wound debridement'],
-  'other_8'=>['incision and drainage','abscess drainage'],
+  'other_5'=>['circumcision','circoncision','posthectomy'],
+  'other_6'=>['suturing wound','wound suture','suture of wound','suture','suturing'],
+  'other_7'=>['wound debridement','debridement of necrotizing','debridement and/or'],
+  'other_8'=>['incision and drainage','incision and dranage','abscess drainage','abcess drainage'],
 ];
 
 // Try surgeries table first, fall back to consultations diagnosis
 $hasSurgTable=false;
 try{$pdo->query("SELECT 1 FROM surgeries LIMIT 1");$hasSurgTable=true;}catch(Exception $e){}
 
-// Surgeries of the month whose procedure name matches any keyword (one row per surgery, with patient / surgeon / visit)
+// Operations of the month whose name matches any keyword (one row per operation, with patient / surgeon / visit):
+// theatre bookings (surgeries, not cancelled or postponed) and procedures done on the ward / in minor surgery (Procedures page).
 $sgq=function(array $kws, string $extra='', array $extraP=[]) use ($pdo,$from,$to): array {
     $likes=implode(' OR ',array_fill(0,count($kws),"LOWER(s.procedure_name) LIKE ?"));
+    $kp=array_map(fn($k)=>"%$k%",$kws);
     $st=$pdo->prepare("SELECT s.id, s.patient_id, s.visit_id, s.procedure_name, s.surgeon_name, s.scheduled_date, s.status, v.visit_no, ".L_PAT."
         FROM surgeries s LEFT JOIN patients p ON p.id=s.patient_id LEFT JOIN visits v ON v.id=s.visit_id
-        WHERE s.scheduled_date >= ? AND s.scheduled_date < DATE_ADD(?, INTERVAL 1 DAY) AND ($likes) $extra ORDER BY s.id");
-    $st->execute(array_merge([$from,$to],array_map(fn($k)=>"%$k%",$kws),$extraP));
-    return $st->fetchAll(PDO::FETCH_ASSOC);
+        WHERE s.scheduled_date >= ? AND s.scheduled_date < DATE_ADD(?, INTERVAL 1 DAY) AND COALESCE(s.status,'') NOT IN ('cancelled','postponed') AND ($likes) $extra ORDER BY s.id");
+    $st->execute(array_merge([$from,$to],$kp,$extraP));
+    $rows=$st->fetchAll(PDO::FETCH_ASSOC);
+    if($extra==='') {
+        $lk=str_replace('s.procedure_name','mo.description',$likes);
+        $st=$pdo->prepare("SELECT mo.id, mo.patient_id, mo.visit_id, mo.description AS procedure_name, mo.status, mo.ordered_at AS scheduled_date, v.visit_no, 'proc' AS kind,
+                (SELECT CONCAT_WS(' ',u.first_name,u.last_name) FROM users u WHERE u.id=mo.ordered_by) AS surgeon_name, ".L_PAT."
+            FROM medical_orders mo JOIN visits v ON v.id=mo.visit_id LEFT JOIN patients p ON p.id=mo.patient_id
+            WHERE mo.order_type='procedure' AND v.status<>'cancelled' AND mo.ordered_at >= ? AND mo.ordered_at < DATE_ADD(?, INTERVAL 1 DAY) AND ($lk) ORDER BY mo.id");
+        $st->execute(array_merge([$from,$to],$kp));
+        $rows=array_merge($rows,$st->fetchAll(PDO::FETCH_ASSOC));
+    }
+    return $rows;
 };
 // Consultations of the month whose diagnosis matches any keyword
 $dxq=function(array $kws, string $extra='') use ($pdo,$from,$to): array {
@@ -1428,7 +1495,7 @@ foreach($surgMap as $key=>$kws){
 
 // Totals
 $majorKws=['caesarean','laparotomy','hysterectomy','thyroidectomy','mastectomy','appendicectomy','amputation','cataract','hernia repair'];
-$minorKws=['circumcision','suturing','debridement','incision and drainage','episiotomy','wound'];
+$minorKws=['circumcision','circoncision','suture','suturing','wound debridement','incision and drainage','incision and dranage','abcess drainage','abscess drainage','episiotomy','wound'];
 $surgBig=function(array $kws, int $srow) use ($hasSurgTable,$sgq,$dxq): int {
     $rows=$hasSurgTable ? $sgq($kws) : $dxq($kws);
     foreach($rows as $r) lg('surgery',lg_cell('hmis-surgery-tbody',$srow,0),$hasSurgTable?recSurg($r):recC($r));
@@ -1637,7 +1704,7 @@ $data['opd2']=['priority'=>$priority2,'eye'=>$eyeData,'ear'=>$earData,'oral'=>$o
 $mhKeywords=['anxiety','ptsd','stress disorder','schizophrenia','psychosis','somatoform',
     'substance use','alcohol disorder','depression','suicide','bipolar','autism','adhd',
     'hyperactivity','personality disorder','conduct disorder','mental','epilepsy',
-    'migraine','parkinson','delirium','dementia'];
+    'migraine','parkinson','delirium','dementia','démence','dépression','anxiété','épilepsie','epilepsie','insomn','psychosomat','hysteri','alcool','toxicoman'];
 
 $mhLike=implode(' OR ',array_fill(0,count($mhKeywords),"LOWER(c.diagnosis) LIKE ?"));
 $mhParams=array_merge([$from,$to],array_map(fn($k)=>"%$k%",$mhKeywords));
@@ -1688,11 +1755,11 @@ $data['mental_health']['summary']=[$mhFollowUp,$mhHosp,$mhRef,$mhMed,count($mhPs
 $mhDiagMap=[
     ['anxiety','6B00'],['ptsd','post-traumatic','stress disorder','6B40'],
     ['schizophrenia','psychosis','6A20'],['somatoform','6C20'],
-    ['substance use','drug abuse','toxicomanie','6C4E'],['alcohol disorder','6C91'],
+    ['substance use','drug abuse','toxicomanie','6C4E'],['alcohol disorder','alcool','alcoolisme','6C91'],
     ['depression','dépression','6A70'],['suicide'],
     ['bipolar','6A60'],['autism','6A02'],['adhd','hyperactivity','6A05'],
     ['personality disorder','6D10'],['conduct disorder','dissocial'],
-    ['other mental','autre.*mental'],['epilepsy','épilepsie','8A60'],
+    ['other mental','autre.*mental','psychosomat','hysteri','insomn'],['epilepsy','épilepsie','epilepsie','8A60'],
     ['migraine','8A80'],['parkinson','8A00'],['delirium','6D70'],['dementia','démence','6C84'],
 ];
 
@@ -1779,8 +1846,8 @@ foreach(baq($pdo,"ba.created_at >= ? AND ba.created_at < DATE_ADD(?, INTERVAL 1 
 // (same rule as fin_copay / fin_invoice_plan in includes/finance_posting.php)
 $finStmt=$pdo->prepare("
     SELECT i.id, i.invoice_no, i.created_at, i.patient_id, i.visit_id, v.visit_no, ".L_PAT.", ".L_DOC_V.",
-           i.payment_type, i.insurance_id, i.total, i.paid_amount,
-           COALESCE(
+           i.payment_type, i.insurance_id, i.total, i.paid_amount, i.beri_share,
+           COALESCE(" . rateSql('i.visit_id', 'i.insurance_id', 'i.patient_id') . ",
              (SELECT ip.copayment_percentage FROM patient_insurance pi JOIN insurance_packages ip ON ip.id=pi.package_id
                WHERE pi.patient_id=i.patient_id AND pi.company_id=i.insurance_id ORDER BY pi.is_primary DESC, pi.id LIMIT 1),
              (SELECT copayment_percentage FROM insurance_packages WHERE company_id=i.insurance_id AND status='active' ORDER BY id LIMIT 1),
@@ -1792,9 +1859,16 @@ $finStmt->execute([$from,$to]);
 foreach($finStmt->fetchAll(PDO::FETCH_ASSOC) as $r){
     $k=$insCol($r['payment_type'],$r['insurance_id']);
     $total=(float)$r['total'];
+    $b=(float)$r['beri_share']>0 ? beri_split($pdo,(int)$r['id']) : null;   // BERI employee with another insurer
     // One record per invoice and cell, because the same invoice counts for a different amount in each cell
     $invRec=fn(string $kind,float $amt,string $what)=>recOther('inv'.$r['id'].$kind,'Invoice',['pid'=>(int)$r['patient_id'],'pn'=>$r['pname']??'','pno'=>$r['patient_no']??'',
         'dx'=>lcut('Invoice '.($r['invoice_no']??'').' · '.$what),'dr'=>$r['doctor']??'','d'=>ldate($r['created_at']),'vn'=>$r['visit_no']??'','src'=>'Invoicing module › invoice #'.$r['id'],'amt'=>$amt]);
+    // the part BERI insurance pays is billed to it, not to the patient
+    if($b){
+        $bk=$insCol('insurance',beri_insurer_id($pdo));
+        $insSummary[$bk]['billed']+=$b['beri']; $insLg('billed',$bk,$invRec('e',(float)$b['beri'],'covered by BERI (employee)'));
+        $total-=$b['beri'];
+    }
     if($k==='noninsured'){
         $insSummary[$k]['billed']+=$total;
         $insSummary[$k]['paid']+=(float)$r['paid_amount'];
@@ -1803,7 +1877,7 @@ foreach($finStmt->fetchAll(PDO::FETCH_ASSOC) as $r){
         continue;
     }
     $pct=(float)$r['copay_pct'];
-    $patientPart=fin_split($total,$pct)['patient'];
+    $patientPart=$b ? $b['patient'] : beri_patient_due($pdo,(int)$r['id'],fin_split($total,$pct)['patient'],$total);
     $insSummary[$k]['copay']+=$patientPart;
     $insSummary[$k]['billed']+=$total-$patientPart;
     if($patientPart!=0) $insLg('copay',$k,$invRec('c',(float)$patientPart,'patient co-payment '.$pct.'%'));
@@ -1811,10 +1885,11 @@ foreach($finStmt->fetchAll(PDO::FETCH_ASSOC) as $r){
 }
 
 // Paid by insurers: settlements cleared for this month's bills (Insurance > Settlement saves the bills' month and year).
+// A week has no billing period of its own, so the weekly report takes the settlements posted during the week instead.
 // Received = bank + withholding tax; write-offs are not receipts.
 try{
-    $sPaid=$pdo->prepare("SELECT id, insurance_id, entry_date, reference, net_amount+wht_amount AS received FROM insurance_settlement_payments WHERE year=? AND month=?");
-    $sPaid->execute([$year,$month]);
+    $sPaid=$pdo->prepare("SELECT id, insurance_id, entry_date, reference, net_amount+wht_amount AS received FROM insurance_settlement_payments WHERE ".($week!==null ? 'entry_date >= ? AND entry_date < DATE_ADD(?, INTERVAL 1 DAY)' : 'year=? AND month=?'));
+    $sPaid->execute($week!==null ? [$from,$to] : [$year,$month]);
     foreach($sPaid->fetchAll(PDO::FETCH_ASSOC) as $r){
         $ik=$insCol('insurance',$r['insurance_id']);
         $insSummary[$ik]['paid']+=(float)$r['received'];
@@ -1854,9 +1929,9 @@ if ($fpReady) {
 }
 // Keyword rules behind each row, so the report's "?" buttons can show where a number comes from
 $labRules=['bs'=>$bsKeywords,'rdt'=>$rdtKeywords,'st'=>$stoolKeywords,'csf'=>$csfKeywords,
-    'b51af'=>['vaginal/cervical/fv + fresh/frais'],'b51ag'=>['vaginal/cervical/fv + gram'],
-    'b52af'=>['urethral/uretre/fu + fresh/frais'],'b52ag'=>['urethral/uretre/fu + gram'],
-    'b53af'=>['urine + fresh/frais/sediment'],'b53ag'=>['urine + gram/ecbu/culture']];
+    'b51af'=>['vaginal/cervical swab, fresh/direct exam (a swab named for both sexes counts here for women)'],'b51ag'=>['vaginal/cervical swab + gram/stain'],
+    'b52af'=>['urethral swab, fresh/direct exam (a swab named for both sexes counts here for men)'],'b52ag'=>['urethral swab + gram/stain'],
+    'b53af'=>['urine/urinalysis + fresh/sediment/microscopic'],'b53ag'=>['urine/ecbu + gram/culture']];
 foreach(['pf','pm','pv','pk'] as $k) $labRules[$k]=$bsKeywords;
 foreach($urineMap as $k=>$cfg) $labRules['u'.$k]=$cfg['keywords'];
 foreach($bloodMap as $k=>$cfg) $labRules[$k]=$cfg['keywords'];
@@ -1874,6 +1949,8 @@ $data['_rules']=[
 $allowedSecs = hmis_user_sections($pdo, (int)($_SESSION['user_id'] ?? 0));
 foreach (HMIS_DATA_SECTION as $dk => $sec) { if (!in_array($sec, $allowedSecs, true)) unset($data[$dk]); }
 $data['_sections'] = $allowedSecs;
+$data['_period'] = ['type'=>$week!==null?'week':'month','from'=>$from,'to'=>$to,'visits'=>count($allVisits),
+    'last_visit'=>$pdo->query("SELECT DATE(MAX(visit_date)) FROM visits WHERE status<>'cancelled' AND visit_date < CURDATE() + INTERVAL 1 DAY")->fetchColumn() ?: null];
 $data['_ledger'] = ledger_for($allowedSecs);
 
 ok($data);

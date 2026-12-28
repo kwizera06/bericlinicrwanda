@@ -124,7 +124,7 @@ function runReset(PDO $pdo, int $adminId): array {
     $q = [];
     if ($INV) {
         $strs = implode(',', array_map(fn($i) => "'" . (int)$i . "'", $INV));
-        $q[] = "(reference_type IN ('invoice','invoice_adj','payment','momo_payment','insurance_payment','afrirem_payment','write_off') AND reference_id IN ($strs))";
+        $q[] = "(reference_type IN ('invoice','invoice_adj','payment','momo_payment','insurance_payment','afrirem_payment','write_off','invoice_revert') AND reference_id IN ($strs))";
     }
     if ($SALE) {
         $strs = implode(',', array_map(fn($i) => "'" . (int)$i . "'", $SALE));

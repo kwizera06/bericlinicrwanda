@@ -2,6 +2,8 @@
 // handlers/reports/general.php — General Report (invoices + patients)
 require_once __DIR__ . '/../../includes/database.php';
 require_once __DIR__ . '/../../includes/billing-calc.php';
+require_once __DIR__ . '/../../includes/consult_schema.php';
+consult_ensure_anamnesis_columns($pdo);   // consultations.echographic is read below
 function jr($d,$s=200){http_response_code($s);echo json_encode($d);exit();}
 function ok($d=null,$m='Success',$s=200){jr(['success'=>true,'message'=>$m,'data'=>$d],$s);}
 function err($m,$s=400){jr(['success'=>false,'message'=>$m],$s);}
@@ -127,7 +129,7 @@ try {
                   WHERE v.patient_id = ? AND v.visit_date = ? ORDER BY v.visit_time, v.id", [$pid, $date]);
         foreach ($vs as &$v) {
             $id = [(int)$v['id']];
-            $v['consultations'] = $q("SELECT c.id, c.status, c.doctor_name, c.chief_complaint, c.history, c.examination, c.differential_diagnosis, c.diagnosis, c.icd_code,
+            $v['consultations'] = $q("SELECT c.id, c.status, c.doctor_name, c.chief_complaint, c.history, c.examination, c.echographic, c.differential_diagnosis, c.diagnosis, c.icd_code,
                     c.treatment_plan, c.prescription, c.notes, c.outcome, c.admit_ward, c.follow_up_date, c.bp_systolic, c.bp_diastolic, c.pulse, c.temperature,
                     c.weight, c.height, c.oxygen_sat, c.respiratory_rate, c.created_at, c.completed_at, rd.name AS referred_to
                 FROM consultations c LEFT JOIN departments rd ON rd.id = c.referred_to_dept WHERE c.visit_id = ? ORDER BY c.id", $id);
@@ -431,7 +433,8 @@ try {
         'Immuno-Serology','SEROLOGY',
         'Molecular',
         'Parasitology',
-        'SEROLOGY'
+        'SEROLOGY',
+        'Laboratory'
     ],
 
     'imaging' => [
@@ -587,9 +590,11 @@ try {
 
     // When filtering by insurance company, pre-filter visits to only insurance ones
     // and only patients who have that company registered
+    $beriFilter = $insuranceId && $insuranceId === beri_insurer_id($pdo);   // BERI insurance also covers the co-pay of its employees who used another insurer
     if ($insuranceId) {
         $visitWhere[] = "v.payment_type = 'insurance'";
-        $visitWhere[] = "EXISTS (SELECT 1 FROM patient_insurance pi_f WHERE pi_f.patient_id = v.patient_id AND pi_f.company_id = ?)";
+        $visitWhere[] = "(EXISTS (SELECT 1 FROM patient_insurance pi_f WHERE pi_f.patient_id = v.patient_id AND pi_f.company_id = ?)"
+            . ($beriFilter ? " OR EXISTS (SELECT 1 FROM invoices bi WHERE bi.visit_id = v.id AND bi.beri_share > 0)" : '') . ")";
         $visitParams[] = $insuranceId;
     }
 
@@ -598,7 +603,7 @@ try {
                         COALESCE(ic.id, ic2.id, ic3.id) AS company_id,
                         COALESCE(ic.name, ic2.name, ic3.name) AS insurance_name,
                         COALESCE(ip.name, ip2.name, ip3.name, ip_def.name, '') AS package_name,
-                        COALESCE(ip.copayment_percentage, ip2.copayment_percentage, ip3.copayment_percentage, ip_def.copayment_percentage, 15) AS copayment_percentage
+                        COALESCE(" . rateSql('v.id', 'v.insurance_id', 'v.patient_id') . ", ip.copayment_percentage, ip2.copayment_percentage, ip3.copayment_percentage, ip_def.copayment_percentage, 15) AS copayment_percentage
                  FROM visits v
                  JOIN patients p ON p.id = v.patient_id
                  LEFT JOIN patient_insurance pi ON pi.id = v.insurance_id AND pi.patient_id = v.patient_id
@@ -633,7 +638,8 @@ try {
         $isPrivate = ($visitPayType === 'self_pay' || $compId === 14 || stripos($insName ?? '', 'prive') !== false || stripos($insName ?? '', 'private') !== false || empty($insName));
         
         // Strict filtering by insurance / payment type
-        if ($insuranceId && $compId !== $insuranceId) {
+        $beriOnly = $beriFilter && $compId !== $insuranceId;   // visit of another insurer: only the part BERI covers is shown
+        if ($insuranceId && $compId !== $insuranceId && !$beriOnly) {
             continue;
         }
         if ($paymentType === 'self_pay' && !$isPrivate) {
@@ -669,7 +675,7 @@ try {
             $invWhere[] = "(status != 'paid' AND (balance > 1.05 OR balance IS NULL) AND (status = 'partial' OR (status IN ('issued','draft') AND paid_amount > 0)))";
         }
 
-        $invSql = "SELECT id, invoice_no, visit_id, patient_id, department_id, payment_type, payment_method, total, paid_amount, balance, status, created_at, created_by, discount_spread
+        $invSql = "SELECT id, invoice_no, visit_id, patient_id, department_id, payment_type, payment_method, total, paid_amount, balance, status, created_at, created_by, discount_spread, beri_share
                    FROM invoices WHERE " . implode(' AND ', $invWhere);
         $invStmt = $pdo->prepare($invSql);
         $invStmt->execute($invParams);
@@ -681,7 +687,7 @@ try {
         foreach ($visitInvoices as $inv) {
             // Get invoice items
             $itemStmt = $pdo->prepare("SELECT ii.description, ii.category, ii.quantity, ii.unit_price, ii.total, ii.service_id, sc.speciality,
-                                              ii.insurance_price, ii.patient_topup, ii.apply_insurance
+                                              ii.insurance_price, ii.patient_topup, ii.apply_insurance, ii.is_private, ii.discount
                                        FROM invoice_items ii
                                        LEFT JOIN service_catalog sc ON sc.id = ii.service_id
                                        WHERE ii.invoice_id = ?");
@@ -809,11 +815,24 @@ try {
                 $writtenOff    = round($writtenOff * $ratio, 2);
             }
 
-            if ($isPrivate || $copayPct >= 100) {
+            if ($isPrivate || $copayPct >= 100 || ($inv['payment_type'] === 'self_pay' && (float)$inv['beri_share'] <= 0)) {   // Self Pay bill of an insured visit: the patient pays it all
                 $patientShare = $invTotal;
             } else {
                 $patientShare = itemsPatientShare($items, $copayPct, $invTotal, !empty($inv['discount_spread']));
             }
+            // BERI employee with another insurer: BERI insurance has its own part (also of the visit's Self Pay bills). With an insurance filter each payer shows only its own part.
+            $beriShare = $isPrivate ? 0.0 : (float)$inv['beri_share'];
+            if ($beriShare > 0) {
+                $selfBill = !in_array($inv['payment_type'], ['insurance', 'mixed'], true);
+                $b = $category === '' ? beri_split($pdo, (int)$inv['id'])
+                    : beri_items_split($items, $copayPct, $invTotal, !empty($inv['discount_spread']), $selfBill);   // only the chosen category's lines
+                $beriShare = $b['beri'] ?? 0.0;
+                $patientShare = $b['patient'] ?? $patientShare;
+                if ($selfBill && (!$insuranceId || $beriOnly)) $inv['payment_type'] = 'insurance';   // BERI insurance pays 85% of it
+                if ($beriOnly) { $invTotal = $beriShare; $patientShare = $completedPaid = $writtenOff = 0.0; $payRecords = []; }
+                elseif ($insuranceId) $invTotal -= $beriShare;
+            }
+            if ($beriOnly && $beriShare <= 0) continue;
             $totalSettled = $completedPaid + $writtenOff;
             $remainingBalance = max(0, round($patientShare - $totalSettled, 2));
 
@@ -855,9 +874,11 @@ try {
             $inv['visit_date']       = $visit['visit_date'];
             $inv['is_private']       = $isPrivate;
             $inv['company_id']       = $compId;
-            $inv['insurance_name']   = $displayInsuranceName;
+            $inv['payer_name']       = $beriOnly ? beri_insurer_name($pdo) : $displayInsuranceName;
+            $inv['beri_share']       = $beriShare > 0 && !$insuranceId ? $beriShare : 0.0;   // still inside this invoice's insurance share
+            $inv['insurance_name']   = $inv['beri_share'] > 0 ? beri_payer_label($pdo, $displayInsuranceName) : $inv['payer_name'];
             $inv['package_name']     = $pkgName;
-            $inv['copayment_percentage'] = $copayPct;
+            $inv['copayment_percentage'] = $beriShare > 0 ? 0.0 : $copayPct;
             $inv['created_by_name']  = $createdByName;
             
             $validInvoicesForVisit[] = $inv;
@@ -885,9 +906,9 @@ try {
                 'payment_method'       => $lastMethod,
                 'is_private'           => $isPrivate,
                 'company_id'           => $compId,
-                'insurance_name'       => $displayInsuranceName,
+                'insurance_name'       => ($beriInv = array_values(array_filter($validInvoicesForVisit, fn($i) => $i['beri_share'] > 0))) ? $beriInv[0]['insurance_name'] : $validInvoicesForVisit[0]['insurance_name'],
                 'package_name'         => $pkgName,
-                'copayment_percentage' => $copayPct,
+                'copayment_percentage' => min(array_column($validInvoicesForVisit, 'copayment_percentage')),
                 'date'                 => substr($visit['visit_date'] ?? '', 0, 10),
                 'invoices'             => $validInvoicesForVisit,
                 'total'                => array_sum(array_column($validInvoicesForVisit, 'total')),
@@ -971,7 +992,14 @@ try {
 
     // Payer breakdown over ALL invoices in range — the invoices list in the response is paged
     $byPayer = [];
+    // An invoice BERI shares with another insurer counts as two parts here: the insurer's, and BERI's under BERI insurance
+    $payerParts = [];
     foreach ($allInvoices as $inv) {
+        $b = $inv['beri_share'];
+        $payerParts[] = ['insurance_name' => $inv['payer_name'], 'total' => $inv['total'] - $b] + $inv;
+        if ($b > 0) $payerParts[] = ['insurance_name' => beri_insurer_name($pdo), 'package_name' => '', 'total' => $b, 'patient_share' => 0.0, 'paid_amount' => 0.0, 'balance' => 0.0] + $inv;
+    }
+    foreach ($payerParts as $inv) {
         $name = ($inv['is_private'] || !$inv['insurance_name']) ? 'Private (Self-Pay)' : $inv['insurance_name'];
         $byPayer[$name] ??= ['name' => $name, 'private' => $name === 'Private (Self-Pay)', 'count' => 0, 'total' => 0];
         $byPayer[$name]['count']++;
@@ -987,7 +1015,7 @@ try {
     // An invoice with no department follows its visit's consultation invoice (the one that sets the department)
     $visitDept = [];
     foreach ($allInvoices as $inv) if (!empty($inv['department_id']) && !isset($visitDept[$inv['visit_id']])) $visitDept[$inv['visit_id']] = $inv['department_id'];
-    foreach ($allInvoices as $inv) {
+    foreach ($payerParts as $inv) {
         $dn = $deptNames[$inv['department_id'] ?: ($visitDept[$inv['visit_id']] ?? 0)] ?? 'Unassigned';
         $byDept[$dn] ??= ['name' => $dn, 'total' => 0, 'pat' => 0, 'pids' => []];
         $byDept[$dn]['total'] += (float)$inv['total'];

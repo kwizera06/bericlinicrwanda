@@ -63,6 +63,7 @@ async function emLoad(){
             <div style="display:flex;gap:6px;">
               <button onclick="location.href='emergency.php?module=emergency&sub=treatment&case_id=${c.id}'" style="padding:5px 10px;background:#16a34a;color:white;border:none;border-radius:4px;font-size:11px;cursor:pointer;"><i class="fas fa-syringe"></i> Treat</button>
               <button onclick="emClose(${c.id})" style="padding:5px 10px;background:var(--gray-600);color:white;border:none;border-radius:4px;font-size:11px;cursor:pointer;"><i class="fas fa-sign-out-alt"></i> Close</button>
+              <button onclick="emDeleteCase(${c.id})" title="Delete this case (registered by mistake)" style="padding:5px 10px;background:#fee2e2;color:#dc2626;border:1px solid #fecaca;border-radius:4px;font-size:11px;cursor:pointer;"><i class="fas fa-trash"></i> Delete</button>
             </div>
           </div>
           <div style="font-size:12px;color:var(--gray-600);margin-top:6px;"><strong>Complaint:</strong> ${eEsc(c.chief_complaint||'—')} | <strong>Bed:</strong> ${c.bed_label?eEsc(c.bed_label):'<span style="color:var(--gray-400);">none</span>'} | <strong>Care team:</strong> ${c.team?eEsc(c.team):'<span style="color:#dc2626;">none assigned</span>'}</div>
@@ -204,6 +205,25 @@ async function emSaveCase(){
   } catch(e){ alert('Failed: '+e.message); btn.disabled = false; }
 }
 
+// Delete a case registered by mistake. The server refuses (and says why) when something on it is paid or recorded by someone else.
+async function emDeleteCase(id){
+  const c = emCases[id] || {};
+  if(!confirm('Delete the emergency case of ' + (c.patient_name || 'this patient') + '?\n\nIts records and their unpaid invoice lines are removed. This cannot be undone.')) return;
+  const box = document.getElementById('em-cases');
+  const note = (msg, ok) => {
+    let n = document.getElementById('em-del-note');
+    if(!n){ n = document.createElement('div'); n.id = 'em-del-note'; box.parentNode.insertBefore(n, box); }
+    n.style.cssText = 'margin-bottom:12px;padding:12px 16px;border-radius:8px;font-size:13px;' + (ok ? 'background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;' : 'background:#fef2f2;color:#991b1b;border:1px solid #fecaca;');
+    n.innerHTML = '<i class="fas ' + (ok ? 'fa-check-circle' : 'fa-exclamation-circle') + '"></i> ' + eEsc(msg);
+  };
+  try{
+    const res = await fetch(emAPI + '&sub_action=case&id=' + id, {method:'DELETE'});
+    const txt = await res.text(); let j;
+    try { j = JSON.parse(txt); } catch(e){ j = {success:false, message:'The server could not do it (error ' + res.status + '). ' + txt.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,300)}; }
+    note(j.success ? (j.message || 'Case deleted.') : 'Not deleted: ' + (j.message || 'Unknown error'), j.success);
+    if(j.success) emLoad();
+  }catch(e){ note('Not deleted: ' + e.message, false); }
+}
 // Close the ER case with an outcome, signed by a doctor and a nurse. "Admitted" sends the patient to the ward's pending admissions.
 let emCases = {}, emStaff = null;
 async function emClose(id){
@@ -340,8 +360,8 @@ async function arInit(){
     sel.innerHTML = '<option value="">Select an active case...</option>' + (j.data||[]).map(c => `<option value="${c.id}" ${c.id==caseId?'selected':''}>${eEsc(c.patient_name||'Unknown patient')}${c.bed_label?' | '+eEsc(c.bed_label):''} | ${eEsc((c.chief_complaint||'').substring(0,30))}</option>`).join('');
     const s = await (await fetch(emAPI+'&sub_action=staff')).json(); arMe = s.success ? s.data.me : 0; arAdmin = s.success && !!s.data.admin;
   }catch(e){ sel.innerHTML = '<option value="">Could not load cases</option>'; }
-  try{ const r=await (await fetch(apiBase+'?endpoint=pharmacy/items&is_medication=1&limit=500')).json(); if(r.success) arMeds=r.data; }catch(e){}
-  try{ const r=await (await fetch(apiBase+'?endpoint=patients/billing&action=services&category=procedure,nursing,other')).json(); if(r.success) arSvcs=r.data; }catch(e){}
+  try{ const r=await (await fetch(apiBase+'?endpoint=pharmacy/items&priced=1&is_medication=1&limit=500')).json(); if(r.success) arMeds=r.data; }catch(e){}
+  try{ const r=await (await fetch(apiBase+'?endpoint=patients/billing&action=services&priced=1&category=procedure,nursing,other')).json(); if(r.success) arSvcs=r.data; }catch(e){}
   if(caseId) arPick(caseId);
 }
 function arPick(id){
@@ -374,8 +394,8 @@ function arSearch(q){
   if(q.length < 2) return;
   const t = arType;
   arSrchT = setTimeout(async () => {
-    const url = t === 'medication' ? apiBase+'?endpoint=pharmacy/items&is_medication=1&limit=100&search='+encodeURIComponent(q)
-      : apiBase+'?endpoint=patients/billing&action=services&category=procedure,nursing,other&search='+encodeURIComponent(q);
+    const url = t === 'medication' ? apiBase+'?endpoint=pharmacy/items&priced=1&is_medication=1&limit=100&search='+encodeURIComponent(q)
+      : apiBase+'?endpoint=patients/billing&action=services&priced=1&category=procedure,nursing,other&search='+encodeURIComponent(q);
     try{
       const j = await (await fetch(url)).json();
       if(!j.success || t !== arType) return;
@@ -404,7 +424,6 @@ async function arSave(){
   if(arType === 'medication' || arType === 'procedure'){
     const p = arPicked();
     if(!p) return alert('Pick the ' + arLabels[arType].toLowerCase() + ' from the list.');
-    if(!p.price && !confirm('This item has a price of 0 RWF, so no invoice will be created. Save the record anyway?')) return;
     Object.assign(body, {description: p.name, unit_price: p.price, quantity: parseFloat(v('ar-qty')) || 1, create_invoice: true});
     body[arType === 'medication' ? 'item_id' : 'service_id'] = p.id;
     if(arType === 'medication') body.dosage = [v('ar-dosage'), v('ar-route')].filter(Boolean).join(' · '); // route kept inside dosage text, no new column
@@ -452,7 +471,7 @@ async function arLoad(){
     const j = await (await fetch(emAPI+'&sub_action=treatments&case_id='+caseId)).json();
     div.innerHTML = j.success && j.data.length ? j.data.map(t => `<div style="display:flex;justify-content:space-between;gap:10px;padding:7px 4px;border-bottom:1px solid var(--gray-100);font-size:12px;">
       <div><i class="fas ${arIcons[t.treatment_type]||'fa-sticky-note'}" style="color:#2563eb;"></i> ${eEsc(t.description)}${t.dosage?' ('+eEsc(t.dosage)+')':''}${(t.treatment_type==='medication'||t.treatment_type==='procedure')?' x<span id="ar-q-'+t.id+'">'+parseFloat(t.quantity)+'</span>'+(arAdmin&&parseFloat(t.unit_price)>0?' = '+Math.round(t.quantity*t.unit_price).toLocaleString()+' RWF':''):''}${t.notes?' <span style="color:var(--gray-500);">- '+eEsc(t.notes)+'</span>':''} <em style="color:var(--gray-500);">— ${eEsc(t.by_name||'')}</em>${t.invoice_no?' <span style="color:#166534;">['+eEsc(t.invoice_no)+']</span>':''}</div>
-      <div style="white-space:nowrap;color:var(--gray-400);">${new Date(String(t.administered_at).replace(' ','T')).toLocaleString()} ${(t.administered_by==arMe||arAdmin)?((t.treatment_type==='medication'||t.treatment_type==='procedure'?'<a href="#" onclick="arEdit('+t.id+','+parseFloat(t.quantity)+');return false;" style="color:#2563eb;margin-left:8px;" title="Edit quantity"><i class="fas fa-pen"></i></a>':'')+'<a href="#" onclick="arDel('+t.id+');return false;" style="color:#dc2626;margin-left:8px;" title="Delete"><i class="fas fa-trash"></i></a>'):''}</div></div>`).join('')
+      <div style="white-space:nowrap;color:var(--gray-400);">${new Date(String(t.administered_at).replace(' ','T')).toLocaleString()} ${t.can_change?((t.treatment_type==='medication'||t.treatment_type==='procedure'?'<a href="#" onclick="arEdit('+t.id+','+parseFloat(t.quantity)+');return false;" style="color:#2563eb;margin-left:8px;" title="Edit quantity"><i class="fas fa-pen"></i></a>':'')+'<a href="#" onclick="arDel('+t.id+');return false;" style="color:#dc2626;margin-left:8px;" title="Delete"><i class="fas fa-trash"></i></a>'):''}</div></div>`).join('')
       : '<div style="padding:12px;text-align:center;color:var(--gray-400);font-size:12px;">No records yet.</div>';
   }catch(e){}
 }
@@ -508,8 +527,8 @@ emAdmLoad();
   </div>
   <div style="border:1px solid var(--gray-200);border-radius:8px;overflow:hidden;">
     <table style="width:100%;border-collapse:collapse;font-size:13px;">
-      <thead><tr style="background:var(--gray-50);"><th style="padding:10px;text-align:left;">Patient</th><th style="padding:10px;text-align:left;">Complaint</th><th style="padding:10px;text-align:left;">Triage</th><th style="padding:10px;text-align:left;">Doctor</th><th style="padding:10px;text-align:left;">Nurse</th><th style="padding:10px;text-align:left;">Outcome</th><th style="padding:10px;text-align:left;">Plan / next</th><th style="padding:10px;text-align:left;">Arrived</th><th style="padding:10px;text-align:left;">Closed</th></tr></thead>
-      <tbody id="em-disch-tbody"><tr><td colspan="9" style="padding:30px;text-align:center;color:var(--gray-400);"><i class="fas fa-spinner fa-spin"></i></td></tr></tbody>
+      <thead><tr style="background:var(--gray-50);"><th style="padding:10px;text-align:left;">Patient</th><th style="padding:10px;text-align:left;">Complaint</th><th style="padding:10px;text-align:left;">Triage</th><th style="padding:10px;text-align:left;">Doctor</th><th style="padding:10px;text-align:left;">Nurse</th><th style="padding:10px;text-align:left;">Outcome</th><th style="padding:10px;text-align:left;">Plan / next</th><th style="padding:10px;text-align:left;">Arrived</th><th style="padding:10px;text-align:left;">Closed</th><th style="padding:10px;text-align:center;">File</th></tr></thead>
+      <tbody id="em-disch-tbody"><tr><td colspan="10" style="padding:30px;text-align:center;color:var(--gray-400);"><i class="fas fa-spinner fa-spin"></i></td></tr></tbody>
     </table>
   </div>
 </div>
@@ -525,17 +544,84 @@ async function emDischLoad(){
         <td style="padding:8px 10px;font-weight:500;">${eEsc(c.patient_name||'Unknown')}</td>
         <td style="padding:8px 10px;font-size:12px;">${eEsc((c.chief_complaint||'').substring(0,40))}</td>
         <td style="padding:8px 10px;"><span style="text-transform:uppercase;font-size:11px;font-weight:600;">${c.triage_level}</span></td>
-        <td style="padding:8px 10px;font-size:12px;">${eEsc(c.doctor_name||'—')}</td>
+        <td style="padding:8px 10px;font-size:12px;">${eEsc(c.doctor_name||'—')}${window.DSW ? DSW.btn(c.visit_id) : ''}</td>
         <td style="padding:8px 10px;font-size:12px;">${eEsc(c.nurse_name||'—')}</td>
         <td style="padding:8px 10px;font-size:12px;"><span style="text-transform:capitalize;">${eEsc(c.status)}</span>${c.status==='admitted' ? '<div style="font-size:11px;color:#7c3aed;">'+(c.ward_bed ? eEsc(c.ward_bed) : (c.awaiting_bed>0 ? 'Awaiting bed' : 'Left ward'))+'</div>' : ''}</td>
         <td style="padding:8px 10px;font-size:12px;">${eEsc(c.treatment_notes||'—')}</td>
         <td style="padding:8px 10px;font-size:12px;">${c.admitted_at?new Date(c.admitted_at).toLocaleString():'—'}</td>
         <td style="padding:8px 10px;font-size:12px;">${c.discharged_at?new Date(c.discharged_at).toLocaleString():'—'}</td>
+        <td style="padding:8px 10px;text-align:center;">${c.patient_id ? `<button onclick="emViewFile(${c.id})" style="padding:5px 12px;background:var(--primary-color);color:white;border:none;border-radius:4px;font-size:11px;cursor:pointer;"><i class="fas fa-folder-open"></i> View</button>` : '—'}</td>
       </tr>`).join('');
-    } else tbody.innerHTML='<tr><td colspan="9" style="padding:30px;text-align:center;color:var(--gray-400);"><?php echo $isAdmitted ? 'No admitted cases.' : 'No closed cases.'; ?></td></tr>';
+      window._emDisch = Object.fromEntries(j.data.map(c => [c.id, c]));
+    } else tbody.innerHTML='<tr><td colspan="10" style="padding:30px;text-align:center;color:var(--gray-400);"><?php echo $isAdmitted ? 'No admitted cases.' : 'No closed cases.'; ?></td></tr>';
   } catch(e){}
 }
 emDischLoad();
+// View: the closed case's whole record, read only (ER case + treatments, and the visit's vitals, consultation, prescriptions, medication given, lab, nurse records)
+async function emViewFile(id){
+  const c = (window._emDisch || {})[id]; if(!c) return;
+  const api = (typeof _apiBase !== 'undefined' ? _apiBase : 'api.php');
+  const get = async u => { try{ const j = await (await fetch(api + u)).json(); return j.success ? j.data : null; }catch(e){ return null; } };
+  const dt = t => t ? new Date(String(t).replace(' ','T')).toLocaleString() : '—';
+  const sec = (icon, color, title, body) => body ? `<div style="margin-bottom:16px;"><h4 style="font-size:13px;font-weight:700;color:var(--gray-700);margin-bottom:8px;border-bottom:1px solid var(--gray-200);padding-bottom:6px;"><i class="fas ${icon}" style="color:${color};"></i> ${title}</h4>${body}</div>` : '';
+  const box = h => `<div style="background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;padding:10px 14px;font-size:12px;">${h}</div>`;
+  const row = (k, v) => v ? `<div style="padding:4px 0;border-bottom:1px solid var(--gray-100);"><strong style="color:var(--gray-600);">${k}:</strong> ${eEsc(v)}</div>` : '';
+  const tbl = (head, rows) => rows.length ? `<table style="width:100%;border-collapse:collapse;font-size:12px;"><thead><tr style="background:var(--gray-50);">${head.map(h => `<th style="text-align:left;padding:5px 6px;border-bottom:1px solid var(--gray-200);">${h}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr>${r.map(x => `<td style="padding:5px 6px;border-bottom:1px solid var(--gray-100);">${eEsc(x == null ? '' : x)}</td>`).join('')}</tr>`).join('')}</tbody></table>` : '';
+
+  let m = document.getElementById('em-file-modal'); if(m) m.remove();
+  m = document.createElement('div'); m.id = 'em-file-modal';
+  m.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:9999;display:flex;align-items:flex-start;justify-content:center;padding:30px 12px;overflow:auto;';
+  m.onclick = e => { if(e.target === m) m.remove(); };
+  m.innerHTML = `<div style="background:white;border-radius:12px;max-width:900px;width:100%;padding:24px;box-shadow:0 20px 50px rgba(0,0,0,.3);">
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:14px;">
+      <div><h3 style="font-size:18px;font-weight:700;"><i class="fas fa-folder-open" style="color:var(--primary-color);"></i> ${eEsc(c.patient_name || 'Patient')}</h3>
+        <div style="font-size:12px;color:var(--gray-500);">${eEsc(c.patient_no || '')}${c.visit_no ? ' · Visit ' + eEsc(c.visit_no) : ''} · <span style="color:#b91c1c;font-weight:600;">Closed — view only</span></div></div>
+      <div style="display:flex;gap:8px;"><button onclick="emPrintFile()" style="padding:6px 12px;background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;font-size:12px;cursor:pointer;"><i class="fas fa-print"></i> Print</button>
+      <button onclick="document.getElementById('em-file-modal').remove()" style="border:none;background:none;font-size:24px;cursor:pointer;line-height:1;">&times;</button></div>
+    </div>
+    <div id="em-file-body"><p style="text-align:center;color:var(--gray-400);padding:30px;"><i class="fas fa-spinner fa-spin"></i> Loading record...</p></div></div>`;
+  document.body.appendChild(m);
+
+  const vid = c.visit_id ? +c.visit_id : 0, pid = +c.patient_id;
+  const [treat, vitals, cons, rx, labs, meds, links] = await Promise.all([
+    get('?endpoint=consultation/consult&action=emergency&sub_action=treatments&case_id=' + id),
+    vid ? get('?endpoint=settings/vital-signs&action=records&visit_id=' + vid) : null,
+    vid ? get('?endpoint=consultation/consult&action=consultation&visit_id=' + vid) : null,
+    vid ? get('?endpoint=pharmacy/prescriptions&visit_id=' + vid) : null,
+    vid ? get('?endpoint=consultation/consult&action=lab_orders&visit_id=' + vid) : null,
+    get('?endpoint=consultation/consult&action=patient_meds&patient_id=' + pid),
+    get('?endpoint=consultation/consult&action=patient_nurse_links&patient_id=' + pid)
+  ]);
+  let h = '';
+  h += sec('fa-ambulance', '#dc2626', 'Emergency case', box(
+    row('Triage', (c.triage_level || '').toUpperCase()) + row('Chief complaint', c.chief_complaint) + row('Arrival', c.arrival_mode) + row('Consciousness', c.consciousness)
+    + row('Vitals at arrival', ['BP ' + (c.vitals_bp || '—'), 'Pulse ' + (c.vitals_pulse || '—'), 'T ' + (c.vitals_temp || '—'), 'SpO2 ' + (c.vitals_spo2 || '—'), 'RR ' + (c.vitals_rr || '—')].join(' · '))
+    + row('Care team', c.team) + row('Outcome', c.status) + row('Plan / next', c.treatment_notes) + row('Arrived', dt(c.admitted_at || c.created_at)) + row('Closed', dt(c.discharged_at))));
+  if(treat && treat.length) h += sec('fa-notes-medical', '#16a34a', 'Emergency treatments', tbl(['When','Type','Record','Dosage','Qty','By','Notes'],
+    treat.map(t => [dt(t.administered_at), t.treatment_type, t.description, t.dosage || '', t.quantity || '', t.by_name || '', t.notes || ''])));
+  if(vitals && vitals.length) h += sec('fa-heartbeat', '#dc2626', 'Vital signs', `<div style="display:flex;flex-wrap:wrap;gap:8px;">${vitals.map(v => `<div style="background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;padding:6px 10px;"><div style="font-size:11px;color:var(--gray-500);">${eEsc(v.sign_name || 'Vital')}</div><div style="font-weight:700;">${eEsc(v.value || '—')} ${eEsc(v.unit || '')}</div></div>`).join('')}</div>`);
+  (cons || []).forEach(x => {
+    h += sec('fa-stethoscope', 'var(--primary-color)', 'Consultation' + (x.department_name ? ' — ' + eEsc(x.department_name) : ''), box(
+      row('Chief complaints', x.chief_complaint) + row('Past medical history', x.history) + row('Antecedents', x.antecedents) + row("Complement d'anamnèse", x.complement_anamnese)
+      + row('Physical examination', x.examination) + row('Echographic', x.echographic) + row('Differential diagnosis', x.differential_diagnosis) + row('Final diagnosis', x.diagnosis) + row('Management and follow up', x.treatment_plan)
+      + row('Medication note', x.prescription_note) + row('Notes', x.notes) + row('Doctor', x.doctor_name || x.completed_name)));
+  });
+  const rxl = (rx && (rx.prescriptions || rx)) || [];
+  if(rxl.length) h += sec('fa-prescription', '#16a34a', 'Prescriptions', tbl(['Rx','Medication','Dose','Frequency','Duration','Qty','Status'],
+    rxl.flatMap(p => (p.items || []).map(it => [p.prescription_no || p.id, it.medication_name || it.item_name || '', it.dosage || '', it.frequency || '', it.duration || '', it.quantity || '', it.status || p.status || '']))));
+  const ml = ((meds && meds.given) || []).filter(x => !vid || +x.visit_id === vid);
+  if(ml.length) h += sec('fa-pills', '#0d9488', 'Medication given', tbl(['When','Medication','Dosage','Qty','Given by'], ml.map(x => [dt(x.given_at), x.medication, x.dosage || '', x.quantity || '', x.given_by || ''])));
+  if(labs && labs.length) h += sec('fa-flask', '#2563eb', 'Lab tests', tbl(['Test','Status','Ordered'], labs.map(l => [l.test_name || l.description || 'Lab test', l.status || 'pending', dt(l.ordered_at || l.created_at)])));
+  const nl = (links || []).filter(x => !c.visit_no || x.visit_no === c.visit_no);
+  if(nl.length) h += sec('fa-user-nurse', '#b45309', 'Nurse records', tbl(['When','Type','Record','Nurse','Doctor'], nl.map(x => [dt(x.created_at), x.kind, x.summary, x.nurse_name || '', x.doctor_name || ''])));
+  document.getElementById('em-file-body').innerHTML = h || '<p style="color:var(--gray-400);text-align:center;">No records.</p>';
+}
+function emPrintFile(){
+  const b = document.getElementById('em-file-modal'); if(!b) return;
+  const w = window.open('', '_blank'); if(!w) return alert('Allow pop-ups to print.');
+  w.document.write('<html><head><title>Patient record</title><style>body{font-family:system-ui,Segoe UI,sans-serif;font-size:12px;padding:20px}button{display:none}table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #ddd;padding:4px 6px;text-align:left}</style></head><body>' + (window.letterhead ? window.letterhead() : '') + b.firstElementChild.innerHTML + '</body></html>');
+  w.document.close(); w.onload = () => w.print();
+}
 </script>
 <?php endif; ?>
 

@@ -93,7 +93,7 @@
     try {
       const v = (await get(api('patients/visits&id=' + cur.id))).data || {};
       if ((v.company_id || v.insurance_id) && (v.payment_type === 'insurance' || v.payment_type === 'mixed') && (parseFloat(v.copayment_percentage) || 100) < 100) ins = {id: v.company_id || v.insurance_id, copay: parseFloat(v.copayment_percentage) || 100};
-      const j = await get(api('patients/billing&action=services&category=lab&visit_id=' + cur.id + (ins.id ? '&insurance_id=' + ins.id : '')));
+      const j = await get(api('patients/billing&action=services&priced=1&category=lab&visit_id=' + cur.id + (ins.id ? '&insurance_id=' + ins.id : '')));
       services = j.success ? (j.data || []) : [];
     } catch (e) {}
     loRenderTests();

@@ -91,11 +91,13 @@ function am_post(PDO $pdo, array $o): int {
     $pdo->prepare("UPDATE journal_entries SET reference = ? WHERE id = ?")->execute([sprintf('AST-%s-%05d', date('Ymd', strtotime($date)), $id), $id]);
     return $id;
 }
-// Ledger account of the store a delivery sits in (Inventory sub-accounts are the store ids); Clinic store when it has none
+// Ledger account of the store a delivery sits in (Inventory sub-accounts are the store ids); the Main Store's account when it has none
 function am_store_acct(PDO $pdo, int $storeId): int {
     $q = $pdo->prepare("SELECT id FROM chart_of_accounts WHERE id = ? AND parent_id = 9");
     $q->execute([$storeId]);
-    return (int)($q->fetchColumn() ?: fin_acct($pdo, '1132'));
+    if ($id = (int)$q->fetchColumn()) return $id;
+    $m = (int)$pdo->query("SELECT c.id FROM stores s JOIN chart_of_accounts c ON c.id = s.id AND c.parent_id = 9 WHERE UPPER(s.code) = 'MAIN' LIMIT 1")->fetchColumn();
+    return $m ?: fin_acct($pdo, '1132');
 }
 // Entries posted for a source record: [id, reference_type, description]
 function am_entries(PDO $pdo, array $types, string $refId): array {

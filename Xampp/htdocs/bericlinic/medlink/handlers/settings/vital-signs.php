@@ -42,6 +42,8 @@ if ($method === 'GET') {
         $params = [];
         if ($visitId) { $where[] = "vr.visit_id = ?"; $params[] = $visitId; }
         if ($patientId) { $where[] = "vr.patient_id = ?"; $params[] = $patientId; }
+        require_once __DIR__ . '/../../includes/dept_scope.php';
+        $where[] = ds_sql($pdo, 'vr.visit_id', (int)$visitId);
         $ws = implode(' AND ', $where);
         
         $stmt = $pdo->prepare("
@@ -83,26 +85,34 @@ if ($method === 'POST') {
         if (empty($readings)) error('At least one vital sign reading is required', 422);
         
         $recordedBy = $_SESSION['user_id'] ?? null;
-        
-        // Delete existing records for this visit (overwrite)
-        $pdo->prepare("DELETE FROM vital_signs_records WHERE visit_id = ?")->execute([$visitId]);
-        
-        // Insert new readings
+        // Each reading belongs to who recorded it: new signs are added, the caller's own readings are updated,
+        // readings recorded by someone else are never overwritten. Nothing changes once the visit is closed.
+        require_once __DIR__ . '/../../includes/clinical_guard.php';
+        cg_boot($pdo);
+        cg_require_open($pdo, (int)$visitId, 'record vital signs on it');
+        $have = $pdo->prepare("SELECT id, value, recorded_by FROM vital_signs_records WHERE visit_id = ? AND vital_sign_id = ? ORDER BY id DESC LIMIT 1");
         $stmt = $pdo->prepare("
             INSERT INTO vital_signs_records (visit_id, patient_id, vital_sign_id, value, recorded_by)
             VALUES (?, ?, ?, ?, ?)
         ");
-        
+
         $count = 0;
+        $pdo->beginTransaction();
         foreach ($readings as $reading) {
             $signId = (int)($reading['vital_sign_id'] ?? 0);
             $value = trim($reading['value'] ?? '');
-            if ($signId > 0 && $value !== '') {
-                $stmt->execute([$visitId, $patientId, $signId, $value, $recordedBy]);
-                $count++;
-            }
+            if ($signId <= 0 || $value === '') continue;
+            $have->execute([$visitId, $signId]);
+            $old = $have->fetch();
+            if (!$old) { $stmt->execute([$visitId, $patientId, $signId, $value, $recordedBy]); $count++; continue; }
+            if (trim((string)$old['value']) === $value) continue;
+            $g = cg_guard($pdo, 'vital', (int)$old['id']); // someone else's reading: refused with their name
+            $pdo->prepare("UPDATE vital_signs_records SET value = ? WHERE id = ?")->execute([$value, (int)$old['id']]);
+            cg_done($pdo, $g, 'vital', (int)$old['id'], ['value' => $old['value']], ['value' => $value]);
+            $count++;
         }
-        
+        $pdo->commit();
+
         success(['recorded' => $count], "Vital signs recorded successfully ($count readings)");
     }
 

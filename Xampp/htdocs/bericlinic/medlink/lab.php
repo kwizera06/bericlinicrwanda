@@ -1,9 +1,55 @@
 <?php
 // public/lab.php
 require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/includes/lab_rules.php';
+// WIDAL: two answers, TO and TH (titres such as 1/80). Replaces only the empty placeholder parameter (named WIDAL, unit 00, range 0-0);
+// parameters set by hand in Test Settings are left alone.
+try {
+    $wq = $pdo->query("SELECT s.id, COUNT(p.id) AS n, MAX(p.test_name) AS nm, MAX(COALESCE(p.normal_max, 0)) AS mx FROM service_catalog s LEFT JOIN lab_test_parameters p ON p.service_id = s.id
+        WHERE UPPER(TRIM(s.procedure_name)) = 'WIDAL' GROUP BY s.id");
+    foreach ($wq->fetchAll(PDO::FETCH_ASSOC) as $w) {
+        if (!((int)$w['n'] === 0 || ((int)$w['n'] === 1 && strtoupper(trim((string)$w['nm'])) === 'WIDAL' && (float)$w['mx'] == 0))) continue;
+        $pdo->prepare("DELETE FROM lab_test_parameters WHERE service_id = ?")->execute([$w['id']]);
+        $ins = $pdo->prepare("INSERT INTO lab_test_parameters (service_id, test_name, param_type, unit, normal_min, normal_max, options, normal_value, sort_order) VALUES (?, ?, 'numeric_text', '', NULL, NULL, NULL, '< 1/80', ?)");
+        $ins->execute([$w['id'], 'TO', 1]);
+        $ins->execute([$w['id'], 'TH', 2]);
+    }
+} catch (Throwable $e) { error_log('widal params: ' . $e->getMessage()); }
+// Normal range / unit for every exam on the Test Requests lines (once; marker lab_ranges_v1). Only fills what is EMPTY:
+// values typed in Test Settings are never changed, and every value here can be edited there.
+try {
+    if (!$pdo->query("SELECT 1 FROM hospital_settings WHERE setting_key = 'lab_ranges_v1' LIMIT 1")->fetchColumn()) {
+        // expected answer of the word results, by parameter name
+        $expected = [
+            'GRAM STAIN' => 'No organisms seen', 'stool direct exam' => 'No parasites seen', 'ECBU' => 'Nothing abnormal',
+            'VAGINAL SUAB(FV)' => 'Normal flora', 'URETHRAL SUAB ( FU)' => 'Normal flora', 'STAINING' => 'Normal flora',
+            'RHEUMATOID FACTOR (RF)' => 'Negative', 'H.PYLOR IN STOOL' => 'Negative', 'H.PYLOR IN BLOOD' => 'Negative',
+            'RUBELLA' => 'Negative', 'TOXO' => 'Negative', 'AGHBS ( HBV)' => 'Negative', 'GLUCOSIRIA' => 'Negative',
+            'ALBUMINURIA/ PROTEINURIA' => 'Negative', 'Blood Smears' => 'Negative', 'Rapid Diagnostic Tests for Malaria' => 'Negative',
+            'Stools Samples TOTAL' => 'RAS',
+        ];
+        $u = $pdo->prepare("UPDATE lab_test_parameters SET normal_value = ? WHERE test_name = ? AND COALESCE(normal_value, '') = ''");
+        foreach ($expected as $param => $val) $u->execute([$val, $param]);
+        $pdo->exec("UPDATE lab_test_parameters SET normal_value = '< 200', unit = 'IU/mL' WHERE test_name = 'ASLO' AND COALESCE(normal_value, '') = '' AND COALESCE(unit, '') = ''");
+        $pdo->exec("UPDATE lab_test_parameters p JOIN service_catalog s ON s.id = p.service_id SET p.unit = 'titre' WHERE UPPER(TRIM(s.procedure_name)) = 'WIDAL' AND COALESCE(p.unit, '') = ''");
+        // exams that are ordered but had nothing set up: one line each (only if the exam still has no parameter)
+        $new = [
+            ['GLUCOSE GEN 3', 'Glucose', 'numeric', 'mg/dl', 70, 110, null],
+            ['AMYLASE-SERUM/URINE', 'Amylase', 'numeric', 'U/L', 28, 100, null],
+            ['CRÉATININE', 'CREATININE', 'numeric', 'mg/dl', 0.6, 1.4, null],
+            ['Urine glucose concentration', 'Urine glucose', 'pos_neg', '', null, null, 'Negative'],
+        ];
+        $ins = $pdo->prepare("INSERT INTO lab_test_parameters (service_id, test_name, param_type, unit, normal_min, normal_max, options, normal_value, sort_order)
+            SELECT s.id, ?, ?, ?, ?, ?, ?, ?, 1 FROM service_catalog s WHERE s.procedure_name = ? AND NOT EXISTS (SELECT 1 FROM lab_test_parameters p WHERE p.service_id = s.id)");
+        foreach ($new as [$svc, $name, $type, $unit, $min, $max, $nv]) $ins->execute([$name, $type, $unit, $min, $max, $type === 'pos_neg' ? 'Negative,Positive' : null, $nv, $svc]);
+        $pdo->exec("INSERT IGNORE INTO hospital_settings (setting_key, setting_value) VALUES ('lab_ranges_v1', '1')");
+    }
+} catch (Throwable $e) { error_log('lab ranges: ' . $e->getMessage()); }
 
 // Get sub-module parameter and action
 $subModule = isset($_GET['sub']) ? $_GET['sub'] : 'test-requests';
+// Sample Collection and Results Entry are done from Test Requests now (patient dropdown): their old links open Test Requests
+if (in_array($subModule, ['sample-collection', 'results'], true)) $subModule = 'test-requests';
 $action = isset($_GET['action']) ? $_GET['action'] : 'list';
 
 // Page title mapping
@@ -103,12 +149,7 @@ $currentTitle = isset($subModuleTitles[$subModule]) ? $subModuleTitles[$subModul
 <!-- Laboratory Sub-Module Navigation Tabs -->
 <div style="display: flex; gap: 6px; margin-bottom: 22px; background: white; padding: 6px; border-radius: 10px; box-shadow: var(--shadow); overflow-x: auto; width: fit-content; max-width: 100%; flex-wrap: wrap;">
     <button onclick="location.href='lab.php?module=lab&sub=test-requests'" style="padding: 8px 16px; border: none; border-radius: 8px; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; <?php echo $subModule=='test-requests'?'background:var(--primary-color);color:white;font-weight:600;':'background:transparent;color:var(--gray-600);';?>"><i class="fas fa-list"></i> Test Requests</button>
-    <button onclick="location.href='lab.php?module=lab&sub=sample-collection'" style="padding: 8px 16px; border: none; border-radius: 8px; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; <?php echo $subModule=='sample-collection'?'background:var(--primary-color);color:white;font-weight:600;':'background:transparent;color:var(--gray-600);';?>"><i class="fas fa-vial"></i> Sample Collection</button>
-    <button onclick="location.href='lab.php?module=lab&sub=results'" style="padding: 8px 16px; border: none; border-radius: 8px; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; <?php echo $subModule=='results'?'background:var(--primary-color);color:white;font-weight:600;':'background:transparent;color:var(--gray-600);';?>"><i class="fas fa-poll"></i> Results Entry</button>
-    <button onclick="location.href='lab.php?module=lab&sub=consumption'" style="padding: 8px 18px; border: none; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; <?php echo in_array($subModule,['consumption','item-consumption'])?'background:#059669;color:white;':'background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;';?>"><i class="fas fa-boxes-stacked"></i> Confirm Item Consumption</button>
-    <button onclick="location.href='lab.php?module=lab&sub=pathology'" style="padding: 8px 16px; border: none; border-radius: 8px; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; <?php echo $subModule=='pathology'?'background:var(--primary-color);color:white;font-weight:600;':'background:transparent;color:var(--gray-600);';?>"><i class="fas fa-microscope"></i> Pathology</button>
-    <button onclick="location.href='lab.php?module=lab&sub=microbiology'" style="padding: 8px 16px; border: none; border-radius: 8px; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; <?php echo $subModule=='microbiology'?'background:var(--primary-color);color:white;font-weight:600;':'background:transparent;color:var(--gray-600);';?>"><i class="fas fa-bacterium"></i> Microbiology</button>
-    <button onclick="location.href='lab.php?module=lab&sub=blood-bank'" style="padding: 8px 16px; border: none; border-radius: 8px; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; <?php echo $subModule=='blood-bank'?'background:var(--primary-color);color:white;font-weight:600;':'background:transparent;color:var(--gray-600);';?>"><i class="fas fa-tint"></i> Blood Bank</button>
+    <!-- Sample Collection and Results Entry: done from the Test Requests patient dropdown (tabs hidden) -->
     <button onclick="location.href='lab.php?module=lab&sub=statistics'" style="padding: 8px 16px; border: none; border-radius: 8px; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; <?php echo $subModule=='statistics'?'background:var(--primary-color);color:white;font-weight:600;':'background:transparent;color:var(--gray-600);';?>"><i class="fas fa-chart-bar"></i> Statistics</button>
     <button onclick="location.href='lab.php?module=lab&sub=test-settings'" style="padding: 8px 16px; border: none; border-radius: 8px; font-size: 13px; font-weight: 500; cursor: pointer; white-space: nowrap; <?php echo $subModule=='test-settings'?'background:var(--primary-color);color:white;font-weight:600;':'background:transparent;color:var(--gray-600);';?>"><i class="fas fa-cogs"></i> Settings</button>
 </div>
@@ -150,7 +191,7 @@ function labParseResult(result){
 
 // Saved result → HTML: table with Low/High flags for structured results, plain text otherwise
 function labResultHtml(result){
-  const rows = labParseResult(result);
+  const rows = (labParseResult(result) || null) && labParseResult(result).filter(r => r.test_name !== 'Overall result');   // the old "Overall result" line is no longer shown
   if(!rows) return `<div style="font-size:12px;white-space:pre-wrap;font-family:monospace;color:var(--gray-800);">${labEsc(result||'')}</div>`;
   return `<table style="width:100%;border-collapse:collapse;font-size:12px;">
     <thead><tr style="border-bottom:1px solid var(--gray-200);">
@@ -229,30 +270,38 @@ function labCollectParams(orderId){
   }));
 }
 
+// Parameters of a test by its name, asked once per page (several patients often have the same test)
+const labParamCache = {};
+// Exams with only free-text findings (swabs, gram stain, stool direct, ...) also get a Positive / Negative choice, so statistics can count them
+const LAB_OVERALL = <?php echo json_encode(LAB_OVERALL); ?>, LAB_POSNEG = new RegExp(<?php echo json_encode(LAB_POSNEG_EXAMS); ?>, 'i');
+// No separate "Overall result" line any more: an exam has only the parameters set in Test Settings (one free line when none)
+function labWithOverall(testName, params){ return (params || []).filter(p => p.test_name !== LAB_OVERALL); }
+function labParamsFor(testName){
+  const k = String(testName).toLowerCase();
+  return labParamCache[k] = labParamCache[k] || (async()=>{
+    const j = await (await fetch(labBasePath+'/api.php?endpoint=service-catalog&search='+encodeURIComponent(testName))).json();
+    if(!j.success||!j.data||!j.data.length) return labWithOverall(testName, []);
+    const match = j.data.find(s=>(s.procedure_name||'').toLowerCase()===k) || j.data[0];
+    const pj = await (await fetch(labBasePath+'/api.php?endpoint=patients/billing&action=lab_params&service_id='+match.id)).json();
+    return labWithOverall(testName, pj.success&&pj.data ? pj.data : []);
+  })().catch(e=>{ delete labParamCache[k]; throw e; });
+}
+// What "Collect Sample" writes in the result field is not a result: never offered as one
+const labRealResult = r => /^\s*Sample collected\b/i.test(r||'') ? '' : (r||'');
+
 // Load parameters for a specific test order and replace textarea with param fields (values from a saved draft are kept)
 async function labLoadParamsForOrder(orderId, testName, savedResult){
-  // Find the service_id by matching description to service_catalog
   try{
-    const r=await fetch(labBasePath+'/api.php?endpoint=service-catalog&search='+encodeURIComponent(testName));
-    const j=await r.json();
-    if(!j.success||!j.data||!j.data.length) return; // No match, keep textarea
-
-    // Find exact match
-    const match = j.data.find(s=>(s.procedure_name||'').toLowerCase()===testName.toLowerCase()) || j.data[0];
-    if(!match) return;
-
-    // Load parameters for this service
-    const pr=await fetch(labBasePath+'/api.php?endpoint=patients/billing&action=lab_params&service_id='+match.id);
-    const pj=await pr.json();
-    if(!pj.success||!pj.data||!pj.data.length) return; // No parameters, keep textarea
-
-    const params=pj.data;
+    const params=await labParamsFor(testName);
+    if(!params.length) return; // No parameters, keep textarea
     const area=document.getElementById('lab-result-area-'+orderId);
     if(!area) return;
     const textarea=document.getElementById('lab-result-'+orderId);
     const saved={};
-    const savedRows = labParseResult(savedResult ?? (textarea ? textarea.value : '')) || [];
+    const savedRaw = savedResult ?? (textarea ? textarea.value : '');
+    const savedRows = labParseResult(savedRaw) || [];
     savedRows.forEach(x=>{ if(x.param_type !== 'note') saved[x.test_name]=x.value; });
+    if(!savedRows.length) saved['Findings'] = labRealResult(savedRaw).trim().replace(/\s*\n\s*/g, '; ');   // saved as plain text before the exam had fields
     const savedNote = (savedRows.find(x=>x.param_type === 'note') || {}).value || '';
 
     // Replace textarea with parameter input fields
@@ -431,8 +480,9 @@ TEST REQUESTS
       <span style="font-size:12px;color:var(--gray-400);">to</span>
       <input type="date" id="lab-date-to" onchange="labLoadPatients()" style="padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;" title="To date">
       <select onchange="labSetDatePreset(this.value);this.value='';" style="padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;" title="Date presets"><option value="">Quick range</option><option value="today">Today</option><option value="yesterday">Yesterday</option><option value="week">Last 7 days</option><option value="month">This month</option><option value="all">All dates</option></select>
-      <input type="text" id="lab-patient-search" placeholder="Search patient..." oninput="labFilterPatients()" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;width:200px;">
+      <input type="text" id="lab-patient-search" placeholder="Search patient (all dates)..." oninput="clearTimeout(window._labQT);window._labQT=setTimeout(labLoadPatients,400)" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;width:200px;">
       <button onclick="labLoadPatients()" style="padding:8px 14px;background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;cursor:pointer;font-size:12px;" title="Refresh"><i class="fas fa-sync-alt"></i></button>
+      <button onclick="labBulkOpen()" style="padding:8px 14px;background:var(--primary-color);color:white;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600;"><i class="fas fa-tasks"></i> Enter several results</button>
       <button onclick="labExportPatientsList()" style="padding:8px 14px;background:#16a34a;color:white;border:none;border-radius:6px;cursor:pointer;font-size:12px;" title="Export to Excel"><i class="fas fa-file-excel"></i> Excel</button>
     </div>
   </div>
@@ -444,19 +494,34 @@ TEST REQUESTS
         <th style="padding:12px 16px;text-align:left;font-weight:600;">Patient No.</th>
         <th style="padding:12px 16px;text-align:left;font-weight:600;">Age / Gender</th>
         <th style="padding:12px 16px;text-align:left;font-weight:600;">Insurance</th>
+        <th style="padding:12px 16px;text-align:left;font-weight:600;">Requested by</th>
+        <th style="padding:12px 16px;text-align:left;font-weight:600;">Requested at</th>
         <th style="padding:12px 16px;text-align:center;font-weight:600;">Pending</th>
         <th style="padding:12px 16px;text-align:center;font-weight:600;">Completed</th>
         <th style="padding:12px 16px;text-align:center;font-weight:600;">Total</th>
-        <th style="padding:12px 16px;text-align:center;font-weight:600;">Action</th>
       </tr></thead>
       <tbody id="lab-patient-tbody">
-        <tr><td colspan="9" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-spinner fa-spin" style="font-size:20px;"></i></td></tr>
+        <tr><td colspan="10" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-spinner fa-spin" style="font-size:20px;"></i></td></tr>
       </tbody>
     </table>
   </div>
   <div id="lab-pagination" style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-top:1px solid var(--gray-200);">
     <span id="lab-page-info" style="font-size:12px;color:var(--gray-500);"></span>
     <div id="lab-page-btns" style="display:flex;gap:4px;"></div>
+  </div>
+</div>
+
+<!-- Full Page: results of several patients, submitted together -->
+<div id="lab-bulk-view" style="display:none;">
+  <div style="margin-bottom:16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+    <button onclick="labBulkClose()" style="padding:8px 16px;background:var(--gray-100);color:var(--gray-700);border:1px solid var(--gray-200);border-radius:8px;cursor:pointer;font-size:13px;font-weight:500;"><i class="fas fa-arrow-left"></i> Back to Patient List</button>
+    <h3 style="font-size:16px;font-weight:600;">Enter several results</h3>
+    <select id="lab-bulk-test" onchange="labBulkFilter()" title="Show one test only" style="margin-left:auto;padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;background:white;max-width:280px;"></select>
+  </div>
+  <div id="lab-bulk-body"></div>
+  <div style="position:sticky;bottom:0;z-index:20;background:white;border:1px solid var(--gray-200);border-radius:var(--radius);box-shadow:var(--shadow);padding:12px 16px;display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+    <label style="font-size:13px;font-weight:600;cursor:pointer;"><input type="checkbox" id="lab-bulk-all" onchange="labBulkAll(this.checked)"> Select all filled in</label>
+    <button id="lab-bulk-btn" onclick="labBulkSubmit()" disabled style="margin-left:auto;padding:9px 18px;background:#16a34a;color:white;border:none;border-radius:6px;font-size:13px;font-weight:600;cursor:pointer;opacity:.5;">Submit selected (0)</button>
   </div>
 </div>
 
@@ -500,10 +565,15 @@ async function labLoadPatients(){
     const from = document.getElementById('lab-date-from').value;
     const to   = document.getElementById('lab-date-to').value;
     let url = labAPI+'&type=all';
-    if(from) url += '&date_from='+encodeURIComponent(from);
-    if(to)   url += '&date_to='+encodeURIComponent(to);
+    const lq = (document.getElementById('lab-patient-search')?.value||'').trim();
+    if(lq) url += '&search='+encodeURIComponent(lq); // a search looks through every date
+    else {
+      if(from) url += '&date_from='+encodeURIComponent(from);
+      if(to)   url += '&date_to='+encodeURIComponent(to);
+    }
     const r = await fetch(url);
     const j = await r.json();
+    if(lq !== (document.getElementById('lab-patient-search')?.value||'').trim()) return; // typed on meanwhile: a newer load follows
     if(j.success && j.data){
       const visits = {};
       j.data.forEach(o => {
@@ -512,6 +582,12 @@ async function labLoadPatients(){
           visits[key] = { visit_id:o.visit_id, patient_id:o.patient_id, patient_name:o.patient_name, patient_no:o.patient_no, gender:o.gender, date_of_birth:o.date_of_birth, insurance_company:o.insurance_company, visit_status:o.visit_status||'open', visit_date:o.visit_date||'', orders:[], pending:0, completed:0 };
         }
         visits[key].orders.push(o);
+        // Who requested (each name once, in order) and when (the latest request of the visit)
+        const by=(o.ordered_by_name||'').trim();
+        if(by){ visits[key].requesters=visits[key].requesters||[]; if(!visits[key].requesters.includes(by)) visits[key].requesters.push(by); }
+        if(o.ordered_at && (!visits[key].latest_order_date || String(o.ordered_at)>String(visits[key].latest_order_date))) visits[key].latest_order_date=o.ordered_at;
+        // earliest test of the visit still waiting: gives the "1st, 2nd…" order of service
+        if(o.status!=='completed' && o.status!=='cancelled' && o.ordered_at && (!visits[key].first_wait || String(o.ordered_at)<String(visits[key].first_wait))) visits[key].first_wait=o.ordered_at;
         // Visit badge: the least-paid lab bill (never blocks the test)
         const rank={unpaid:4,partial:3,approved:2,covered:1,paid:1};
         if((rank[o.pay_status]||0) > (rank[visits[key].pay_status]||0)) visits[key].pay_status=o.pay_status;
@@ -519,25 +595,296 @@ async function labLoadPatients(){
         else visits[key].completed++;
       });
       labPatients = Object.values(visits);
-      labPatients.sort((a, b) => {
-        if(a.pending > 0 && b.pending === 0) return -1;
-        if(a.pending === 0 && b.pending > 0) return 1;
-        return b.pending - a.pending;
-      });
+      labExLoadParams();   // parameters of all exams fetched now, so a patient opens at once
+      // Newest request first; the badge tells who has waited longest (1st = requested earliest, still waiting)
+      labPatients.sort((a, b) => String(b.latest_order_date||'').localeCompare(String(a.latest_order_date||'')));
+      labPatients.filter(v => v.first_wait).sort((a, b) => String(a.first_wait).localeCompare(String(b.first_wait))).forEach((v, i) => { v.turn = i + 1; });
       // Apply search filter only (dates already filtered by API)
       labFilterPatients();
     }
   }catch(e){
-    document.getElementById('lab-patient-tbody').innerHTML='<tr><td colspan="9" style="padding:30px;text-align:center;color:#dc2626;">Error loading</td></tr>';
+    document.getElementById('lab-patient-tbody').innerHTML='<tr><td colspan="10" style="padding:30px;text-align:center;color:#dc2626;">Error loading</td></tr>';
   }
 }
 
-function labRenderPatients(list){
+// Small "1st, 2nd…" badge: order of service (the test requested earliest and still waiting = 1st)
+function labOrdinal(n){ const s=['th','st','nd','rd'], m=n%100; return n+(s[(m-20)%10]||s[m]||s[0]); }
+function labTurnBadge(n){ return `<span title="Order of service: ${labOrdinal(n)} to be served (requested earliest come first)" style="display:inline-block;min-width:30px;margin-right:6px;padding:1px 6px;border-radius:10px;font-size:11px;font-weight:700;text-align:center;background:${n===1?'#dc2626':n<=3?'#ea580c':'#1d4ed8'};color:#fff;vertical-align:middle;">${labOrdinal(n)}</span>`; }
+// Request time as dd/mm/yyyy hh:mm, with "today" for today's requests
+function labReqTime(t){
+  if(!t) return '<span style="color:var(--gray-400);">—</span>';
+  const d=new Date(String(t).replace(' ','T')); if(isNaN(d)) return esc(String(t));
+  const p=n=>String(n).padStart(2,'0'), hm=p(d.getHours())+':'+p(d.getMinutes()), now=new Date();
+  const today=d.toDateString()===now.toDateString();
+  return '<div style="font-weight:600;">'+hm+'</div><div style="color:var(--gray-500);font-size:11px;">'+(today?'Today':p(d.getDate())+'/'+p(d.getMonth()+1)+'/'+d.getFullYear())+'</div>';
+}
+
+// Patient name = dropdown: the exams requested for this visit, under the row, without opening the patient
+const labExOpen = new Set();
+const labExKey = v => String(v.visit_id || ('p' + v.patient_id));
+async function labToggleExams(key){
+  labExOpen.has(key) ? labExOpen.delete(key) : labExOpen.add(key);
+  labRenderPatients(labGetCurrentFilteredList());   // opens at once (spinners), then the lines get their fields
+}
+// Exam clicked in the dropdown: its result form opens under it (same fields and save rules as the patient page)
+const labExForm = new Set();
+const labExEditable = o => !['completed','cancelled','no_sample'].includes(o.status);   // unpaid: can be typed, not sent
+function labExToggleForm(id){
+  id = +id;
+  if(labExForm.has(id)) labExForm.delete(id);
+  else {
+    labExForm.add(id);
+    // the patient page / several-results page use the same field ids: empty them so only this form holds them
+    ['lab-orders-panel','lab-bulk-body'].forEach(x => { const el = document.getElementById(x); if(el) el.innerHTML = ''; });
+  }
+  labRenderPatients(labGetCurrentFilteredList());
+}
+const labExEdit = new Set();        // completed exams whose edit was approved and opened
+function labExFormRow(o){
+  const wrap = h => `<tr><td colspan="5" style="padding:4px 10px 14px 28px;background:#f8fafc;"><div style="background:white;border:1px solid #bfdbfe;border-left:4px solid var(--primary-color);border-radius:8px;padding:12px 14px;">${h}</div></td></tr>`;
+  const id = o.id, dq = esc(o.description).replace(/'/g,"\\'");
+  const resultForm = (label, val) => `<div id="lab-result-area-${id}"><label style="font-size:11px;font-weight:600;color:var(--gray-600);display:block;margin-bottom:4px;">${label}</label>
+      <textarea id="lab-result-${id}" rows="3" placeholder="Enter result for ${esc(o.description)}..." style="width:100%;box-sizing:border-box;padding:8px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;font-family:monospace;resize:vertical;">${esc(val)}</textarea></div>`;
+  const saveBtn = txt => `<button type="button" id="lab-ex-save-${id}" onclick="labExSave(${id})" style="padding:8px 16px;background:#16a34a;color:white;border:none;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;"><i class="fas fa-check"></i> ${txt}</button>`;
+  const closeBtn = `<button type="button" onclick="labExToggleForm(${id})" style="padding:8px 14px;background:var(--gray-100);color:var(--gray-700);border:1px solid var(--gray-200);border-radius:6px;font-size:12px;cursor:pointer;">Close</button>`;
+  if(o.status === 'completed'){
+    if(labExEdit.has(+id)) return wrap(`<div style="font-size:11px;font-weight:700;color:#92400e;margin-bottom:6px;"><i class="fas fa-pen"></i> EDIT APPROVED: you can change this result one time</div>
+      ${resultForm('Result', o.result)}<div style="display:flex;gap:8px;margin-top:10px;">${saveBtn('Save changes')}${closeBtn}</div>`);
+    return wrap(`<div style="font-size:11px;font-weight:700;color:#065f46;margin-bottom:6px;">RESULT (sent to the doctor)</div>${labResultHtml(o.result)}
+      <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap;">
+        <button type="button" onclick="labExRequestEdit(${id},'${dq}')" style="padding:6px 12px;background:#f59e0b;color:white;border:none;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;"><i class="fas fa-lock"></i> Request edit / Edit</button>
+        <span style="font-size:11px;color:var(--gray-500);">A sent result is locked: an approver must accept the edit first.</span></div>`);
+  }
+  if(o.status === 'cancelled' || o.status === 'no_sample') return wrap(`<div style="font-size:12px;color:var(--gray-500);">This test was ${o.status === 'cancelled' ? 'cancelled' : 'marked as no sample'}: it cannot receive a result.</div>`);
+  // no separate sample collection step: saving the result records the sample as collected
+  return wrap(`<div style="font-size:11px;font-weight:700;color:var(--primary-color);margin-bottom:8px;"><i class="fas fa-flask"></i> ENTER THE RESULT${/^Sample collected/i.test(o.result||'') ? ` <span style="font-weight:500;color:var(--gray-500);text-transform:none;">· ${esc(o.result)}</span>` : ''}</div>
+    <input type="hidden" id="lab-sample-${id}" value="yes">
+    ${resultForm('Test result', labRealResult(o.result))}
+    <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center;">
+      <button type="button" onclick="labExKeep(${id})" style="padding:8px 16px;background:#2563eb;color:white;border:none;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;"><i class="fas fa-save"></i> Keep values</button>${closeBtn}
+      <span style="font-size:11px;color:var(--gray-500);">Sent to the doctor with the other exams (Save &amp; send all).</span></div>`);
+}
+async function labExPost(body){
+  return (await fetch(labBasePath+'/api.php?endpoint=consultation/consult&action=lab_result', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)})).json();
+}
+async function labExRequestEdit(id, name){
+  if(!(await labEditGate(id, name))) return;   // asks for the edit, or says it is waiting; true once approved
+  labExEdit.add(+id); labExForm.add(+id);
+  labRenderPatients(labGetCurrentFilteredList());
+}
+// after each render: the open forms get their test's parameter fields (draft values kept)
+function labExFormsLoad(){
+  labExLoadParams();
+  labPatients.flatMap(v => v.orders).filter(o => labExForm.has(+o.id) && (labExEditable(o) || labExEdit.has(+o.id) && o.status === 'completed'))
+    .forEach(o => labLoadParamsForOrder(o.id, o.description, o.status !== 'completed' && labExFormDraft[o.id] ? labExFormDraft[o.id] : o.result));
+}
+function labExKeep(id){
+  const r = labCollectResult(id);
+  if(!r) return alert('Enter at least one value first.');
+  labExFormDraft[id] = r; if(!(labExOrder(id) || {}).pay_block) labExSel.add(+id); labExPersist();
+  labExForm.delete(+id);
+  labRenderPatients(labGetCurrentFilteredList());
+}
+async function labExSave(id){
+  const sample = document.getElementById('lab-sample-'+id), result = labCollectResult(id);
+  if(sample && sample.value !== 'yes') return alert('Collect the sample first.');
+  if(!result) return alert('Please enter the test result.');
+  const btn = document.getElementById('lab-ex-save-'+id); if(btn){ btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Saving...'; }
+  try{
+    const j = await (await fetch(labBasePath+'/api.php?endpoint=consultation/consult&action=lab_result', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({order_id:id, result, status:'completed', sample_collected:true})})).json();
+    if(!j.success){ alert('Error: '+(j.message||'Not saved')); if(btn){ btn.disabled = false; btn.innerHTML = '<i class="fas fa-check"></i> Save result'; } return; }
+    labExForm.delete(+id); labExEdit.delete(+id);
+    await labLoadPatients();
+    alert('✓ Result saved and sent to the doctor.');
+  }catch(e){ alert('Failed: '+e.message); if(btn){ btn.disabled = false; btn.innerHTML = '<i class="fas fa-check"></i> Save result'; } }
+}
+// One-line exams: every exam is answered on its own line (a box per parameter, with unit and normal range),
+// except Full Blood Count / NFS, which keeps the form that opens under the line (Widal: two lines, TO and TH).
+const LAB_EX_FORM_ONLY = /full\s*blood\s*count|\bnfs\b/i;
+// Nothing goes to the doctor until "Save & send all": what is typed is a draft kept on this computer (survives a reload)
+const LAB_EX_STORE = 'lab_ex_drafts_v1';
+const labExStored = (() => { try { return JSON.parse(localStorage.getItem(LAB_EX_STORE)) || {}; } catch(e){ return {}; } })();
+const labExVals = labExStored.vals || {};        // one-line exams: order id -> {parameter index: value}
+const labExFormDraft = labExStored.forms || {};  // form exams (Full Blood Count): order id -> result kept with "Keep values"
+const labExSel = new Set((labExStored.sel || []).map(Number));   // exams ticked to be sent now (the others wait)
+const labExPersist = () => { try { localStorage.setItem(LAB_EX_STORE, JSON.stringify({vals: labExVals, forms: labExFormDraft, sel: [...labExSel]})); } catch(e){} };
+// Tick / untick an exam to send; typing a value ticks it (it can be unticked to send it later)
+const labExOrder = id => labPatients.flatMap(v => v.orders).find(o => +o.id === +id);
+function labExPick(id, on){ id = +id; if(on && (labExOrder(id) || {}).pay_block){ on = false; alert('This exam is not paid yet: its result can be typed and is kept, but it can only be sent to the doctor after payment.'); } on ? labExSel.add(id) : labExSel.delete(id); const c = document.getElementById('lab-ex-pick-' + id); if(c) c.checked = on; labExPersist(); labExSendInfo(); }
+// Words typed before, per exam + parameter (server: lab_value_memory), offered as suggestions
+let labExMem = {};
+async function labExLoadMemory(){
+  try{
+    const j = await (await fetch(labBasePath + '/api.php?endpoint=lab/lab&action=value_memory')).json();
+    const m = {}; (j.data || []).forEach(r => { const k = r.test_key + '|' + r.param_key; (m[k] = m[k] || []).push(r.value); });
+    labExMem = m;
+  }catch(e){}
+}
+labExLoadMemory();
+function labExSuggest(o, q){
+  const k = labExPk(o) + '|' + String(q.test_name || '').toLowerCase();
+  const base = q.param_type === 'pos_neg' ? ['Negative', 'Positive'] : String(q.options || '').split(',').map(x => x.trim()).filter(Boolean);
+  return [...new Set([...(labExMem[k] || []), ...base])].slice(0, 40);
+}
+const labExParams = {};   // test name (lower case) -> parameters, once loaded
+const labExPk = o => String(o.description || '').toLowerCase();
+const labExIsInline = o => !LAB_EX_FORM_ONLY.test(o.description || '') && (labExPk(o) in labExParams);
+const labExTyped = () => Object.values(labExVals).some(m => Object.values(m).some(v => String(v).trim()));
+function labExSet(id, i, v){ (labExVals[id] = labExVals[id] || {})[i] = v; if(String(v).trim() && !labExSel.has(+id) && !(labExOrder(id) || {}).pay_block) labExPick(id, true); labExPersist(); labExSendInfo(); }
+function labExRowClick(id){
+  const o = labPatients.flatMap(v => v.orders).find(x => +x.id === +id);
+  if(o && labExIsInline(o)) return;   // answered / shown on the line itself (a sent result is changed with its Edit button)
+  labExToggleForm(id);
+}
+const labExList = o => { const p = labExParams[labExPk(o)] || []; return p.length ? p : [{test_name: '', param_type: 'free'}]; };
+// Every line shows a normal range and a unit; '—' when the exam has none (descriptive reports, blood group)
+const labExRef = q => { const t = q.param_type; return t === 'pos_neg' ? (q.normal_value || 'Negative') : t === 'select' || t === 'multi_select' || t === 'text' || t === 'free' ? (q.normal_value || '—') : (q.normal_min != null && q.normal_max != null ? (+q.normal_min) + ' - ' + (+q.normal_max) : (q.normal_value || '—')); };
+const labExUnit = q => q.unit || '—';
+// One exam -> its table rows: one row per parameter (Parameter | Result | Unit | Normal range), exam name / status / save spanning them
+function labExRows(o, stCell, open){
+  const C = 'padding:6px 10px;vertical-align:middle;', css = 'width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid var(--gray-300);border-radius:6px;font-size:12px;background:white;';
+  const inline = labExIsInline(o), loading = !inline && !LAB_EX_FORM_ONLY.test(o.description || '') && !(labExPk(o) in labExParams);
+  const line = inline;   // every exam but Full Blood Count looks the same, sent or not
+  const pick = o.status === 'ordered' || o.status === 'in_progress' ? `<input type="checkbox" id="lab-ex-pick-${o.id}" ${labExSel.has(+o.id) && !o.pay_block ? 'checked' : ''} ${o.pay_block ? 'disabled' : ''} onclick="event.stopPropagation()" onchange="labExPick(${o.id}, this.checked)" title="${o.pay_block ? 'Not paid: can be sent after payment' : 'Tick to send this result now'}" style="width:16px;height:16px;margin-right:8px;vertical-align:middle;cursor:pointer;accent-color:#16a34a;">` : '';
+  const name = `<td rowspan="{R}" style="${C}font-weight:600;color:${line ? 'var(--gray-900)' : 'var(--primary-color)'};">${pick}${line ? '' : `<i class="fas fa-chevron-${open?'up':'right'}" style="font-size:10px;margin-right:6px;"></i>`}${esc(o.description)}</td>`;
+  const editBtn = inline && o.status === 'completed' ? `<button type="button" onclick="event.stopPropagation();labExToggleForm(${o.id})" title="Change this result (needs approval)" style="margin-left:6px;padding:2px 7px;border:1px solid var(--gray-300);background:white;border-radius:5px;font-size:10px;color:var(--gray-600);cursor:pointer;"><i class="fas fa-pen"></i></button>` : '';
+  const unpaid = o.pay_block && (o.status === 'ordered' || o.status === 'in_progress') ? `<div style="margin-top:4px;color:#b91c1c;font-weight:600;font-size:10px;"><i class="fas fa-lock"></i> Not paid: cannot be sent yet</div>` : '';
+  const status = `<td rowspan="{R}" style="${C}white-space:nowrap;">${stCell}${editBtn}${window.RM ? RM.btns('lab', o.id, 'labLoadPatients') : ''}${unpaid}</td>`;
+  const head = (R, cls) => `<tr data-exrow="${o.id}" onclick="labExRowClick(${o.id})" title="${line ? '' : o.status==='completed' ? 'See the result' : 'Open the result form'}" style="border-top:1px solid var(--gray-200);cursor:${line ? 'default' : 'pointer'};${open?'background:#eff6ff;':''}">` + name.replace('{R}', R);
+  if(loading) return head(1) + `<td colspan="3" style="${C}color:var(--gray-300);"><i class="fas fa-spinner fa-spin"></i></td>` + status.replace('{R}', 1) + `</tr>`;
+  if(!inline) return head(1) + `<td colspan="3" style="${C}color:var(--gray-500);font-size:11px;">${o.status === 'completed' ? 'Click to see the result' : labExFormDraft[o.id] ? '<span style="color:#047857;font-weight:600;"><i class="fas fa-check-circle"></i> Values kept (not sent yet). Click to review</span>' : '<i class="fas fa-list"></i> Click to open the form (several parameters)'}</td>` + status.replace('{R}', 1) + `</tr>`;
+  const P = labExList(o), R = P.length, id = o.id;
+  const saved = labParseResult(o.result), savedOf = (q, i) => saved ? ((saved.find(r => r.param_type !== 'note' && r.test_name === q.test_name) || (R === 1 && saved.find(r => r.param_type !== 'note' && r.test_name !== LAB_OVERALL)) || {}).value || '') : (i === 0 ? labRealResult(o.result) : '');
+  const blocked = o.status === 'cancelled' || o.status === 'no_sample' ? '<span style="color:var(--gray-400);">—</span>' : '';
+  const result = (q, i) => {
+    if(o.status === 'completed') return `<b style="color:var(--gray-900);">${esc(savedOf(q, i) || '—')}</b>`;
+    if(blocked) return i === 0 ? blocked : '';
+    const val = (labExVals[id] || {})[i] ?? savedOf(q, i), t = q.param_type, num = t === 'numeric' || !t;
+    const ev = `onclick="event.stopPropagation()" oninput="labExSet(${id},${i},this.value)" onchange="labExSet(${id},${i},this.value)"`;
+    const sug = num ? [] : labExSuggest(o, q), dl = sug.length ? `lab-ex-dl-${id}-${i}` : '';
+    return `<input type="text" value="${esc(val)}" ${ev} ${dl ? `list="${dl}"` : ''} autocomplete="off" placeholder="${num ? 'Value' : 'Type or pick…'}" style="${css}">`
+      + (dl ? `<datalist id="${dl}">${sug.map(x => `<option value="${esc(x)}">`).join('')}</datalist>` : '');
+  };
+  const label = q => R > 1 && q.test_name ? `<span style="display:inline-block;min-width:70px;max-width:40%;margin-right:8px;color:var(--gray-600);font-size:11px;vertical-align:middle;">${esc(q.test_name)}</span>` : '';
+  const cells = (q, i) => `<td style="${C}"><div style="display:flex;align-items:center;">${label(q)}<div style="flex:1;min-width:0;">${result(q, i)}</div></div></td>`
+    + `<td style="${C}color:var(--gray-500);text-align:center;">${esc(labExUnit(q))}</td><td style="${C}color:var(--gray-500);text-align:center;">${esc(labExRef(q))}</td>`;
+  return P.map((q, i) => i === 0
+      ? head(R) + cells(q, 0) + status.replace('{R}', R) + `</tr>`
+      : `<tr data-exrow="${id}" style="border-top:1px dashed var(--gray-100);${open?'background:#eff6ff;':''}">${cells(q, i)}</tr>`).join('');
+}const labParamsLoaded = o => labExParams[labExPk(o)] || [];// Parameters of the exams in the open dropdowns: loaded once per test name, then the lines are drawn again
+let labExParamBusy = false, labExParamAgain = false;
+// Parameters of every exam on the page, in ONE request (was 2 requests per exam); asked again only for names not seen yet
+async function labExLoadParams(){
+  if(labExParamBusy){ labExParamAgain = true; return; }
+  const need = [...new Set(labPatients.flatMap(v => v.orders).map(o => o.description).filter(d => d && !LAB_EX_FORM_ONLY.test(d) && !(String(d).toLowerCase() in labExParams)))];
+  if(!need.length) return;
+  labExParamBusy = true;
+  try{
+    const j = await (await fetch(labBasePath + '/api.php?endpoint=lab/lab&action=params_bulk&names=' + encodeURIComponent(JSON.stringify(need)))).json();
+    const data = (j && j.data) || {};
+    need.forEach(d => { const k = String(d).toLowerCase(), p = labWithOverall(d, data[k] || []); labExParams[k] = p; labParamCache[k] = labParamCache[k] || Promise.resolve(p); });
+  }catch(e){ need.forEach(d => { labExParams[String(d).toLowerCase()] = labWithOverall(d, []); }); }
+  labExParamBusy = false;
+  if(labExParamAgain){ labExParamAgain = false; return labExLoadParams(); }
+  if(labPatients.some(v => labExOpen.has(labExKey(v)))) labExRedrawLines();
+}
+// Redraw the lines of the open patients; an open Full Blood Count form keeps what is typed in it
+function labExRedrawLines(){
+  const keep = {};
+  labExForm.forEach(id => { const r = labCollectResult(id); if(r) keep[id] = r; });
+  labRenderPatients(labGetCurrentFilteredList());
+  Object.keys(keep).forEach(id => { labExFormDraft[id] = keep[id]; });
+  if(labExForm.size) labExFormsLoad();
+}
+function labExamsRow(v){
+  const st = o => ({completed:['#d1fae5','#065f46','Completed'], in_progress:['#dbeafe','#1e40af','Sample collected'], ordered:['#fef3c7','#92400e','Awaiting result'],
+                    cancelled:['#f3f4f6','#6b7280','Cancelled'], no_sample:['#fee2e2','#991b1b','No sample']}[o.status] || ['#f3f4f6','#6b7280', o.status || '—']);
+  const orders = [...v.orders].sort((a, b) => String(b.ordered_at || '').localeCompare(String(a.ordered_at || '')));
+  const rows = orders.map(o => { const s = st(o), open = labExForm.has(+o.id);
+    const pill = `<span style="padding:2px 9px;border-radius:12px;font-size:11px;font-weight:600;background:${s[0]};color:${s[1]};white-space:nowrap;">${s[2]}</span>`;
+    return labExRows(o, pill, open) + (open ? labExFormRow(o) : ''); }).join('');
+  const th = (t, a = 'left') => `<th style="padding:8px 10px;text-align:${a};font-weight:600;">${t}</th>`;
+  return `<tr style="background:#f8fafc;border-bottom:2px solid #cbd5e1;"><td></td><td colspan="9" style="padding:4px 16px 14px;">
+    <div style="border:1px solid var(--gray-200);border-radius:8px;background:white;overflow-x:auto;">
+      <table style="width:100%;min-width:860px;border-collapse:collapse;font-size:12px;table-layout:fixed;">
+        <colgroup><col style="width:28%"><col style="width:36%"><col style="width:9%"><col style="width:13%"><col style="width:14%"></colgroup>
+        <thead><tr style="background:var(--gray-50);color:var(--gray-600);">${th('Exam (' + orders.length + ')')}${th('Result')}${th('Unit', 'center')}${th('Normal range', 'center')}${th('Status')}</tr></thead>
+        <tbody>${rows || '<tr><td colspan="5" style="padding:10px;color:var(--gray-400);">No exam.</td></tr>'}</tbody>
+      </table>
+      ${labExSendBar(v, orders)}
+    </div></td></tr>`;
+}
+// Pending exams of the patient (paid or not: an unpaid one can be typed but blocks the sending)
+const labExPending = orders => orders.filter(o => o.status === 'ordered' || o.status === 'in_progress');
+const labExUnpaid = orders => labExPending(orders).filter(o => o.pay_block);
+// Result of a pending exam from what is typed (line) or kept (form), in the format the form saves; '' when nothing yet
+function labExResultOf(o){
+  if(!labExIsInline(o)) return labExForm.has(+o.id) ? (labCollectResult(o.id) || labExFormDraft[o.id] || '') : (labExFormDraft[o.id] || '');
+  const P = labParamsLoaded(o), typed = labExVals[o.id] || {}, saved = labParseResult(o.result);
+  const valOf = (q, i) => String(typed[i] ?? (saved ? ((saved.find(r => r.test_name === q.test_name) || {}).value || '') : (i === 0 ? labRealResult(o.result) : ''))).trim();
+  if(!P.length) return valOf({}, 0);
+  const rows = P.map((q, i) => ({test_name: q.test_name, value: valOf(q, i), param_type: q.param_type || 'numeric', unit: q.unit || '',
+    normal_min: q.normal_min ?? null, normal_max: q.normal_max ?? null, normal_value: q.param_type === 'pos_neg' ? 'Negative' : (q.normal_value || '')}));
+  return rows.some(r => r.value) ? JSON.stringify(rows) : '';
+}
+// Ticked exams of the patient; how many are ticked / filled
+const labExChosen = orders => labExPending(orders).filter(o => labExSel.has(+o.id) && !o.pay_block);
+const labExBarText = orders => { const pend = labExPending(orders), ch = labExChosen(orders), filled = pend.filter(o => labExResultOf(o)).length;
+  return [ch.length + ' selected to send · ' + filled + ' of ' + pend.length + ' exam(s) filled', ch.length > 0]; };
+const labExBtnHtml = n => `<i class="fas fa-paper-plane"></i> Send selected to the doctor (${n})`;
+function labExSendBar(v, orders){
+  const pend = labExPending(orders), key = labExKey(v);
+  if(!pend.length) return '';
+  const [txt, any] = labExBarText(orders), n = labExChosen(orders).length;
+  return `<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 14px;border-top:1px solid var(--gray-200);background:#f8fafc;">
+    <span id="lab-ex-info-${key}" style="font-size:12px;color:${any ? '#047857' : 'var(--gray-600)'};font-weight:600;">${txt}</span>
+    <span style="font-size:11px;color:${labExUnpaid(orders).length ? '#b91c1c' : 'var(--gray-500)'};">${labExUnpaid(orders).length ? '<i class="fas fa-lock"></i> ' + labExUnpaid(orders).length + ' exam(s) not paid: they can be typed, and sent once the patient has paid. ' : ''}Tick the exams to send now; the others stay here to finish later.</span>
+    <button type="button" id="lab-ex-send-${key}" onclick="labExSendAll('${key}')" style="margin-left:auto;padding:9px 18px;background:${n ? '#16a34a' : '#9ca3af'};color:white;border:none;border-radius:8px;font-size:13px;font-weight:700;cursor:pointer;">${labExBtnHtml(n)}</button>
+  </div>`;
+}
+// live counter while typing / ticking (no redraw)
+function labExSendInfo(){
+  labPatients.filter(v => labExOpen.has(labExKey(v))).forEach(v => {
+    const key = labExKey(v), el = document.getElementById('lab-ex-info-' + key); if(!el) return;
+    const [txt, any] = labExBarText(v.orders), n = labExChosen(v.orders).length, btn = document.getElementById('lab-ex-send-' + key);
+    el.textContent = txt; el.style.color = any ? '#047857' : 'var(--gray-600)';
+    if(btn && !btn.disabled){ btn.innerHTML = labExBtnHtml(n); btn.style.background = n ? '#16a34a' : '#9ca3af'; }
+  });
+}
+// The ticked exams of the patient are saved and sent to the doctor together (Submit All on the server); the others stay as drafts
+async function labExSendAll(key){
+  labExForm.forEach(id => { const r = labCollectResult(id); if(r){ labExFormDraft[id] = r; } }); labExPersist();
+  await labLoadPatients();   // fresh status (paid, already sent elsewhere)
+  const v = labPatients.find(x => labExKey(x) === key); if(!v) return alert('This patient has no pending exam any more.');
+  const pend = labExChosen(v.orders), stillUnpaid = labExUnpaid(v.orders).filter(o => labExSel.has(+o.id));
+  stillUnpaid.forEach(o => labExSel.delete(+o.id)); labExPersist();   // checked again now: not paid = not sent
+  if(!pend.length) return alert(stillUnpaid.length ? 'Not paid yet, so not sent:\n- ' + stillUnpaid.map(o => o.description).join('\n- ') : 'Tick the exam(s) you want to send to the doctor first.');
+  const missing = pend.filter(o => !labExResultOf(o)).map(o => o.description);
+  if(missing.length) return alert('These ticked exams have no result yet. Fill them, or untick them to send later:\n\n- ' + missing.join('\n- '));
+  const left = labExPending(v.orders).length - pend.length;
+  if(!confirm('Send ' + pend.length + ' result(s) of ' + v.patient_name + ' to the doctor?\n\n- ' + pend.map(o => o.description).join('\n- ') + (left ? '\n\n' + left + ' other exam(s) stay here for later.' : ''))) return;
+  const btn = document.getElementById('lab-ex-send-' + key), reset = () => { if(btn){ btn.disabled = false; btn.innerHTML = labExBtnHtml(pend.length); } };
+  if(btn){ btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Sending...'; }
+  try{
+    const j = await (await fetch(labBasePath + '/api.php?endpoint=lab/lab&action=submit_all', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({orders: pend.map(o => ({order_id: o.id, result: labExResultOf(o), sample_collected: true}))})})).json();
+    if(!j.success){ alert('Error: ' + (j.message || 'Not sent')); reset(); return; }
+    const failed = (j.data || []).filter(x => !x.success);
+    (j.data || []).filter(x => x.success).forEach(x => { delete labExVals[x.order_id]; delete labExFormDraft[x.order_id]; labExForm.delete(+x.order_id); labExSel.delete(+x.order_id); });
+    labExPersist();
+    await labExLoadMemory();
+    await labLoadPatients();
+    const name = id => (v.orders.find(o => +o.id === +id) || {}).description || ('#' + id);
+    alert(failed.length ? ('Sent ' + (pend.length - failed.length) + ' of ' + pend.length + '. Not sent:\n' + failed.map(x => '- ' + name(x.order_id) + ': ' + x.message).join('\n'))
+                        : '✓ ' + pend.length + ' result(s) sent to the doctor.' + (left ? ' ' + left + ' exam(s) left for later.' : ''));
+  }catch(e){ alert('Failed: ' + e.message); reset(); }
+}function labRenderPatients(list){
   const tbody=document.getElementById('lab-patient-tbody');
   const pageInfo=document.getElementById('lab-page-info');
   const pageBtns=document.getElementById('lab-page-btns');
   if(!list||!list.length){
-    tbody.innerHTML='<tr><td colspan="9" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-flask" style="font-size:24px;display:block;margin-bottom:8px;"></i>No pending lab orders.</td></tr>';
+    tbody.innerHTML='<tr><td colspan="10" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-flask" style="font-size:24px;display:block;margin-bottom:8px;"></i>No pending lab orders.</td></tr>';
     pageInfo.textContent='';
     pageBtns.innerHTML='';
     return;
@@ -556,18 +903,20 @@ function labRenderPatients(list){
     const age = patAge(v.date_of_birth);
     const gender = v.gender ? v.gender.charAt(0).toUpperCase()+v.gender.slice(1) : '—';
     return `
-    <tr style="border-bottom:1px solid var(--gray-100);cursor:pointer;${rowBg}" onclick="labSelectVisit(${v.visit_id})" onmouseover="this.style.background='${hasPending?'#fed7aa':'#f8fafc'}'" onmouseout="this.style.background='${hasPending?'#fff7ed':''}'">
+    <tr style="border-bottom:${labExOpen.has(labExKey(v))?'none':'2px solid #cbd5e1'};cursor:pointer;${rowBg}" onclick="labToggleExams('${labExKey(v)}')" title="Show / hide the exams requested" onmouseover="this.style.background='${hasPending?'#fed7aa':'#f8fafc'}'" onmouseout="this.style.background='${hasPending?'#fff7ed':''}'">
       <td style="padding:12px 16px;font-size:12px;color:var(--gray-500);font-weight:500;">${start+idx+1}</td>
-      <td style="padding:12px 16px;font-weight:600;color:var(--gray-900);">${esc(v.patient_name)}<div style="margin-top:3px;font-weight:400;">${payBadge(v.pay_status, 0)}</div></td>
+      <td style="padding:12px 16px;font-weight:600;color:var(--gray-900);">${v.turn?labTurnBadge(v.turn):''}<span style="border-bottom:1px dashed var(--gray-400);">${esc(v.patient_name)} <i class="fas fa-chevron-${labExOpen.has(labExKey(v))?'up':'down'}" style="font-size:10px;color:var(--primary-color);margin-left:3px;"></i></span><div style="margin-top:3px;font-weight:400;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">${payBadge(v.pay_status, 0)}<button type="button" onclick="event.stopPropagation();labPrintPatient('${labExKey(v)}')" title="Print all results of this patient (small A5 page; choose Save as PDF to keep a file)" style="padding:2px 8px;border:1px solid #fecaca;background:#fef2f2;color:#b91c1c;border-radius:5px;font-size:11px;font-weight:600;cursor:pointer;"><i class="fas fa-file-pdf"></i> Print PDF</button></div></td>
       <td style="padding:12px 16px;font-family:monospace;font-size:12px;color:var(--primary-color);">${esc(v.patient_no||'')}</td>
       <td style="padding:12px 16px;font-size:12px;">${age} / ${gender}</td>
       <td style="padding:12px 16px;font-size:12px;">${v.insurance_company?'<span style="color:var(--success-color);font-weight:600;"><i class="fas fa-shield-alt"></i> '+esc(v.insurance_company)+'</span>':'<span style="color:var(--gray-400);">None</span>'}</td>
+      <td style="padding:12px 16px;font-size:12px;">${(v.requesters||[]).length?(v.requesters.map(n=>'<div><i class="fas fa-user-md" style="color:var(--primary-color);margin-right:4px;"></i>'+esc(n)+'</div>').join('')):'<span style="color:var(--gray-400);">—</span>'}</td>
+      <td style="padding:12px 16px;font-size:12px;white-space:nowrap;">${labReqTime(v.latest_order_date)}</td>
       <td style="padding:12px 16px;text-align:center;"><span style="background:#fef3c7;color:#92400e;padding:2px 10px;border-radius:12px;font-size:12px;font-weight:600;">${v.pending}</span></td>
       <td style="padding:12px 16px;text-align:center;"><span style="background:#d1fae5;color:#065f46;padding:2px 10px;border-radius:12px;font-size:12px;font-weight:600;">${v.completed}</span></td>
       <td style="padding:12px 16px;text-align:center;">${v.orders.length}</td>
-      <td style="padding:12px 16px;text-align:center;"><button style="padding:5px 12px;background:var(--primary-color);color:white;border:none;border-radius:6px;font-size:12px;cursor:pointer;font-weight:500;"><i class="fas fa-flask"></i> Open</button></td>
-    </tr>`;
+    </tr>${labExOpen.has(labExKey(v)) ? labExamsRow(v) : ''}`;
   }).join('');
+  labExFormsLoad();
 
   // Page info
   pageInfo.textContent = `Showing ${start+1}–${Math.min(end, list.length)} of ${list.length} patients`;
@@ -637,6 +986,69 @@ async function labLoadPaperSettings(){
 }
 labLoadPaperSettings();
 
+// All results of one patient on a small A5 page (print, or "Save as PDF" in the print window)
+function labPrintPatient(key){
+  const v = labPatients.find(x => labExKey(x) === key); if(!v) return;
+  const e = x => String(x ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  const age = (() => { if(!v.date_of_birth) return ''; const d = new Date(v.date_of_birth), n = new Date(); if(isNaN(d)) return '';
+    let y = n.getFullYear() - d.getFullYear(); if(n < new Date(n.getFullYear(), d.getMonth(), d.getDate())) y--;
+    if(y >= 1) return y + ' yrs'; const days = Math.floor((n - d) / 864e5); return days < 31 ? days + ' days' : Math.floor(days / 30.4) + ' months'; })();
+  const gender = v.gender ? v.gender.charAt(0).toUpperCase() + v.gender.slice(1) : '';
+  const done = v.orders.filter(o => o.status === 'completed' && o.result).sort((a, b) => String(a.ordered_at || '').localeCompare(String(b.ordered_at || '')));
+  const waiting = v.orders.filter(o => o.status === 'ordered' || o.status === 'in_progress');
+  if(!done.length) return alert('No result has been sent for ' + v.patient_name + ' yet: nothing to print.');
+  const range = r => r.normal_min != null && r.normal_max != null && r.normal_min !== '' ? (+r.normal_min) + ' - ' + (+r.normal_max) : (r.normal_value || '');
+  const flag = r => { const x = parseFloat(r.value), lo = parseFloat(r.normal_min), hi = parseFloat(r.normal_max);
+    if(isNaN(x) || isNaN(lo) || isNaN(hi) || !/^\s*[\d.]+\s*$/.test(String(r.value))) return '';
+    return x < lo ? '<b class="lo">L</b>' : x > hi ? '<b class="hi">H</b>' : ''; };
+  let rows = '';
+  done.forEach(o => {
+    const P = (labParseResult(o.result) || []).filter(r => r.param_type !== 'note' && r.test_name !== LAB_OVERALL && String(r.value ?? '').trim() !== '');
+    const note = ((labParseResult(o.result) || []).find(r => r.param_type === 'note') || {}).value || '';
+    if(!P.length){ rows += `<tr class="ex"><td>${e(o.description)}</td><td colspan="3">${e(labRealResult(o.result)).replace(/\n/g, '<br>')}</td></tr>`; return; }
+    P.forEach((r, i) => {
+      rows += `<tr class="${i ? '' : 'ex'}"><td>${i ? '' : e(o.description)}</td>`
+        + `<td class="v">${P.length > 1 ? `<span class="pm" style="font-weight:400;">${e(r.test_name)}: </span>` : ''}${e(r.value)} ${flag(r)}</td><td>${e(r.unit || '')}</td><td>${e(range(r))}</td></tr>`;
+    });
+    if(note) rows += `<tr><td></td><td colspan="3" class="pm">Note: ${e(note)}</td></tr>`;
+  });
+  const last = done.map(o => o.completed_at || '').sort().pop();
+  const w = window.open('', '_blank', 'width=700,height=800');
+  if(!w) return alert('The browser blocked the print window. Allow pop-ups for this site.');
+  w.document.write(`<!DOCTYPE html><html><head><title>Lab results - ${e(v.patient_name)}</title><style>
+    @page { size: A5; margin: 7mm; }
+    * { box-sizing: border-box; }
+    body { font-family: Arial, sans-serif; font-size: 9px; color: #111827; margin: 0; }
+    h1 { font-size: 11px; text-align: center; margin: 4px 0 5px; letter-spacing: .5px; }
+    .pt { display: grid; grid-template-columns: 1fr 1fr; gap: 1px 10px; border: 1px solid #d1d5db; border-radius: 4px; padding: 4px 6px; margin-bottom: 5px; }
+    .pt b { color: #374151; }
+    table { width: 100%; border-collapse: collapse; }
+    th { text-align: left; font-size: 8px; color: #4b5563; border-bottom: 1px solid #9ca3af; padding: 2px 3px; }
+    td { padding: 1.5px 3px; vertical-align: top; border-bottom: 1px solid #f3f4f6; }
+    tr.ex td { border-top: 1px solid #d1d5db; }
+    tr.ex td:first-child { font-weight: 700; }
+    .pm { color: #4b5563; } .v { font-weight: 700; } .hi { color: #b91c1c; } .lo { color: #1d4ed8; }
+    .wait { margin-top: 5px; color: #6b7280; font-size: 8px; }
+    .sign { display: flex; justify-content: space-between; margin-top: 16px; font-size: 8px; color: #374151; }
+    .sign div { border-top: 1px solid #9ca3af; padding-top: 2px; width: 42%; }
+    @media print { button { display: none; } }
+  </style></head><body>
+    ${typeof window.letterhead === 'function' ? window.letterhead() : ''}
+    <h1>LABORATORY RESULTS</h1>
+    <div class="pt">
+      <div><b>Patient:</b> ${e(v.patient_name)}</div><div><b>Patient No:</b> ${e(v.patient_no || '')}</div>
+      <div><b>Age / Sex:</b> ${e([age, gender].filter(Boolean).join(' / ') || '—')}</div><div><b>Insurance:</b> ${e(v.insurance_company || 'None')}</div>
+      <div><b>Requested by:</b> ${e((v.requesters || []).join(', ') || '—')}</div><div><b>Result date:</b> ${e(last ? new Date(String(last).replace(' ', 'T')).toLocaleString() : '—')}</div>
+    </div>
+    <table><thead><tr><th style="width:36%">Exam</th><th style="width:32%">Result</th><th style="width:12%">Unit</th><th style="width:20%">Normal range</th></tr></thead>
+      <tbody>${rows}</tbody></table>
+    ${waiting.length ? `<div class="wait">Not yet available: ${waiting.map(o => e(o.description)).join(', ')}</div>` : ''}
+    <div class="sign"><div>Laboratory technician</div><div>Printed ${e(new Date().toLocaleString())}</div></div>
+  </body></html>`);
+  w.document.close(); w.focus();
+  if(window.printWhenReady) window.printWhenReady(w); else setTimeout(() => w.print(), 400);
+}
+
 function labPrintOrders(){
   const ptName = document.getElementById('lab-pt-name').textContent;
   const ptNo = document.getElementById('lab-pt-no').textContent;
@@ -668,36 +1080,37 @@ function labPrintOrders(){
   printWin.document.write(`<!DOCTYPE html><html><head><title>Lab Orders - ${ptName}</title>
     <style>
       * { margin:0; padding:0; box-sizing:border-box; }
-      body { font-family: Arial, sans-serif; padding:20px; position:relative; }
+      body { font-family: Arial, sans-serif; padding:12px; position:relative; font-size:11px; }
+      @page { size:A4; margin:8mm; }
       .watermark { position:fixed; top:50%; left:50%; transform:translate(-50%,-50%) rotate(${wmRotation}deg); font-size:${wmSize}px; color:${wmColor}; opacity:${wmOpacity}; font-weight:700; white-space:nowrap; pointer-events:none; z-index:0; }
-      .header { display:flex; justify-content:flex-end; margin:4px 0 20px; }
+      .header { display:flex; justify-content:flex-end; margin:2px 0 6px; }
       .header-left { display:flex; align-items:center; gap:10px; font-size:${headerFontSize}px; font-weight:600; color:${headerTextColor}; }
       .header-right { font-size:${headerFontSize}px; color:${headerTextColor}; }
       .header-logo { height:40px; width:auto; }
-      .footer { display:flex; justify-content:space-between; align-items:center; padding-top:8px; border-top:${footerLineSize}px solid ${footerLineColor}; margin-top:30px; }
+      .footer { display:flex; justify-content:space-between; align-items:center; padding-top:8px; border-top:${footerLineSize}px solid ${footerLineColor}; margin-top:10px; }
       .footer-left { font-size:${footerFontSize}px; color:${footerTextColor}; }
       .footer-right { font-size:${footerFontSize}px; color:${footerTextColor}; }
-      .patient-info { background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:12px 16px; margin-bottom:20px; }
-      .patient-info h2 { font-size:16px; color:#1e293b; margin-bottom:4px; }
-      .patient-info p { font-size:12px; color:#64748b; }
-      .order-card { border:1px solid #e2e8f0; border-radius:8px; padding:14px; margin-bottom:12px; page-break-inside:avoid; }
+      .patient-info { background:#f8fafc; border:1px solid #e2e8f0; border-radius:6px; padding:6px 10px; margin-bottom:8px; }
+      .patient-info h2 { font-size:13px; color:#1e293b; margin-bottom:1px; }
+      .patient-info p { font-size:10px; color:#64748b; }
+      .order-card { border:1px solid #e2e8f0; border-radius:5px; padding:5px 8px; margin-bottom:5px; page-break-inside:avoid; }
       .order-card.pending { border-left:4px solid #d97706; }
       .order-card.completed { border-left:4px solid #16a34a; }
       .order-card.in-progress { border-left:4px solid #2563eb; }
-      .order-title { font-size:14px; font-weight:600; color:#1e293b; }
-      .order-status { display:inline-block; padding:2px 8px; border-radius:12px; font-size:11px; font-weight:600; }
+      .order-title { font-size:12px; font-weight:700; color:#1e293b; }
+      .order-status { display:inline-block; padding:1px 6px; border-radius:10px; font-size:9px; font-weight:600; }
       .status-pending { background:#fef3c7; color:#92400e; }
       .status-completed { background:#d1fae5; color:#065f46; }
       .status-in-progress { background:#dbeafe; color:#1e40af; }
-      .order-meta { font-size:11px; color:#6b7280; margin-top:4px; }
-      .result-box { background:#f0fdf4; border:1px solid #bbf7d0; border-radius:6px; padding:10px; margin-top:8px; }
-      .result-box h4 { font-size:11px; font-weight:600; color:#065f46; margin-bottom:4px; }
-      .result-table { width:100%; border-collapse:collapse; font-size:12px; }
-      .result-table th { padding:4px 8px; text-align:left; border-bottom:1px solid #e2e8f0; font-weight:600; }
-      .result-table td { padding:4px 8px; border-bottom:1px solid #f1f5f9; }
-      .print-title { text-align:center; font-size:14px; font-weight:600; color:#374151; margin-bottom:16px; }
+      .order-meta { font-size:9px; color:#6b7280; margin-top:1px; }
+      .result-box { background:#f0fdf4; border:1px solid #bbf7d0; border-radius:4px; padding:3px 6px; margin-top:3px; }
+      .result-box h4 { display:none; }
+      .result-table { width:100%; border-collapse:collapse; font-size:11px; }
+      .result-table th { padding:1px 6px; text-align:left; border-bottom:1px solid #e2e8f0; font-weight:600; font-size:9px; color:#475569; }
+      .result-table td { padding:1px 6px; border-bottom:1px solid #f1f5f9; }
+      .print-title { text-align:center; font-size:13px; font-weight:700; color:#374151; margin-bottom:6px; }
       @media print {
-        body { padding:10px; }
+        body { padding:0; }
         .watermark { position:fixed; }
         button { display:none !important; }
       }
@@ -755,10 +1168,10 @@ function labPrintOrders(){
             ordersHtml += '<tr><td>'+r.test_name+'</td><td><strong>'+(r.value||'—')+'</strong></td><td>'+(r.unit||'')+'</td><td>'+(min!=null&&max!=null?min+' - '+max:'—')+'</td><td>'+flag+'</td></tr>';
           });
           ordersHtml += '</tbody></table>';
-          ordersHtml += '<div style="font-size:10px;color:#6b7280;margin-top:6px;">Completed: '+(o.completed_at||'—')+'</div></div>';
+          ordersHtml += '<div style="font-size:9px;color:#6b7280;margin-top:1px;">Completed: '+(o.completed_at||'—')+'</div></div>';
         } else {
-          ordersHtml += '<div class="result-box"><h4>RESULT:</h4><div style="font-size:12px;white-space:pre-wrap;font-family:monospace;">'+(o.result||'')+'</div>';
-          ordersHtml += '<div style="font-size:10px;color:#6b7280;margin-top:6px;">Completed: '+(o.completed_at||'—')+'</div></div>';
+          ordersHtml += '<div class="result-box"><h4>RESULT:</h4><div style="font-size:11px;white-space:pre-wrap;font-family:monospace;">'+(o.result||'')+'</div>';
+          ordersHtml += '<div style="font-size:9px;color:#6b7280;margin-top:1px;">Completed: '+(o.completed_at||'—')+'</div></div>';
         }
       }
       ordersHtml += '</div>';
@@ -766,7 +1179,7 @@ function labPrintOrders(){
     printWin.document.getElementById('print-orders').innerHTML = ordersHtml;
   }
   printWin.document.close();
-  setTimeout(function(){ printWin.print(); }, 500);
+  if(window.printWhenReady) window.printWhenReady(printWin); else setTimeout(function(){ printWin.print(); }, 500); // after the letterhead has loaded
 }
 
 let labCurrentSelectedVisitId = null;
@@ -792,12 +1205,12 @@ function labSetDatePreset(preset){
 function labExportPatientsList(){
   const list = labGetCurrentFilteredList();
   if(!list || !list.length){ alert('No patients to export with the current filters.'); return; }
-  const headers = ['#','Patient Name','Patient No','Visit No','Age','Gender','Insurance','Pending Tests','Completed Tests','Total Tests','Latest Order Date','Tests Ordered'];
+  const headers = ['#','Patient Name','Patient No','Visit No','Age','Gender','Insurance','Requested By','Pending Tests','Completed Tests','Total Tests','Requested At','Tests Ordered'];
   const rows = list.map((v, i) => [
     i + 1, v.patient_name || '', v.patient_no || '', v.visit_no || '',
     patAge(v.date_of_birth),
     v.gender ? v.gender.charAt(0).toUpperCase()+v.gender.slice(1) : '—',
-    v.insurance_company || 'Self-Pay', v.pending || 0, v.completed || 0, (v.orders || []).length,
+    v.insurance_company || 'Self-Pay', (v.requesters || []).join(', '), v.pending || 0, v.completed || 0, (v.orders || []).length,
     v.latest_order_date || v.visit_date || '',
     (v.orders||[]).map(o => o.description).filter(Boolean).join(', ')
   ]);
@@ -886,7 +1299,7 @@ function labSelectVisit(visitId){
 
     html += `<div style="border:1px solid var(--gray-200);border-radius:10px;padding:16px;margin-bottom:12px;${isCompleted?'border-left:4px solid #16a34a;':'border-left:4px solid #d97706;'}">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
-        <div style="font-size:14px;font-weight:600;color:var(--gray-900);">${isCompleted?'':`<input type="checkbox" class="lab-sel" data-id="${o.id}" onchange="labSelCount()" style="margin-right:8px;">`}${esc(o.description)} ${payBadge(o.pay_status, o.pay_balance)}</div>
+        <div style="font-size:14px;font-weight:600;color:var(--gray-900);">${isCompleted||o.pay_block?'':`<input type="checkbox" class="lab-sel" data-id="${o.id}" onchange="labSelCount()" style="margin-right:8px;">`}${esc(o.description)} ${payBadge(o.pay_status, o.pay_balance)}</div>
         ${statusBadge}
       </div>
       <div style="font-size:11px;color:var(--gray-500);margin-bottom:10px;display:flex;flex-wrap:wrap;gap:12px;">
@@ -904,7 +1317,7 @@ function labSelectVisit(visitId){
           </div>
         </div>`;
 
-      // Edit button — always available for completed orders
+      // Sent result: locked; "Request edit" asks an approver (Approvals > Lab Edit Requests), then one edit is allowed (labEditGate)
       {
         html += `<div id="lab-edit-area-${o.id}" style="display:none;margin-top:8px;">
           <div id="lab-result-area-${o.id}" style="margin-top:8px;">
@@ -922,13 +1335,15 @@ function labSelectVisit(visitId){
         </div>
         <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap;">
           <button onclick="labShowEditArea(${o.id},'${esc(o.description).replace(/'/g,"\\'")}')" style="padding:6px 12px;background:#f59e0b;color:white;border:none;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;">
-            <i class="fas fa-edit"></i> Edit Result
+            <i class="fas fa-lock"></i> Request edit / Edit
           </button>
         </div>`;
       }
     }
 
-    if(!isCompleted){
+    if(!isCompleted && o.pay_block){
+      html += labPayLock(o);
+    } else if(!isCompleted){
       html += `<div style="display:flex;gap:8px;margin-bottom:8px;">
         <div style="flex:1;">
           <label style="font-size:11px;font-weight:600;color:var(--gray-600);display:block;margin-bottom:4px;">Sample Collected</label>
@@ -940,7 +1355,7 @@ function labSelectVisit(visitId){
       </div>
       <div id="lab-result-area-${o.id}" style="margin-top:8px;">
         <label style="font-size:11px;font-weight:600;color:var(--gray-600);display:block;margin-bottom:4px;">Test Result</label>
-        <textarea id="lab-result-${o.id}" rows="3" placeholder="Enter result for ${esc(o.description)}..." style="width:100%;padding:8px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;font-family:monospace;resize:vertical;">${esc(o.result||'')}</textarea>
+        <textarea id="lab-result-${o.id}" rows="3" placeholder="Enter result for ${esc(o.description)}..." style="width:100%;padding:8px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;font-family:monospace;resize:vertical;">${esc(labRealResult(o.result))}</textarea>
       </div>
       <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap;">
         <button onclick="labSaveResult(${o.id})" style="padding:8px 14px;background:#16a34a;color:white;border:none;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;">
@@ -955,7 +1370,7 @@ function labSelectVisit(visitId){
   if(visit.orders.some(o=>o.status!=='completed')){
     html = `<div style="display:flex;align-items:center;gap:12px;margin-bottom:12px;">
       <label style="font-size:12px;font-weight:600;cursor:pointer;"><input type="checkbox" id="lab-sel-all" onchange="labSelAll(this.checked)"> Select all</label>
-      <button id="lab-submit-all" onclick="labSubmitAll()" disabled style="padding:8px 14px;background:#16a34a;color:white;border:none;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;opacity:.5;">Submit All (0)</button>
+      <button id="lab-submit-all" onclick="labSubmitAll()" disabled style="padding:8px 14px;background:#16a34a;color:white;border:none;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;opacity:.5;">Submit selected (0)</button>
     </div>` + html;
   }
   panel.innerHTML = html;
@@ -966,7 +1381,26 @@ function labSelectVisit(visitId){
   });
 }
 
+// A result already sent to the doctor is locked (includes/lab_rules.php): the lab asks for an edit, an approver (Approvals > Lab Edit Requests)
+// approves it, then the result can be changed one time. Returns true when the edit may start now.
+async function labEditGate(orderId, description){
+  const er = labBasePath+'/api.php?endpoint=edit-requests';
+  try{
+    const c = await (await fetch(er+'&action=check&entity_type=lab_result&entity_id='+orderId)).json();
+    const st = c.data ? c.data.status : null;
+    if(st==='approved') return true;
+    if(st==='pending'){ alert('An edit request for this result is waiting for approval (Approvals > Lab Edit Requests).'); return false; }
+    const reason = prompt('This result was already sent to the doctor and is locked.\n\nWhy must "'+description+'" be edited? (at least 10 characters)\nThe approvers are notified; once one approves, you can edit it one time.');
+    if(reason===null) return false;
+    if(reason.trim().length<10){ alert('The reason must be at least 10 characters. Nothing was sent.'); return false; }
+    const j = await (await fetch(er+'&action=create',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({entity_type:'lab_result',entity_id:orderId,reason:reason.trim()})})).json();
+    alert(j.success ? '✓ '+j.message : 'Error: '+(j.message||'The request could not be sent.'));
+  }catch(e){ alert('Failed: '+e.message); }
+  return false;
+}
+
 async function labShowEditArea(orderId, description){
+  if(!(await labEditGate(orderId, description))) return;
   const area = document.getElementById('lab-edit-area-'+orderId);
   if(!area) return;
   area.style.display = 'block';
@@ -974,11 +1408,82 @@ async function labShowEditArea(orderId, description){
   await labLoadParamsForOrder(orderId, description);
 }
 
+// Filling in a result selects its test for "Submit selected"; emptying it unselects it
+function labAutoTick(e){
+  const a = e.target.closest?.('[id^="lab-result-area-"]');
+  if(!a || (e.type==='click' && !e.target.closest('[data-opt]'))) return;
+  const id = a.id.replace('lab-result-area-','');
+  setTimeout(()=>{   // after a multi-select chip has updated its value
+    const box = document.querySelector(`.lab-sel[data-id="${id}"],.lab-bulk-sel[data-id="${id}"]`);
+    if(box){ box.checked = !!labCollectResult(id); labSelCount(); labBulkCount(); }
+  },0);
+}
+['input','change','click'].forEach(t=>document.addEventListener(t,labAutoTick));
+
+// ---- Results of several patients at once: every waiting test of the listed patients on one page ----
+const labBulkCards = () => [...document.querySelectorAll('.lab-bulk-card')];
+const labBulkBox = c => c.querySelector('.lab-bulk-sel');
+async function labBulkOpen(){
+  await labLoadPatients();   // fresh list: a colleague may have saved some results meanwhile
+  const orders = labGetCurrentFilteredList().flatMap(v=>v.orders.filter(o=>o.status==='ordered'||o.status==='in_progress').map(o=>({...o, pt:v})));
+  if(!orders.length) return alert('No test is waiting for a result in this list. Check the dates.');
+  document.getElementById('lab-orders-panel').innerHTML='';   // its fields have the same ids
+  const names=[...new Set(orders.map(o=>o.description))].sort();
+  document.getElementById('lab-bulk-test').innerHTML=`<option value="">All tests (${orders.length})</option>`+names.map(n=>`<option value="${labEsc(n)}">${labEsc(n)} (${orders.filter(o=>o.description===n).length})</option>`).join('');
+  document.getElementById('lab-bulk-all').checked=false;
+  document.getElementById('lab-bulk-body').innerHTML=orders.map(o=>`<div class="lab-bulk-card" data-id="${o.id}" data-test="${labEsc(o.description)}" style="background:white;border:1px solid var(--gray-200);border-left:4px solid #d97706;border-radius:10px;padding:14px 16px;margin-bottom:10px;">
+    <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+      <label style="display:flex;align-items:center;gap:10px;cursor:pointer;flex-wrap:wrap;"><input type="checkbox" class="lab-bulk-sel" data-id="${o.id}" onchange="labBulkCount()">
+        <span style="font-size:14px;font-weight:600;">${labEsc(o.pt.patient_name)}</span><span style="font-size:12px;color:var(--gray-500);">${labEsc(o.pt.patient_no||'')} · ${patAgeText(o.pt.date_of_birth)||'—'} / ${labEsc(o.pt.gender||'—')}</span></label>
+      ${o.status==='ordered'?'<label style="font-size:12px;color:#92400e;cursor:pointer;"><input type="checkbox" class="lab-bulk-sample"> Sample collected</label>':''}
+      <span style="margin-left:auto;font-size:13px;font-weight:600;color:var(--primary-color);">${labEsc(o.description)}</span></div>
+    <div id="lab-result-area-${o.id}" style="margin-top:8px;"><textarea id="lab-result-${o.id}" rows="2" placeholder="Loading..." disabled style="width:100%;padding:8px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;">${labEsc(labRealResult(o.result))}</textarea></div>
+    <div class="lab-bulk-err" style="color:#b91c1c;font-size:12px;font-weight:600;"></div></div>`).join('');
+  document.getElementById('lab-list-view').style.display='none';
+  document.getElementById('lab-bulk-view').style.display='block';
+  labBulkCount();
+  // Typing starts once the test's parameters are there (they replace the free-text field)
+  orders.forEach(o=>labLoadParamsForOrder(o.id, o.description).then(()=>{ const t=document.getElementById('lab-result-'+o.id); if(t){ t.disabled=false; t.placeholder='Enter result...'; } }));
+}
+function labBulkCount(){
+  const n=labBulkCards().filter(c=>labBulkBox(c).checked).length, b=document.getElementById('lab-bulk-btn');
+  b.textContent='Submit selected ('+n+')'; b.disabled=!n; b.style.opacity=n?1:.5;
+}
+function labBulkAll(on){ labBulkCards().forEach(c=>labBulkBox(c).checked=on&&c.style.display!=='none'&&!!labCollectResult(c.dataset.id)); labBulkCount(); }
+// Filtering unselects what it hides, so nothing is submitted unseen
+function labBulkFilter(){
+  const t=document.getElementById('lab-bulk-test').value;
+  labBulkCards().forEach(c=>c.style.display=!t||c.dataset.test===t?'':'none');
+  labBulkAll(true);
+}
+function labBulkClose(){
+  if(labBulkCards().some(c=>labCollectResult(c.dataset.id)) && !confirm('Some results are filled in but not submitted. Leave and lose them?')) return;
+  document.getElementById('lab-bulk-body').innerHTML='';
+  document.getElementById('lab-bulk-view').style.display='none';
+  document.getElementById('lab-list-view').style.display='block';
+  labLoadPatients();
+}
+async function labBulkSubmit(){
+  const cards=labBulkCards().filter(c=>labBulkBox(c).checked), btn=document.getElementById('lab-bulk-btn');
+  const partial=cards.filter(c=>{ const v=[...document.querySelectorAll('.lab-param-input-'+c.dataset.id)].map(x=>x.value.trim()); return v.some(x=>!x)&&v.some(x=>x); }).length;
+  if(!confirm('Submit the results of '+cards.length+' test(s)?'+(partial?'\n\nNote: '+partial+' of them still have empty parameters.':''))) return;
+  btn.disabled=true; btn.textContent='Submitting...';
+  try{
+    const j=await (await fetch(labBasePath+'/api.php?endpoint=lab/lab&action=submit_all',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({orders:cards.map(c=>{ const s=c.querySelector('.lab-bulk-sample'); return {order_id:+c.dataset.id,result:labCollectResult(c.dataset.id),sample_collected:!s||s.checked}; })})})).json();
+    if(!j.success) throw new Error(j.message);
+    j.data.forEach(r=>{ const c=cards.find(x=>+x.dataset.id===r.order_id); if(!c) return; if(r.success) c.remove(); else c.querySelector('.lab-bulk-err').textContent='Not submitted: '+r.message; });
+    const bad=j.data.filter(r=>!r.success).length;
+    alert(j.message+(bad?'\n\n'+bad+' test(s) stay on the page with the reason in red.':''));
+    if(!labBulkCards().length) labBulkClose();
+  }catch(e){ alert('Failed: '+e.message); }
+  labBulkCount();
+}
+
 function labSelAll(on){ document.querySelectorAll('.lab-sel').forEach(c=>c.checked=on); labSelCount(); }
 function labSelCount(){
   const n = document.querySelectorAll('.lab-sel:checked').length, btn = document.getElementById('lab-submit-all');
   if(!btn) return;
-  btn.textContent = 'Submit All ('+n+')'; btn.disabled = !n; btn.style.opacity = n ? 1 : .5;
+  btn.textContent = 'Submit selected ('+n+')'; btn.disabled = !n; btn.style.opacity = n ? 1 : .5;
 }
 // Same result building as labSaveResult; '' = nothing filled in (the server then reports that order as failed)
 function labCollectResult(orderId){
@@ -988,14 +1493,14 @@ function labCollectResult(orderId){
     return p.some(x=>x.value) ? JSON.stringify(p.concat(labNoteEntry(orderId))) : '';
   }
   const el = document.getElementById('lab-result-'+orderId);
-  return el ? el.value.trim() : '';
+  return el ? labRealResult(el.value.trim()) : '';
 }
 async function labSubmitAll(){
   const ids = [...document.querySelectorAll('.lab-sel:checked')].map(c=>parseInt(c.dataset.id));
   if(!ids.length) return;
   if(!confirm('Submit results for '+ids.length+' test(s)?')) return;
   try{
-    const r = await fetch(labBasePath+'/api.php?endpoint=lab/lab&action=submit_all', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({orders: ids.map(id=>({order_id:id, result:labCollectResult(id)}))})});
+    const r = await fetch(labBasePath+'/api.php?endpoint=lab/lab&action=submit_all', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({orders: ids.map(id=>({order_id:id, result:labCollectResult(id), sample_collected:document.getElementById('lab-sample-'+id)?.value==='yes'}))})});
     const j = await r.json();
     if(!j.success) return alert('Error: '+j.message);
     const failed = (j.data||[]).filter(x=>!x.success);
@@ -1048,7 +1553,7 @@ async function labSaveResult(orderId){
     const r = await fetch(labBasePath+'/api.php?endpoint=consultation/consult&action=lab_result', {
       method:'POST',
       headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({order_id: orderId, result: result || 'Sample collected - awaiting processing', status: status})
+      body:JSON.stringify({order_id: orderId, result: result || 'Sample collected - awaiting processing', status: status, sample_collected: sampleCollected === 'yes'})
     });
     const j = await r.json();
     if(j.success){
@@ -1208,7 +1713,7 @@ async function vcSave(){
 })();
 
 labLoadPatients();
-setInterval(labLoadPatients, 30000);
+setInterval(() => { if(!labExForm.size && !labExTyped()) labLoadPatients(); }, 30000); // not while a result form is open in the list
 </script>
 <?php endif; ?>
 
@@ -1271,6 +1776,10 @@ async function scLoad(){
   }
 }
 function scKey(o){ return o.patient_no || o.patient_name || ''; }
+if(typeof labTurnBadge!=='function'){ // same small "1st, 2nd…" badge as the lab list
+  window.labOrdinal = n => { const s=['th','st','nd','rd'], m=n%100; return n+(s[(m-20)%10]||s[m]||s[0]); };
+  window.labTurnBadge = n => `<span title="Order of service: ${labOrdinal(n)} to be served (requested earliest come first)" style="display:inline-block;min-width:30px;margin-right:6px;padding:1px 6px;border-radius:10px;font-size:11px;font-weight:700;text-align:center;background:${n===1?'#dc2626':n<=3?'#ea580c':'#1d4ed8'};color:#fff;vertical-align:middle;">${labOrdinal(n)}</span>`;
+}
 function scRender(){
   const tbody = document.getElementById('sc-tbody');
   const ids = new Set(scData.map(o => +o.id));
@@ -1281,13 +1790,16 @@ function scRender(){
   }
   const groups = {};
   scData.forEach(o => (groups[scKey(o)] = groups[scKey(o)] || []).push(o));
+  // newest first (as the server sends them); badge = who has waited longest for the sample
+  const scFirst = k => groups[k].reduce((m, o) => (!m || String(o.ordered_at||'') < m) ? String(o.ordered_at||'') : m, '');
+  const scTurn = {}; Object.keys(groups).sort((a, b) => scFirst(a).localeCompare(scFirst(b))).forEach((k, i) => { scTurn[k] = i + 1; });
   tbody.innerHTML = Object.keys(groups).map(k => {
     const list = groups[k], p = list[0], gids = list.map(o => +o.id);
     const allSel = gids.every(id => scSel.has(id));
     return `<tr style="background:var(--gray-50);border-top:2px solid var(--gray-200);">
         <td style="padding:10px 12px;width:32px;"><input type="checkbox" ${allSel?'checked':''} onchange="scTogglePatient([${gids}], this.checked)" title="Select all tests for this patient"></td>
         <td colspan="3" style="padding:10px 12px;">
-          <span style="font-weight:700;">${esc(p.patient_name||'—')}</span>
+          ${labTurnBadge(scTurn[k])}<span style="font-weight:700;">${esc(p.patient_name||'—')}</span>
           <span style="font-size:11px;color:var(--gray-500);margin-left:6px;">${esc(p.patient_no||'')}</span>
           <span style="font-size:10px;color:var(--gray-500);margin-left:10px;"><i class="fas fa-user-md" style="color:var(--primary-color);"></i> ${esc(p.ordered_by_name||'Doctor')}</span>
         </td>
@@ -1399,7 +1911,7 @@ RESULTS ENTRY
             <p style="font-size: 13px; color: var(--gray-500);">Tests with samples collected — enter results below</p>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-          <input type="text" id="res-search" oninput="resRender()" placeholder="Search patient, no, test..." style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;">
+          <input type="text" id="res-search" oninput="resRender();clearTimeout(window._resQT);window._resQT=setTimeout(resLoad,400)" placeholder="Search patient, no, test (all dates)..." style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;">
           <label style="font-size:12px;color:var(--gray-500);">From <input type="date" id="res-from" onchange="resRender()" style="padding:7px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;"></label>
           <label style="font-size:12px;color:var(--gray-500);">To <input type="date" id="res-to" onchange="resRender()" style="padding:7px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;"></label>
           <select id="res-filter" onchange="resLoad()" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;">
@@ -1442,10 +1954,12 @@ function resExportList(){
 
 async function resLoad(){
   const status = document.getElementById('res-filter').value;
-  const url = labBasePath+'/api.php?endpoint=consultation/consult&action=lab_orders&type=all' + (status ? '&status='+status : '');
+  const rq = (document.getElementById('res-search')?.value||'').trim(); // a search asks the server: every date, not only the newest 500 tests
+  const url = labBasePath+'/api.php?endpoint=consultation/consult&action=lab_orders&type=all' + (status ? '&status='+status : '') + (rq ? '&search='+encodeURIComponent(rq)+'&limit=1000' : '');
   try{
     const r = await fetch(url);
     const j = await r.json();
+    if(rq !== (document.getElementById('res-search')?.value||'').trim()) return; // typed on meanwhile: a newer load follows
     resData = (j.success && j.data) || [];
     resRender();
     if(resOpenKey !== null) resShow();
@@ -1454,6 +1968,11 @@ async function resLoad(){
   }
 }
 
+// Unpaid test (server flag pay_block, includes/lab_rules.php): no result can be entered until the cashier is paid
+function labPayLock(o){
+  const owed = +o.pay_balance > 0 ? ' Still owed: <strong>' + Math.round(+o.pay_balance).toLocaleString() + ' RWF</strong>.' : '';
+  return `<div style="margin-top:10px;padding:10px 12px;background:#fef2f2;border:1px solid #fecaca;border-radius:6px;font-size:12px;color:#991b1b;"><i class="fas fa-lock"></i> <strong>Not paid.</strong> The result can be entered once the patient has paid at the cashier.${owed}</div>`;
+}
 // One lab order card (used inside the patient modal)
 function resCard(o){
         const isCompleted = o.status === 'completed';
@@ -1467,8 +1986,10 @@ function resCard(o){
             ${labResultHtml(o.result)}
             <div style="font-size:10px;color:var(--gray-400);margin-top:6px;">Completed: ${o.completed_at||'—'}</div>
             <div id="res-edit-${o.id}"></div>
-            <button id="res-edit-btn-${o.id}" onclick="resEdit(${o.id})" style="margin-top:8px;padding:6px 12px;background:#f59e0b;color:white;border:none;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;"><i class="fas fa-edit"></i> Edit Result</button>
+            <button id="res-edit-btn-${o.id}" onclick="resEdit(${o.id})" style="margin-top:8px;padding:6px 12px;background:#f59e0b;color:white;border:none;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;"><i class="fas fa-lock"></i> Request edit / Edit</button>
           </div>`;
+        } else if(o.pay_block){
+          resultHtml = labPayLock(o);
         } else {
           resultHtml = `<div style="margin-top:10px;">
             ${/^Sample collected/i.test(o.result||'') ? `<div style="font-size:11px;color:var(--gray-500);margin-bottom:6px;"><i class="fas fa-vial"></i> ${esc(o.result)}</div>` : ''}
@@ -1518,8 +2039,8 @@ function resFiltered(){
   const q = document.getElementById('res-search').value.trim().toLowerCase();
   return resData.filter(o => {
     const d = (o.ordered_at || '').substring(0, 10);
-    if(from && d < from) return false;
-    if(to && d > to) return false;
+    if(!q && from && d < from) return false; // a search ignores the dates
+    if(!q && to && d > to) return false;
     return !q || [o.patient_name, o.patient_no, o.description].some(v => String(v||'').toLowerCase().includes(q));
   });
 }
@@ -1560,6 +2081,7 @@ function resShow(){
 async function resEdit(orderId){
   const o = resData.find(x => x.id === orderId);
   if(!o) return;
+  if(!(await labEditGate(orderId, o.description))) return;
   document.getElementById('res-edit-btn-'+orderId).style.display = 'none';
   document.getElementById('res-edit-'+orderId).innerHTML = `<div id="lab-result-area-${orderId}" style="margin-top:8px;"><textarea id="lab-result-${orderId}" rows="3" style="width:100%;padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;font-family:monospace;resize:vertical;">${esc(o.result||'')}</textarea></div>
     <div style="display:flex;gap:8px;margin-top:8px;">
@@ -1662,7 +2184,7 @@ CONFIRM ITEM CONSUMPTION & DEDUCT STOCK
   <!-- Filter Controls -->
   <div style="display: flex; gap: 10px; align-items: center; margin-bottom: 16px; flex-wrap: wrap; background: var(--gray-50); padding: 12px 16px; border-radius: 10px; border: 1px solid var(--gray-200);">
     <div style="flex: 1; min-width: 220px; position: relative;">
-      <input id="lic-search" type="text" placeholder="Search patient, patient no, test name, order ID..." oninput="licDebounce()" style="width: 100%; padding: 9px 12px 9px 34px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 13px; background: white;">
+      <input id="lic-search" type="text" placeholder="Search patient, patient no, test name, order ID (all dates)..." oninput="licDebounce()" style="width: 100%; padding: 9px 12px 9px 34px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 13px; background: white;">
       <i class="fas fa-search" style="position: absolute; left: 12px; top: 50%; transform: translateY(-50%); color: var(--gray-400); font-size: 13px;"></i>
     </div>
     <div style="min-width: 160px;">
@@ -1900,8 +2422,12 @@ async function licLoad(){
 
   try{
     let url = licAPI + '&action=lab_consumption_orders&store_id=' + encodeURIComponent(storeId);
-    if(from) url += '&date_from=' + encodeURIComponent(from);
-    if(to) url += '&date_to=' + encodeURIComponent(to);
+    const licQ = (document.getElementById('lic-search')?.value||'').trim();
+    if(licQ) url += '&search=' + encodeURIComponent(licQ); // a search looks through every date
+    else {
+      if(from) url += '&date_from=' + encodeURIComponent(from);
+      if(to) url += '&date_to=' + encodeURIComponent(to);
+    }
 
     const r = await fetch(url);
     const j = await r.json();
@@ -2869,9 +3395,11 @@ BLOOD BANK
     <label style="font-size:12px;font-weight:600;color:var(--gray-600);">From<br><input type="date" id="st-from" onchange="stLoad()" style="padding:8px;border:1px solid var(--gray-200);border-radius:6px;"></label>
     <label style="font-size:12px;font-weight:600;color:var(--gray-600);">To<br><input type="date" id="st-to" onchange="stLoad()" style="padding:8px;border:1px solid var(--gray-200);border-radius:6px;"></label>
     <label style="font-size:12px;font-weight:600;color:var(--gray-600);">Month<br><input type="month" id="st-month" onchange="stMonth()" style="padding:8px;border:1px solid var(--gray-200);border-radius:6px;"></label>
-    <label style="font-size:12px;font-weight:600;color:var(--gray-600);">Group by<br><select id="st-group" onchange="stLoad()" style="padding:8px;border:1px solid var(--gray-200);border-radius:6px;background:white;"><option value="test">Test</option><option value="day">Day</option><option value="month">Month</option></select></label>
-    <label style="font-size:12px;font-weight:600;color:var(--gray-600);">Test<br><select id="st-test" onchange="stUsage()" style="padding:8px;border:1px solid var(--gray-200);border-radius:6px;background:white;max-width:260px;"><option value="">All tests</option></select></label>
+    <label style="font-size:12px;font-weight:600;color:var(--gray-600);">Report<br><select id="st-view" onchange="stLoad()" style="padding:8px;border:1px solid var(--gray-200);border-radius:6px;background:white;"><option value="summary">Summary</option><option value="results">Detailed results</option></select></label>
+    <label id="st-group-box" style="font-size:12px;font-weight:600;color:var(--gray-600);">Group by<br><select id="st-group" onchange="stLoad()" style="padding:8px;border:1px solid var(--gray-200);border-radius:6px;background:white;"><option value="test">Test</option><option value="day">Day</option><option value="month">Month</option></select></label>
+    <label style="font-size:12px;font-weight:600;color:var(--gray-600);">Test<br><select id="st-test" onchange="stDetail()?stLoad():stUsage()" style="padding:8px;border:1px solid var(--gray-200);border-radius:6px;background:white;max-width:260px;"><option value="">All tests</option></select></label>
     <button onclick="stExport()" style="padding:9px 16px;background:#16a34a;color:white;border:none;border-radius:6px;font-size:13px;font-weight:600;cursor:pointer;"><i class="fas fa-file-excel"></i> Export Excel</button>
+    <button id="st-print" onclick="stPrint()" style="display:none;padding:9px 16px;background:var(--primary-color);color:white;border:none;border-radius:6px;font-size:13px;font-weight:600;cursor:pointer;"><i class="fas fa-print"></i> Print</button>
   </div>
   <div id="st-body" style="overflow-x:auto;"></div>
   <div id="st-usage" style="margin-top:16px;"></div>
@@ -2897,34 +3425,143 @@ async function stUsage(){
     if(!j.success) throw new Error(j.message);
     sel.innerHTML = '<option value="">All tests</option>' + j.data.tests.map(t => `<option value="${labEsc(t)}"${t===cur?' selected':''}>${labEsc(t)}</option>`).join('');
     const rows = j.data.rows;
-    box.innerHTML = !cur ? '' : `<div style="font-weight:600;margin-bottom:8px;">${labEsc(cur)}: used ${rows.length} time(s) in this period</div>`
+    box.innerHTML = !cur || stDetail() ? '' : `<div style="font-weight:600;margin-bottom:8px;">${labEsc(cur)}: used ${rows.length} time(s) in this period</div>`
       + (rows.length ? `<table style="width:100%;border-collapse:collapse;font-size:13px;"><thead><tr style="background:var(--gray-50);"><th style="padding:8px 10px;text-align:left;">#</th><th style="padding:8px 10px;text-align:left;">Date</th><th style="padding:8px 10px;text-align:left;">Time</th><th style="padding:8px 10px;text-align:left;">Status</th></tr></thead><tbody>`
         + rows.map((r,i) => `<tr><td style="padding:7px 10px;border-bottom:1px solid var(--gray-100);">${i+1}</td><td style="padding:7px 10px;border-bottom:1px solid var(--gray-100);">${labEsc(r.ordered_at.substring(0,10))}</td><td style="padding:7px 10px;border-bottom:1px solid var(--gray-100);">${labEsc(r.ordered_at.substring(11,19))}</td><td style="padding:7px 10px;border-bottom:1px solid var(--gray-100);">${labEsc(r.status)}</td></tr>`).join('') + '</tbody></table>' : '');
   }catch(e){ box.innerHTML = '<div style="color:var(--danger-color);">Error: ' + labEsc(e.message) + '</div>'; }
 }
+// ---- Detailed results: each completed examination with all its parameters ----
+let stRes = [], stPage = 1, stReq = 0;
+const ST_PAGE = 25, stV = id => document.getElementById(id), stDetail = () => stV('st-view').value === 'results';
+const stColor = f => ({Positive:'#dc2626',Abnormal:'#dc2626',Low:'#dc2626',High:'#dc2626',Negative:'#059669',Normal:'#059669'})[f] || 'inherit';
+async function stLoadResults(req){
+  const body = stV('st-body');
+  stRes = [];
+  body.innerHTML = '<div style="padding:30px;text-align:center;color:var(--gray-400);">Loading...</div>';
+  try{
+    const j = await (await fetch(labBasePath + '/api.php?' + new URLSearchParams({endpoint:'lab/lab', action:'results_report', date_from:stV('st-from').value, date_to:stV('st-to').value, test:stV('st-test').value}))).json();
+    if(req !== stReq) return;   // dates or report changed meanwhile
+    if(!j.success) throw new Error(j.message);
+    stRes = j.data; stPage = 1; stShowResults();
+  }catch(e){ if(req === stReq) body.innerHTML = '<div style="padding:20px;color:var(--danger-color);">Error: ' + labEsc(e.message) + '</div>'; }
+}
+function stResultsTable(list){
+  const td = 'padding:7px 10px;border-bottom:1px solid #e5e7eb;vertical-align:top;';
+  return `<table style="width:100%;border-collapse:collapse;font-size:12.5px;"><thead><tr style="background:#f9fafb;">${['Date','Patient','Test','Parameter','Result','Unit','Normal','Conclusion'].map(h=>`<th style="padding:8px 10px;text-align:left;border-bottom:1px solid #e5e7eb;font-size:12px;">${h}</th>`).join('')}</tr></thead>` + list.map(r=>{
+    const rows = r.results.length ? r.results : [{name:'',value:'',unit:'',range:'',flag:''}], n = rows.length;
+    return '<tbody>' + rows.map((x,i)=>'<tr>' + (i ? '' : `<td rowspan="${n}" style="${td}white-space:nowrap;">${labEsc((r.ordered_at||'').substring(0,16))}</td>
+      <td rowspan="${n}" style="${td}"><b>${labEsc(r.patient_name)}</b><div style="font-size:11px;color:#6b7280;">${labEsc(r.patient_no||'')} · ${patAgeText(r.date_of_birth)||'—'} / ${labEsc(r.gender||'—')}</div></td>
+      <td rowspan="${n}" style="${td}"><b>${labEsc(r.test)}</b><div style="font-size:11px;color:#6b7280;">Requested by ${labEsc(r.ordered_by_name||'—')}<br>Tested by ${labEsc(r.completed_by_name||'—')}</div></td>`)
+      + (x.note ? `<td colspan="5" style="${td}"><b>Note:</b> ${labEsc(x.value)}</td>` : `<td style="${td}">${labEsc(x.name)}</td><td style="${td}font-weight:700;white-space:pre-wrap;">${labEsc(x.value||'—')}</td><td style="${td}">${labEsc(x.unit)}</td><td style="${td}">${labEsc(x.range)}</td><td style="${td}font-weight:700;color:${stColor(x.flag)};">${labEsc(x.flag)}</td>`) + '</tr>').join('') + '</tbody>';
+  }).join('') + '</table>';
+}
+function stShowResults(){
+  const pages = Math.max(1, Math.ceil(stRes.length / ST_PAGE)); stPage = Math.min(Math.max(1, stPage), pages);
+  const btn = 'padding:6px 12px;border:1px solid var(--gray-200);background:white;border-radius:6px;cursor:pointer;font-size:12px;';
+  stV('st-body').innerHTML = stRes.length ? `<div style="font-size:13px;color:var(--gray-600);margin-bottom:8px;">${stRes.length} examination(s) with results</div>` + stResultsTable(stRes.slice((stPage-1)*ST_PAGE, stPage*ST_PAGE))
+    + (pages > 1 ? `<div style="display:flex;gap:10px;align-items:center;justify-content:flex-end;margin-top:12px;font-size:12px;"><button ${stPage===1?'disabled':''} onclick="stPage--;stShowResults()" style="${btn}">Previous</button>Page ${stPage} of ${pages}<button ${stPage===pages?'disabled':''} onclick="stPage++;stShowResults()" style="${btn}">Next</button></div>` : '')
+    : '<div style="padding:30px;text-align:center;color:var(--gray-400);">No completed results in this period.</div>';
+}
+function stPrint(){
+  if(!stRes.length) return alert('Nothing to print.');
+  const w = window.open('', '_blank'); if(!w) return alert('The browser blocked the print window. Allow pop-ups for this site.');
+  w.document.write(`<html><head><title>Laboratory results</title><style>body{font-family:Arial,sans-serif;margin:20px;}@page{size:A4 landscape;margin:10mm;}thead{display:table-header-group;}tr{break-inside:avoid;}</style></head><body><h2 style="margin:0 0 4px;font-size:18px;">Laboratory results${stV('st-test').value ? ': ' + labEsc(stV('st-test').value) : ''}</h2><p style="margin:0 0 12px;font-size:13px;">${labEsc(stV('st-from').value)} to ${labEsc(stV('st-to').value)} · ${stRes.length} examination(s)</p>${stResultsTable(stRes)}</body></html>`);
+  w.document.close(); w.focus(); w.print();
+}
+// ---- Summary: patients by age on the day of the exam and sex ----
+const ST_BANDS = [['a1','0-4 years'],['a2','5-15 years'],['a3','16+ years']], ST_PAT = ST_BANDS.flatMap(([b]) => [b+'m', b+'f']);
+const stUnknown = () => stRows.some(r => r.patients.unknown);   // column shown only when a patient has no usable age or sex
+const stCellOf = r => { const a = r.age_at_order == null ? -1 : +r.age_at_order, s = {male:'m',female:'f'}[r.gender]; return a < 0 || !s ? 'unknown' : (a <= 4 ? 'a1' : a <= 15 ? 'a2' : 'a3') + s; };
+
+// Click on an exam: everything about it opens under its row, a second click closes it
+async function stToggle(i){
+  const row = stV('st-row-' + i), btn = stV('st-btn-' + i), open = stV('st-more-' + i);
+  if(open){ open.remove(); btn.setAttribute('aria-expanded', 'false'); btn.firstElementChild.className = 'fas fa-chevron-right'; return; }
+  btn.setAttribute('aria-expanded', 'true'); btn.firstElementChild.className = 'fas fa-chevron-down';
+  const tr = document.createElement('tr'); tr.id = 'st-more-' + i;
+  tr.innerHTML = '<td colspan="' + row.cells.length + '" style="padding:14px 16px;background:var(--gray-50);border-bottom:1px solid var(--gray-200);">Loading...</td>';
+  row.after(tr);
+  try{
+    const j = await (await fetch(labBasePath + '/api.php?' + new URLSearchParams({endpoint:'lab/lab', action:'results_report', date_from:stV('st-from').value, date_to:stV('st-to').value, test:stRows[i].label}))).json();
+    if(!tr.isConnected) return;   // closed, or the table was reloaded meanwhile
+    if(!j.success) throw new Error(j.message);
+    tr.cells[0].innerHTML = stMoreHtml(stRows[i], j.data, i);
+  }catch(e){ if(tr.isConnected) tr.cells[0].innerHTML = '<span style="color:var(--danger-color);">Error: ' + labEsc(e.message) + '</span>'; }
+}
+function stMoreHtml(row, list, i){
+  const td = 'padding:6px 10px;border-bottom:1px solid var(--gray-100);', c = td + 'text-align:center;', h = 'margin:0 0 6px;font-size:13px;font-weight:700;';
+  const table = (heads, body) => '<table style="width:100%;border-collapse:collapse;font-size:12.5px;background:white;"><thead><tr>' + heads.map((t, n) => '<th style="' + td + 'font-size:12px;text-align:' + (n && !['Patient','Result','Answer and number of times'].includes(t) ? 'center' : 'left') + ';">' + t + '</th>').join('') + '</tr></thead><tbody>' + body + '</tbody></table>';
+  // 1. Patients requested, and completed examinations by outcome, per age group and sex
+  const outs = ['Positive','Negative','Not stated'].filter(o => o !== 'Not stated' || list.some(r => r.outcome === o));
+  const posneg = list.some(r => r.outcome), cnt = {};
+  list.forEach(r => { const k = stCellOf(r); cnt[k] = cnt[k] || {done:0}; cnt[k].done++; if(r.outcome) cnt[k][r.outcome] = (cnt[k][r.outcome] || 0) + 1; });
+  const keys = ST_BANDS.flatMap(([b, t]) => [[b+'m', t, 'Male'], [b+'f', t, 'Female']]);
+  if(row.patients.unknown || cnt.unknown) keys.push(['unknown', 'Age or sex not recorded', '']);
+  const line = (a, b, vals, st) => '<tr style="' + (st||'') + '"><td style="' + td + '">' + a + '</td><td style="' + c + '">' + b + '</td>' + vals.map(v => '<td style="' + c + '">' + v + '</td>').join('') + '</tr>';
+  const vals = k => [row.patients[k] || 0, (cnt[k]||{}).done || 0, ...(posneg ? outs.map(o => (cnt[k]||{})[o] || 0) : [])];
+  const tot = keys.map(([k]) => vals(k)).reduce((a, v) => a.map((x, n) => x + v[n]));
+  const ages = table(['Age', 'Sex', 'Patients', 'Completed exams', ...(posneg ? outs : [])], keys.map(([k, t, s]) => line(t, s, vals(k))).join('') + line('Total', '', tot, 'font-weight:700;'));
+  // 2. What was found: each parameter with how often each answer was given (measured values as Low / Normal / High)
+  const par = new Map();
+  list.forEach(r => r.results.forEach(x => {
+    if(x.note || !x.value) return;
+    const v = ['Low','Normal','High'].includes(x.flag) && x.type !== 'text' && !isNaN(String(x.value).replace(',', '.')) ? x.flag : x.value, k = v.toLowerCase().replace(/\s+/g, ' ');
+    if(!par.has(x.name)) par.set(x.name, new Map());
+    const m = par.get(x.name); if(!m.has(k)) m.set(k, {v, n:0, flag:x.flag}); m.get(k).n++;
+  }));
+  const found = [...par].map(([name, m]) => {
+    const all = [...m.values()].sort((a, b) => b.n - a.n), more = all.slice(12).reduce((a, x) => a + x.n, 0);
+    return '<tr><td style="' + td + 'vertical-align:top;font-weight:600;">' + labEsc(name) + '</td><td style="' + td + '">' + all.slice(0, 12).map(x => '<div style="display:flex;justify-content:space-between;gap:16px;"><span style="color:' + stColor(x.flag) + ';overflow-wrap:anywhere;">' + labEsc(x.v) + '</span><b>' + x.n + '</b></div>').join('') + (more ? '<div style="display:flex;justify-content:space-between;"><span>Other answers</span><b>' + more + '</b></div>' : '') + '</td></tr>';
+  }).join('');
+  // 3. The latest examinations one by one
+  const last = list.slice(0, 20);
+  const exams = last.map(r => '<tr><td style="' + td + 'white-space:nowrap;">' + labEsc((r.ordered_at||'').substring(0,16)) + '</td><td style="' + td + '"><b>' + labEsc(r.patient_name||'—') + '</b> <span style="color:var(--gray-500);">' + labEsc(r.patient_no||'') + '</span></td><td style="' + c + '">' + (r.age_at_order == null ? '—' : r.age_at_order < 1 ? 'under 1' : labEsc(r.age_at_order)) + '</td><td style="' + c + '">' + labEsc(r.gender||'—') + '</td><td style="' + td + 'overflow-wrap:anywhere;">'
+    + r.results.filter(x => x.value).map(x => (x.note ? 'Note' : labEsc(x.name)) + ': <b style="color:' + stColor(x.flag) + ';">' + labEsc(x.value) + '</b> ' + labEsc(x.unit)).join('<br>') + '</td><td style="' + c + 'font-weight:700;color:' + stColor(r.outcome) + ';">' + labEsc(r.outcome||'—') + '</td></tr>').join('');
+  return '<div style="display:flex;flex-wrap:wrap;gap:18px;"><div style="flex:1 1 380px;min-width:0;"><h4 style="' + h + '">Patients by age and sex</h4>' + ages + '</div>'
+    + '<div style="flex:1 1 320px;min-width:0;"><h4 style="' + h + '">What was found</h4>' + (found ? table(['Parameter', 'Answer and number of times'], found) : '<div style="color:var(--gray-500);">No completed result in this period.</div>') + '</div></div>'
+    + (list.length ? '<h4 style="' + h + 'margin-top:16px;">' + (list.length > last.length ? 'Latest ' + last.length + ' of ' + list.length + ' completed examinations' : 'Completed examinations (' + list.length + ')') + '</h4>'
+      + table(['Date', 'Patient', 'Age (years)', 'Sex', 'Result', 'Conclusion'], exams)
+      + '<button type="button" onclick="stAllResults(' + i + ')" style="margin-top:10px;padding:7px 14px;border:1px solid var(--gray-300);background:white;border-radius:6px;cursor:pointer;font-size:12.5px;font-weight:600;">Open all results of this exam</button>' : '');
+}
+// The "Detailed results" report of one exam, where it can be printed and exported
+function stAllResults(i){
+  const t = stRows[i].label, sel = stV('st-test');
+  if(![...sel.options].some(o => o.value === t)) sel.add(new Option(t, t));
+  sel.value = t; stV('st-view').value = 'results'; stLoad();
+}
 async function stLoad(){
+  const req = ++stReq;
+  stV('st-group-box').style.display = stDetail() ? 'none' : ''; stV('st-print').style.display = stDetail() ? '' : 'none';
   stUsage();
+  if(stDetail()) return stLoadResults(req);
   const q =new URLSearchParams({endpoint:'lab/lab', action:'statistics', date_from:document.getElementById('st-from').value, date_to:document.getElementById('st-to').value, group:document.getElementById('st-group').value});
   const body = document.getElementById('st-body');
   try{
     const j = await (await fetch(labBasePath + '/api.php?' + q)).json();
+    if(req !== stReq) return;
     if(!j.success) throw new Error(j.message);
     stRows = j.data || [];
+    const byTest = stV('st-group').value === 'test';
     const cols = ['total','completed','in_progress','pending','cancelled'];
-    const sum = k => stRows.reduce((a, r) => a + (+r[k] || 0), 0);
+    const sum = k => stRows.reduce((a, r) => a + (+r[k] || 0), 0), pats = stUnknown() ? [...ST_PAT, 'unknown'] : ST_PAT;
+    const num = 'padding:7px 10px;text-align:center;border-bottom:1px solid var(--gray-100);';
     const th = 'padding:8px 10px;text-align:center;border-bottom:1px solid var(--gray-200);font-size:12px;';
     const first = {test:'Test',day:'Date',month:'Month'}[document.getElementById('st-group').value];
-    body.innerHTML = stRows.length ? `<table style="width:100%;border-collapse:collapse;font-size:13px;"><thead><tr style="background:var(--gray-50);"><th style="${th}text-align:left;">${first}</th><th style="${th}">Total</th><th style="${th}">Completed</th><th style="${th}">In Progress</th><th style="${th}">Pending</th><th style="${th}">Cancelled</th></tr></thead><tbody>`
-      + stRows.map(r => `<tr><td style="padding:7px 10px;border-bottom:1px solid var(--gray-100);">${labEsc(r.label)}</td>` + cols.map(k => `<td style="padding:7px 10px;text-align:center;border-bottom:1px solid var(--gray-100);">${r[k]}</td>`).join('') + '</tr>').join('')
-      + `<tr style="font-weight:700;background:var(--gray-50);"><td style="padding:8px 10px;">Total</td>` + cols.map(k => `<td style="padding:8px 10px;text-align:center;">${sum(k)}</td>`).join('') + '</tr></tbody></table>'
+    body.innerHTML = stRows.length ? `<div style="font-size:12.5px;color:var(--gray-600);margin-bottom:8px;">${byTest ? 'Click an exam to see more about it. ' : ''}Age groups count patients (M = male, F = female), by age on the day of the exam, without cancelled exams. A patient counts once per row, so the Total row can count one patient several times.</div><table style="width:100%;border-collapse:collapse;font-size:13px;"><thead><tr style="background:var(--gray-50);"><th rowspan="2" style="${th}text-align:left;">${first}</th>${['Total','Completed','In Progress','Pending','Cancelled'].map(t => `<th rowspan="2" style="${th}">${t}</th>`).join('')}${ST_BANDS.map(b => `<th colspan="2" style="${th}white-space:nowrap;border-left:1px solid var(--gray-200);">${b[1]}</th>`).join('')}${stUnknown() ? `<th rowspan="2" style="${th}">Age or sex not recorded</th>` : ''}${byTest ? `<th rowspan="2" style="${th}text-align:left;">Results</th>` : ''}</tr><tr style="background:var(--gray-50);">${ST_BANDS.map(() => `<th style="${th}border-left:1px solid var(--gray-200);">M</th><th style="${th}">F</th>`).join('')}</tr></thead><tbody>`
+      + stRows.map((r, i) => (byTest ? `<tr id="st-row-${i}" onclick="stToggle(${i})" style="cursor:pointer;"><td style="padding:7px 10px;border-bottom:1px solid var(--gray-100);"><button type="button" id="st-btn-${i}" aria-expanded="false" style="background:none;border:none;padding:0;font:inherit;color:var(--primary-color);font-weight:600;text-align:left;cursor:pointer;"><i class="fas fa-chevron-right" style="font-size:10px;width:14px;"></i>${labEsc(r.label)}</button></td>` : `<tr><td style="padding:7px 10px;border-bottom:1px solid var(--gray-100);">${labEsc(r.label)}</td>`) + cols.map(k => `<td style="${num}">${r[k]}</td>`).join('') + pats.map(k => `<td style="${num}">${r.patients[k]}</td>`).join('') + (byTest ? `<td style="padding:7px 10px;border-bottom:1px solid var(--gray-100);">${labEsc(r.outcome||'')}</td>` : '') + '</tr>').join('')
+      + `<tr style="font-weight:700;background:var(--gray-50);"><td style="padding:8px 10px;">Total</td>` + cols.map(k => `<td style="padding:8px 10px;text-align:center;">${sum(k)}</td>`).join('') + pats.map(k => `<td style="padding:8px 10px;text-align:center;">${stRows.reduce((a, r) => a + r.patients[k], 0)}</td>`).join('') + (byTest ? '<td></td>' : '') + '</tr></tbody></table>'
       : '<div style="padding:30px;text-align:center;color:var(--gray-400);">No lab tests in this period.</div>';
   }catch(e){ body.innerHTML = '<div style="padding:20px;color:var(--danger-color);">Error: ' + labEsc(e.message) + '</div>'; }
 }
 function stExport(){
+  if(stDetail()) return labDownloadExcel('Lab_Results_' + stV('st-from').value + '_to_' + stV('st-to').value, 'Results',
+    ['Date', 'Patient', 'Patient No.', 'Age', 'Gender', 'Visit No.', 'Test', 'Parameter', 'Result', 'Unit', 'Normal', 'Conclusion', 'Requested by', 'Tested by'],
+    stRes.flatMap(r => r.results.map(x => [(r.ordered_at||'').substring(0,16), r.patient_name, r.patient_no, patAgeText(r.date_of_birth), r.gender, r.visit_no, r.test, x.name, x.value, x.unit, x.range, x.flag, r.ordered_by_name, r.completed_by_name])));
+  const byTest = stV('st-group').value === 'test';
   const first = {test:'Test',day:'Date',month:'Month'}[document.getElementById('st-group').value];
   labDownloadExcel('Lab_Statistics_' + document.getElementById('st-from').value + '_to_' + document.getElementById('st-to').value, 'Statistics',
-    [first, 'Total', 'Completed', 'In Progress', 'Pending', 'Cancelled'],
-    stRows.map(r => [r.label, +r.total, +r.completed, +r.in_progress, +r.pending, +r.cancelled]));
+    [first, 'Total', 'Completed', 'In Progress', 'Pending', 'Cancelled', ...ST_BANDS.flatMap(b => [b[1] + ' male', b[1] + ' female']), ...(stUnknown() ? ['Age or sex not recorded'] : []), ...(byTest ? ['Results'] : [])],
+    stRows.map(r => [r.label, +r.total, +r.completed, +r.in_progress, +r.pending, +r.cancelled, ...ST_PAT.map(k => r.patients[k]), ...(stUnknown() ? [r.patients.unknown] : []), ...(byTest ? [r.outcome||''] : [])]));
 }
 stLoad();
 </script>

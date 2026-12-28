@@ -13,6 +13,7 @@ if (!empty($_GET['visit_id'])) {
 }
 require_once __DIR__ . '/includes/header.php';
 require_once __DIR__ . '/includes/consult_schema.php';
+require_once __DIR__ . '/includes/beri_employee.php';
 consult_ensure_schema($pdo); // self-heals: diagnosis_recurrence_flags, dental X-ray services under Imaging
 
 // Check if user is an administrator (can see prices and restricted sections)
@@ -51,12 +52,18 @@ if (!$visitId) {
 
 // Doctor from another department/doctor's patient: no consultation form, read-only summary modal instead
 require_once __DIR__ . '/includes/auth.php';
+require_once __DIR__ . '/includes/dept_scope.php';
+if (!ds_can_open($pdo, $visitId)) {   // a doctor opens only the patients of their own department
+    echo '<div style="padding:60px;text-align:center;color:var(--gray-500);"><h2><i class="fas fa-lock"></i> Patient of another department</h2><p>You can open only the patients of your own department.</p><a href="department.php" style="color:var(--primary-color);">← Back to Department</a></div>';
+    require_once __DIR__ . '/includes/footer.php';
+    exit;
+}
 if (!canAccessVisit($pdo, $visitId)) {
     $h = fn($v) => htmlspecialchars((string)($v ?? '') !== '' ? (string)$v : '—');
     $s = $pdo->prepare("SELECT p.*, v.id AS vid FROM visits v JOIN patients p ON p.id = v.patient_id WHERE v.id = ?");
     $s->execute([$visitId]);
     $pt = $s->fetch(PDO::FETCH_ASSOC) ?: [];
-    $s = $pdo->prepare("SELECT id, visit_no, visit_date, visit_type, status, chief_complaint, notes FROM visits WHERE patient_id = ? ORDER BY visit_date DESC, id DESC");
+    $s = $pdo->prepare("SELECT id, visit_no, visit_date, visit_type, status, chief_complaint, notes FROM visits WHERE patient_id = ? AND " . ds_sql($pdo, 'id', $visitId) . " ORDER BY visit_date DESC, id DESC");
     $s->execute([(int)($pt['id'] ?? 0)]);
     $visits = $s->fetchAll(PDO::FETCH_ASSOC);
     $qd = $pdo->prepare("SELECT d.name AS dept, CONCAT(u.first_name,' ',u.last_name) AS doc, h.status
@@ -92,7 +99,7 @@ if (!canAccessVisit($pdo, $visitId)) {
         <?php foreach ($qc->fetchAll(PDO::FETCH_ASSOC) as $c): ?>
           <?= $sec('Consultation — ' . $h($c['dept']) . ' · ' . $h($c['doctor_name']) . ' · ' . $h($c['created_at'])) ?>
           <?= $row('Vitals', 'BP ' . ($c['bp_systolic'] ?? '—') . '/' . ($c['bp_diastolic'] ?? '—') . ', Pulse ' . ($c['pulse'] ?? '—') . ', Temp ' . ($c['temperature'] ?? '—') . ', SpO₂ ' . ($c['oxygen_sat'] ?? '—') . ', Wt ' . ($c['weight'] ?? '—') . ', Ht ' . ($c['height'] ?? '—')) ?>
-          <?= $row('Complaint', $c['chief_complaint']) . $row('History', $c['history']) . $row('Examination', $c['examination']) . $row('Diagnosis', trim(($c['diagnosis'] ?? '') . ' ' . ($c['icd_code'] ?? ''))) . $row('Treatment plan', $c['treatment_plan']) . $row('Outcome', $c['outcome']) . $row('Notes', $c['notes']) ?>
+          <?= $row('Complaint', $c['chief_complaint']) . $row('History', $c['history']) . $row('Examination', $c['examination']) . $row('Echographic', $c['echographic'] ?? '') . $row('Diagnosis', trim(($c['diagnosis'] ?? '') . ' ' . ($c['icd_code'] ?? ''))) . $row('Treatment plan', $c['treatment_plan']) . $row('Outcome', $c['outcome']) . $row('Notes', $c['notes']) ?>
         <?php endforeach; ?>
       </div>
       <?php endforeach; ?>
@@ -119,6 +126,7 @@ document.querySelectorAll('.xv-card').forEach(b => b.onclick = () => {
   <button type="button" onclick="openPatientFile(patientId || (window._currentVisit && window._currentVisit.patient_id))" style="display:inline-flex;align-items:center;gap:8px;padding:8px 16px;background:white;color:var(--gray-700);border:1px solid var(--gray-200);border-radius:8px;font-weight:500;font-size:13px;cursor:pointer;margin-left:8px;">
     <i class="fas fa-folder-open"></i> Patient File
   </button>
+  <?php if (isUserAdmin($pdo)): ?><button type="button" onclick="DSW.open(<?php echo $visitId; ?>)" style="display:inline-flex;align-items:center;gap:8px;padding:8px 16px;background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;border-radius:8px;font-weight:500;font-size:13px;cursor:pointer;margin-left:8px;"><i class="fas fa-user-doctor"></i> Change doctor</button><?php endif; ?>
 </div>
 <?php require __DIR__ . '/includes/patient_file.php'; ?>
 
@@ -165,7 +173,6 @@ document.querySelectorAll('.xv-card').forEach(b => b.onclick = () => {
 </style>
 <nav class="ct-tabs" id="ct-tabs">
   <a class="active" data-tab="consult">Consultation</a>
-  <a data-tab="results">Results<span class="ct-badge" id="ctb-results" style="display:none"></span></a>
   <a data-tab="history">All history</a>
   <a data-tab="meds">Medication<span class="ct-badge" id="ctb-meds" style="display:none"></span></a>
   <a data-tab="invoicing"<?php if (!$canSeeInvoices) echo ' style="display:none"'; ?>>Invoicing<span class="ct-badge" id="ctb-invoicing" style="display:none"></span></a>
@@ -239,12 +246,31 @@ document.querySelectorAll('.xv-card').forEach(b => b.onclick = () => {
   </div>
 </div>
 
-<!-- Audit Trail -->
-<div id="c-audit-trail" style="display:none;background:white;border-radius:var(--radius);padding:14px 20px;box-shadow:var(--shadow);margin-bottom:20px;">
-  <h4 style="font-size:13px;font-weight:600;color:var(--gray-700);margin-bottom:10px;">
-    <i class="fas fa-history" style="color:#7c3aed;"></i> Consultation Audit Trail
-  </h4>
-  <div id="c-audit-trail-rows"></div>
+<!-- Results of this visit (was the Results tab): lab and imaging, then every visit's results on demand -->
+<div id="ct-results" class="ct-panel">
+<!-- Investigation Results (from Lab) -->
+  <div style="margin-bottom:20px;">
+    <h4 style="font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:10px;"><i class="fas fa-flask" style="color:#2563eb;"></i> Lab Investigation Results</h4>
+    <div id="c-lab-results" style="border:1px solid var(--gray-200);border-radius:8px;padding:16px;min-height:60px;">
+      <p style="color:var(--gray-400);font-size:13px;text-align:center;">Loading lab results...</p>
+    </div>
+  </div>
+
+<!-- Investigation Results (from Imaging & Radiology) -->
+  <div style="margin-bottom:20px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h4 style="font-size:14px;font-weight:600;color:#9a3412;margin:0;"><i class="fas fa-x-ray" style="color:#ea580c;"></i> Imaging & Radiology Results</h4>
+      <button onclick="cOpenImagingResultModal(-1)" style="padding:5px 12px;background:#ea580c;color:white;border:none;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;"><i class="fas fa-plus"></i> Add Imaging Result</button>
+    </div>
+    <div id="c-imaging-results" style="border:1px solid var(--gray-200);border-radius:8px;padding:16px;min-height:60px;">
+      <p style="color:var(--gray-400);font-size:13px;text-align:center;">Loading imaging results...</p>
+    </div>
+  </div>
+
+  <details style="margin-top:4px;">
+    <summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--gray-700);"><i class="fas fa-folder-open" style="color:var(--primary-color);"></i> All results of this patient (every visit) and nurse procedures</summary>
+    <div id="ct-results-list" style="margin-top:10px;"></div>
+  </details>
 </div>
 
 <!-- ============================================
@@ -255,26 +281,43 @@ document.querySelectorAll('.xv-card').forEach(b => b.onclick = () => {
 
   <!-- Chief Complaints -->
   <div style="margin-bottom:18px;">
-    <label style="display:block;font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:6px;">1. Chief Complaints <span id="sv-f-complaints" style="font-size:11px;font-weight:500;color:#059669;margin-left:6px;"></span></label>
+    <label style="display:block;font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:6px;">1. Chief Complaints <span style="color:#dc2626;">*</span> <span id="sv-f-complaints" style="font-size:11px;font-weight:500;color:#059669;margin-left:6px;"></span></label>
     <div style="display:flex;gap:8px;"><textarea id="f-complaints" rows="3" placeholder="Enter the patient's main complaints..." style="flex:1;min-width:0;padding:12px 14px;border:1px solid var(--gray-200);border-radius:8px;font-size:14px;resize:vertical;"></textarea></div>
   </div>
 
   <!-- Past medical history -->
   <div style="margin-bottom:18px;">
-    <label style="display:block;font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:6px;">2. Past medical history <span id="sv-f-past-history" style="font-size:11px;font-weight:500;color:#059669;margin-left:6px;"></span></label>
+    <label style="display:block;font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:6px;">2. Past medical history <span style="color:#dc2626;">*</span> <span id="sv-f-past-history" style="font-size:11px;font-weight:500;color:#059669;margin-left:6px;"></span></label>
     <div style="display:flex;gap:8px;"><textarea id="f-past-history" rows="3" placeholder="Previous medical history, surgeries, allergies..." style="flex:1;min-width:0;padding:12px 14px;border:1px solid var(--gray-200);border-radius:8px;font-size:14px;resize:vertical;"></textarea></div>
+  </div>
+
+  <!-- Antecedents -->
+  <div style="margin-bottom:18px;">
+    <label style="display:block;font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:6px;">3. Antecedents <span style="color:#dc2626;">*</span> <span id="sv-f-antecedents" style="font-size:11px;font-weight:500;color:#059669;margin-left:6px;"></span></label>
+    <div style="display:flex;gap:8px;"><textarea id="f-antecedents" rows="3" placeholder="Family, social, obstetric, surgical antecedents..." style="flex:1;min-width:0;padding:12px 14px;border:1px solid var(--gray-200);border-radius:8px;font-size:14px;resize:vertical;"></textarea></div>
+  </div>
+
+  <!-- Complement d&rsquo;Anamn&egrave;se -->
+  <div style="margin-bottom:18px;">
+    <label style="display:block;font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:6px;">4. Complement d&rsquo;Anamn&egrave;se <span style="color:#dc2626;">*</span> <span id="sv-f-complement-anamnese" style="font-size:11px;font-weight:500;color:#059669;margin-left:6px;"></span></label>
+    <div style="display:flex;gap:8px;"><textarea id="f-complement-anamnese" rows="3" placeholder="Additional history taken from the patient..." style="flex:1;min-width:0;padding:12px 14px;border:1px solid var(--gray-200);border-radius:8px;font-size:14px;resize:vertical;"></textarea></div>
   </div>
 
   <!-- Physical Examination -->
   <div id="blk-physical" style="margin-bottom:18px;">
-    <label style="display:block;font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:6px;">3. Physical Examination <span id="sv-f-physical-exam" style="font-size:11px;font-weight:500;color:#059669;margin-left:6px;"></span></label>
+    <label style="display:block;font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:6px;">5. Physical Examination <span style="color:#dc2626;">*</span> <span id="sv-f-physical-exam" style="font-size:11px;font-weight:500;color:#059669;margin-left:6px;"></span></label>
     <div style="display:flex;gap:8px;"><textarea id="f-physical-exam" rows="3" placeholder="Findings from physical examination..." style="flex:1;min-width:0;padding:12px 14px;border:1px solid var(--gray-200);border-radius:8px;font-size:14px;resize:vertical;"></textarea></div>
   </div>
 
+  <!-- Echographic -->
+  <div style="margin-bottom:18px;">
+    <label for="f-echographic" style="display:block;font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:6px;">6. Echographic <span style="font-size:12px;color:var(--gray-400);font-weight:400;">(optional; may be filled by the doctor who takes over)</span> <span id="sv-f-echographic" style="font-size:11px;font-weight:500;color:#059669;margin-left:6px;"></span></label>
+    <div style="display:flex;gap:8px;"><textarea id="f-echographic" rows="3" placeholder="Echographic (ultrasound) findings..." style="flex:1;min-width:0;padding:12px 14px;border:1px solid var(--gray-200);border-radius:8px;font-size:14px;resize:vertical;"></textarea></div>
+  </div>
 
   <!-- Differential Diagnosis -->
   <div style="margin-bottom:18px;">
-    <label style="display:block;font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:6px;">4. Differential Diagnosis <span id="sv-f-diff-diagnosis" style="font-size:11px;font-weight:500;color:#059669;margin-left:6px;"></span></label>
+    <label style="display:block;font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:6px;">7. Differential Diagnosis <span style="color:#dc2626;">*</span> <span id="sv-f-diff-diagnosis" style="font-size:11px;font-weight:500;color:#059669;margin-left:6px;"></span></label>
     <div style="display:flex;gap:8px;"><textarea id="f-diff-diagnosis" rows="3" placeholder="Possible diagnoses..." style="flex:1;min-width:0;padding:12px 14px;border:1px solid var(--gray-200);border-radius:8px;font-size:14px;resize:vertical;"></textarea></div>
   </div>
 </div>
@@ -366,7 +409,7 @@ document.querySelectorAll('.xv-card').forEach(b => b.onclick = () => {
   <!-- data holder only (feeds Billing List + duplicate guard); visible table removed -->
 
 <div data-collapsible="lab" style="display:none;background:white;border-radius:var(--radius);padding:20px 24px;box-shadow:var(--shadow);margin-bottom:16px;">
-  <label style="display:block;font-size:15px;font-weight:700;color:var(--gray-800);margin:0 0 8px;">5. Lab Test</label>
+  <label style="display:block;font-size:15px;font-weight:700;color:var(--gray-800);margin:0 0 8px;">Lab Test</label>
   <!-- Lab Test Panel -->
   <div id="ord-panel-lab" style="margin-bottom:4px;">
     <div id="ord-box-lab" onclick="ordToggle('lab')" style="display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px;padding:6px 12px;border:1px solid #93c5d8;border-radius:6px;background:white;cursor:pointer;">
@@ -421,7 +464,7 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 </script>
 <div data-collapsible="med" style="display:none;background:white;border-radius:var(--radius);padding:20px 24px;box-shadow:var(--shadow);margin-bottom:16px;">
-  <label style="display:block;font-size:15px;font-weight:700;color:var(--gray-800);margin:0 0 8px;">6. Medication</label>
+  <label style="display:block;font-size:15px;font-weight:700;color:var(--gray-800);margin:0 0 8px;">Medication</label>
   <div id="ord-panel-med" style="margin-bottom:4px;">
     <div id="ord-box-med" onclick="ordToggle('med')" style="display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px;padding:6px 12px;border:1px solid #93c5d8;border-radius:6px;background:white;cursor:pointer;">
       <span style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;flex:1;min-width:0;"><span id="ord-chips-med" style="display:contents;"></span><span id="ord-ph-med" style="color:var(--gray-400);font-size:14px;">Select medication...</span></span>
@@ -449,7 +492,7 @@ document.addEventListener('DOMContentLoaded', () => {
 </div>
 
 <div data-collapsible="proc" style="display:none;background:white;border-radius:var(--radius);padding:20px 24px;box-shadow:var(--shadow);margin-bottom:16px;">
-  <label style="display:block;font-size:15px;font-weight:700;color:var(--gray-800);margin:0 0 8px;">7. Procedure</label>
+  <label style="display:block;font-size:15px;font-weight:700;color:var(--gray-800);margin:0 0 8px;">Procedure</label>
   <div id="ord-panel-proc" style="margin-bottom:4px;">
     <div id="ord-box-proc" onclick="ordToggle('proc')" style="display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px;padding:6px 12px;border:1px solid #93c5d8;border-radius:6px;background:white;cursor:pointer;">
       <span style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;flex:1;min-width:0;"><span id="ord-chips-proc" style="display:contents;"></span><span id="ord-ph-proc" style="color:var(--gray-400);font-size:14px;">Select procedure...</span></span>
@@ -469,7 +512,7 @@ document.addEventListener('DOMContentLoaded', () => {
 </div>
 
 <div data-collapsible="cons" style="display:none;background:white;border-radius:var(--radius);padding:20px 24px;box-shadow:var(--shadow);margin-bottom:16px;">
-  <label style="display:block;font-size:15px;font-weight:700;color:var(--gray-800);margin:0 0 8px;">8. Consumables</label>
+  <label style="display:block;font-size:15px;font-weight:700;color:var(--gray-800);margin:0 0 8px;">Consumables</label>
   <div id="ord-panel-cons" style="margin-bottom:4px;">
     <div id="ord-box-cons" onclick="ordToggle('cons')" style="display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px;padding:6px 12px;border:1px solid #93c5d8;border-radius:6px;background:white;cursor:pointer;">
       <span style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;flex:1;min-width:0;"><span id="ord-chips-cons" style="display:contents;"></span><span id="ord-ph-cons" style="color:var(--gray-400);font-size:14px;">Select consumable...</span></span>
@@ -489,7 +532,7 @@ document.addEventListener('DOMContentLoaded', () => {
 </div>
 
 <div data-collapsible="img" style="display:none;background:white;border-radius:var(--radius);padding:20px 24px;box-shadow:var(--shadow);margin-bottom:16px;">
-  <label style="display:block;font-size:15px;font-weight:700;color:var(--gray-800);margin:0 0 8px;">9. Imaging</label>
+  <label style="display:block;font-size:15px;font-weight:700;color:var(--gray-800);margin:0 0 8px;">Imaging</label>
   <div id="ord-panel-img" style="margin-bottom:4px;">
     <div id="ord-box-img" onclick="ordToggle('img')" style="display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px;padding:6px 12px;border:1px solid #93c5d8;border-radius:6px;background:white;cursor:pointer;">
       <span style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;flex:1;min-width:0;"><span id="ord-chips-img" style="display:contents;"></span><span id="ord-ph-img" style="color:var(--gray-400);font-size:14px;">Select imaging...</span></span>
@@ -538,15 +581,32 @@ document.addEventListener('DOMContentLoaded', () => {
   </div>
 
 
+  <!-- Audit Trail: title only, opened on demand -->
+  <div id="c-audit-trail" style="display:none;background:white;border-radius:var(--radius);padding:12px 20px;box-shadow:var(--shadow);margin-bottom:16px;">
+    <div onclick="cAuditToggle()" style="display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none;" title="Show / hide who did what on this consultation">
+      <i class="fas fa-history" style="color:#7c3aed;"></i>
+      <span style="font-size:13px;font-weight:600;color:var(--gray-700);">Consultation Audit Trail</span>
+      <i id="c-audit-chev" class="fas fa-chevron-down" style="margin-left:auto;font-size:11px;color:var(--gray-500);"></i>
+    </div>
+    <div id="c-audit-body" style="display:none;margin-top:10px;"><div id="c-audit-trail-rows"></div></div>
+  </div>
+  <script>
+  function cAuditToggle(){
+    const b = document.getElementById('c-audit-body'), open = b.style.display === 'none';
+    b.style.display = open ? '' : 'none';
+    document.getElementById('c-audit-chev').className = 'fas fa-chevron-' + (open ? 'up' : 'down');
+  }
+  </script>
+
   <!-- Final Diagnosis -->
   <div id="sec-final-dx" style="background:white;border-radius:var(--radius);padding:20px 24px;box-shadow:var(--shadow);margin-bottom:16px;">
-    <label style="display:block;font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:6px;">11. Final Diagnosis <span style="color:#dc2626;">*</span> <span style="font-size:12px;color:var(--gray-400);font-weight:400;">(Required to complete consultation)</span></label>
+    <label style="display:block;font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:6px;">8. Final Diagnosis <span style="color:#dc2626;">*</span> <span style="font-size:12px;color:var(--gray-400);font-weight:400;">(Required to complete consultation)</span></label>
     <div id="diag-box" onclick="diagToggle()" style="display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px;padding:6px 12px;border:1px solid #93c5d8;border-radius:6px;background:white;cursor:pointer;">
       <span style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;flex:1;min-width:0;"><span id="diag-chips" style="display:contents;"></span><span id="diag-ph" style="color:var(--gray-400);font-size:14px;">Select diagnosis...</span></span>
       <i class="fas fa-caret-down" style="color:var(--gray-500);"></i>
     </div>
     <div id="diagnosis-dropdown" style="display:none;border:1px solid var(--gray-200);border-radius:6px;margin-top:4px;background:white;box-shadow:0 4px 6px rgba(0,0,0,0.1);">
-      <div style="padding:8px;border-bottom:1px solid var(--gray-100);"><input type="text" id="f-final-diagnosis" placeholder="Search diagnosis, or type a new one and press Enter..." autocomplete="off" oninput="searchDiagnoses()" onkeydown="if(event.key==='Enter'){event.preventDefault();addNewDiagnosis();}" style="width:100%;padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;outline:none;"></div>
+      <div style="padding:8px;border-bottom:1px solid var(--gray-100);"><input type="text" id="f-final-diagnosis" placeholder="Search the list, or type your own diagnosis and press Enter..." autocomplete="off" oninput="searchDiagnoses()" onkeydown="if(event.key==='Enter'){event.preventDefault();addNewDiagnosis();}" style="width:100%;padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;outline:none;"></div>
       <div id="diag-list" style="max-height:240px;overflow-y:auto;"></div>
     </div>
     <div id="f-recurrence-alerts"></div>
@@ -554,7 +614,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   <!-- Final Prescription -->
   <div id="sec-final-rx" style="background:white;border-radius:var(--radius);padding:20px 24px;box-shadow:var(--shadow);margin-bottom:16px;">
-    <h4 style="font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:10px;"><i class="fas fa-prescription" style="color:#16a34a;"></i> 12. Medication <span style="font-size:12px;font-weight:400;color:var(--gray-500);">(prescribed at discharge, take-home)</span></h4>
+    <h4 style="font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:10px;"><i class="fas fa-prescription" style="color:#16a34a;"></i> 9. Medication <span style="font-size:12px;font-weight:400;color:var(--gray-500);">(prescribed at discharge, take-home)</span></h4>
     <div id="final-rx-items">
       <div class="final-rx-row" style="display:grid;grid-template-columns:2fr 1fr 1fr 1fr 70px 100px auto;gap:10px;margin-bottom:4px;align-items:end;">
         <div>
@@ -593,13 +653,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
   <!-- Prescription -->
   <div data-collapsible="rxprint" style="background:white;border-radius:var(--radius);padding:20px 24px;box-shadow:var(--shadow);margin-bottom:16px;">
-    <h4 style="font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:10px;"><i class="fas fa-print" style="color:#16a34a;"></i> 13. Prescription</h4>
+    <h4 style="font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:10px;"><i class="fas fa-print" style="color:#16a34a;"></i> 10. Prescription</h4>
     <button onclick="printDischargeRx()" style="padding:8px 14px;background:white;color:var(--gray-700);border:1px solid var(--gray-200);border-radius:6px;font-size:12px;cursor:pointer;margin-left:6px;"><i class="fas fa-print"></i> Print discharge prescription</button>
   </div>
 
 <!-- Management and Follow Up (treatment_plan) -->
   <div id="blk-treatment" style="background:white;border-radius:var(--radius);padding:20px 24px;box-shadow:var(--shadow);margin-bottom:16px;">
-    <label style="display:block;font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:6px;"><i class="fas fa-clipboard-list" style="color:var(--primary-color);margin-right:6px;"></i>14. Management and Follow Up</label>
+    <label style="display:block;font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:6px;"><i class="fas fa-clipboard-list" style="color:var(--primary-color);margin-right:6px;"></i>11. Management and Follow Up</label>
     <textarea id="f-treatment-plan" rows="4" placeholder="Treatment plan, management notes, follow-up instructions, next appointment..." style="width:100%;padding:12px 14px;border:1px solid var(--gray-200);border-radius:8px;font-size:14px;resize:vertical;"></textarea>
   </div>
 
@@ -607,7 +667,7 @@ document.addEventListener('DOMContentLoaded', () => {
   <div id="fu-card" data-collapsible="followup" style="margin-bottom:16px;border:1px solid #bfdbfe;background:#f8fbff;border-radius:var(--radius);padding:20px 24px;box-shadow:var(--shadow);">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
       <div>
-        <div style="font-size:14px;font-weight:600;color:var(--gray-800);"><i class="fas fa-calendar-plus" style="color:var(--primary-color);margin-right:6px;"></i>15. Follow-up Appointment (Rendez-vous)</div>
+        <div style="font-size:14px;font-weight:600;color:var(--gray-800);"><i class="fas fa-calendar-plus" style="color:var(--primary-color);margin-right:6px;"></i>12. Follow-up Appointment (Rendez-vous)</div>
         <div style="font-size:12px;color:var(--gray-500);margin-top:2px;">Does the patient need to come back? Book it here, you will be reminded on your dashboard.</div>
       </div>
       <button type="button" onclick="fuOpen()" style="padding:8px 14px;background:var(--primary-color);color:white;border:none;border-radius:6px;font-size:13px;font-weight:500;cursor:pointer;"><i class="fas fa-plus"></i> Schedule follow-up</button>
@@ -629,30 +689,15 @@ document.addEventListener('DOMContentLoaded', () => {
   <div id="c-bill-pending"></div>
   <button id="btn-bill-send" onclick="billSendAll()" disabled style="width:100%;margin-top:12px;padding:10px;background:var(--success-color);color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;"><i class="fas fa-paper-plane"></i> Send to Billing (0)</button>
   <div id="c-bill-sent"></div>
+  <!-- Patient Files: every earlier visit of this patient (a doctor: those of their own department), newest first; a click opens it here (pv-modal), medications first -->
+  <div style="margin-top:18px;padding-top:14px;border-top:1px solid var(--gray-200);">
+    <h4 style="font-size:14px;font-weight:700;color:var(--gray-800);margin-bottom:8px;display:flex;align-items:center;gap:6px;"><i class="fas fa-folder-open" style="color:var(--primary-color);"></i> Patient Files <span id="sf-count" style="margin-left:auto;font-size:11px;font-weight:600;color:var(--gray-500);"></span></h4>
+    <input id="sf-q" oninput="sfRender()" placeholder="Search date, diagnosis, department" style="width:100%;box-sizing:border-box;padding:7px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;margin-bottom:8px;">
+    <div id="sf-list" style="max-height:340px;overflow-y:auto;display:flex;flex-direction:column;gap:6px;"><div style="font-size:12px;color:var(--gray-400);"><i class="fas fa-spinner fa-spin"></i> Loading files…</div></div>
+  </div>
 </div></aside></div><!-- /c-layout -->
 </div><!-- /ct-consult -->
 <script src="js/hosp-invoicing.js?v=<?= filemtime(__DIR__ . '/js/hosp-invoicing.js') ?>"></script>
-<div id="ct-results" class="ct-panel" style="display:none">
-<!-- Investigation Results (from Lab) -->
-  <div style="margin-bottom:20px;">
-    <h4 style="font-size:14px;font-weight:600;color:var(--gray-800);margin-bottom:10px;"><i class="fas fa-flask" style="color:#2563eb;"></i> Lab Investigation Results</h4>
-    <div id="c-lab-results" style="border:1px solid var(--gray-200);border-radius:8px;padding:16px;min-height:60px;">
-      <p style="color:var(--gray-400);font-size:13px;text-align:center;">Loading lab results...</p>
-    </div>
-  </div>
-
-<!-- Investigation Results (from Imaging & Radiology) -->
-  <div style="margin-bottom:20px;">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
-      <h4 style="font-size:14px;font-weight:600;color:#9a3412;margin:0;"><i class="fas fa-x-ray" style="color:#ea580c;"></i> Imaging & Radiology Results</h4>
-      <button onclick="cOpenImagingResultModal(-1)" style="padding:5px 12px;background:#ea580c;color:white;border:none;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer;"><i class="fas fa-plus"></i> Add Imaging Result</button>
-    </div>
-    <div id="c-imaging-results" style="border:1px solid var(--gray-200);border-radius:8px;padding:16px;min-height:60px;">
-      <p style="color:var(--gray-400);font-size:13px;text-align:center;">Loading imaging results...</p>
-    </div>
-  </div>
-
-<div id="ct-results-list"></div></div>
 <div id="ct-history" class="ct-panel" style="display:none"><div id="c-orders-summary" style="display:none"><div id="c-orders-summary-content"></div></div></div>
 <div id="ct-meds" class="ct-panel" style="display:none">
     <!-- Existing Prescriptions for Step 2 -->
@@ -816,7 +861,7 @@ document.addEventListener('DOMContentLoaded', function(){
     const a = e.target.closest('a[data-tab]'); if (!a) return;
     const t = a.dataset.tab;
     document.querySelectorAll('#ct-tabs a').forEach(x => x.classList.toggle('active', x === a));
-    ['consult', 'results', 'history', 'meds', 'invoicing', 'visits'].forEach(k => document.getElementById('ct-' + k).style.display = k === t ? '' : 'none');
+    ['consult', 'history', 'meds', 'invoicing', 'visits'].forEach(k => document.getElementById('ct-' + k).style.display = k === t ? '' : 'none');
     const el = document.getElementById({results: "ct-results-list", meds: "ct-meds-list"}[t] || "ct-" + t);
     if (loaders[t] && loaded[t] && t !== 'visits') loaders[t](el).catch(() => {}); // already shown from cache; refresh quietly on open
     if (loaders[t] && !loaded[t]) {
@@ -872,6 +917,7 @@ document.addEventListener('DOMContentLoaded', function(){
 
 <?php require_once __DIR__ . '/includes/components/imaging_report_modal.php'; ?>
 <script src="js/approved-edit.js?v=<?= filemtime(__DIR__ . '/js/approved-edit.js') ?>"></script>
+<script src="js/field-ownership.js?v=<?= filemtime(__DIR__ . '/js/field-ownership.js') ?>"></script>
 
 <script>
 const visitId = <?php echo $visitId; ?>;
@@ -936,7 +982,7 @@ async function loadLabTests(){
   }catch(e){}
   // Load catalog
   try{
-    const r=await fetch(window.location.origin + _cBase + '/api.php?endpoint=service-catalog&category=lab&visit_id='+visitId);
+    const r=await fetch(window.location.origin + _cBase + '/api.php?endpoint=service-catalog&priced=1&category=lab&visit_id='+visitId);
     const j=await r.json();
     if(j.success&&j.data) labCatalogServices=j.data;
   }catch(e){}
@@ -948,7 +994,7 @@ function labGetPrice(svc){
   return parseFloat(svc.primary_health_facility)||0;
 }
 
-const labSpecialtiesList = ['bacteriology','biochemistry','hematology','immuno-serology','parasitology','molecular','anatomical pathology','blood transfusion'];
+const labSpecialtiesList = ['bacteriology','biochemistry','hematology','immuno-serology','parasitology','molecular','anatomical pathology','blood transfusion','laboratory'];
 
 let labSearchTimer;
 function labSearchTests(input){
@@ -991,20 +1037,8 @@ function labSearchTests(input){
 
 function labSelectTest(el,id,name,price){
   const testKey = name.toLowerCase().trim();
-  if(window._existingVisitItems && (window._existingVisitItems.labNames.has(testKey) || window._existingVisitItems.labIds.has(String(id)))){
-    alert(`Lab test "${name}" is already ordered for this visit.\n\nDuplicate orders for the same lab test are not allowed.`);
-    el.closest('.lab-dropdown').style.display='none';
-    return;
-  }
-  let countOther = 0;
-  document.querySelectorAll('#lab-items .lab-test-id').forEach(inp => {
-    if(inp.value && String(inp.value) === String(id)) countOther++;
-  });
-  if(countOther > 0){
-    alert(`Lab test "${name}" is already selected in this order form.`);
-    el.closest('.lab-dropdown').style.display='none';
-    return;
-  }
+  if(window._existingVisitItems && (window._existingVisitItems.labNames.has(testKey) || window._existingVisitItems.labIds.has(String(id))))
+    mlToastHtml('<b>Note</b>: "'+mlEsc(name)+'" is already on this visit. Added again.',5000); // a repeat test is allowed
 
   const row=el.closest('.lab-row');
   row.querySelector('.lab-test-search').value=name;
@@ -1026,7 +1060,7 @@ async function loadMedications(){
   let items = [];
   try{
     // Load medications (is_medication=1)
-    const r=await fetch(inventoryAPI+'&action=items&medication=1&limit=500');
+    const r=await fetch(inventoryAPI+'&action=items&medication=1&priced=1&limit=500');
     const j=await r.json();
     if(j.success){
       items=j.data.items||j.data||[];
@@ -1061,6 +1095,7 @@ async function loadMedications(){
   }
 }
 
+const BERI_INSURER_ID=<?= beri_insurer_id($pdo) ?>;
 // Calculate drug price based on insurance rules
 function getDrugPrice(itemId){
   const sellingPrice=parseFloat((window._medById||{})[itemId]?.selling_price)||0;
@@ -1069,7 +1104,8 @@ function getDrugPrice(itemId){
     return {total:sellingPrice, patientPays:sellingPrice, insurancePays:0, topup:0, insPrice:0, isExceptional:false, note:'Self-pay'};
   }
 
-  const insRow=window._drugInsPrices.find(p=>p.item_id==itemId);
+  const insRow=window._drugInsPrices.find(p=>p.item_id==itemId)
+    || ((cCompanyId||cInsuranceId)==BERI_INSURER_ID ? {price:sellingPrice} : null);   // BERI insurance covers every drug
   if(!insRow){
     return {total:sellingPrice, patientPays:sellingPrice, insurancePays:0, topup:0, insPrice:0, isExceptional:false, note:'Not in formulary — patient pays full price'};
   }
@@ -1110,15 +1146,16 @@ function getDrugPrice(itemId){
 }
 
 // ============ VALIDATION ============
-// Fields 1-4 are mandatory to complete the consultation
+// Fields 1 to 7 are mandatory except Echographic (6), which a doctor who takes over may fill (also checked by the server)
 function validateStep1(){
-  const req=[['f-complaints','Chief Complaints'],['f-past-history','Past medical history'],['f-physical-exam','Physical Examination'],['f-diff-diagnosis','Differential Diagnosis']];
+  const req=[['f-complaints','Chief Complaints'],['f-past-history','Past medical history'],['f-antecedents','Antecedents'],['f-complement-anamnese','Complement d\'anamnèse'],['f-physical-exam','Physical Examination'],['f-diff-diagnosis','Differential Diagnosis']];
   const al=document.getElementById('c-alert');
   const missing=req.filter(([id])=>!document.getElementById(id).value.trim());
   req.forEach(([id])=>{ document.getElementById(id).style.borderColor=missing.some(m=>m[0]===id)?'#dc2626':''; });
   if(!missing.length){ al.style.display='none'; return true; }
   al.style.background='#fef2f2';al.style.color='#991b1b';
-  al.textContent='Required: '+missing.map(m=>m[1]).join(', ');al.style.display='block';
+  const held=missing.some(([id])=>CFO.heldByFirst(id));
+  al.textContent='Required before completing: '+missing.map(m=>m[1]).join(', ')+(held?' (only the first doctor can fill them)':'');al.style.display='block';
   document.getElementById(missing[0][0]).focus();
   return false;
 }
@@ -1143,12 +1180,12 @@ async function loadPatient(){
         try{ const dj=await (await fetch(visitsAPI+'&action=departments')).json(); const d=(dj.data||[]).find(x=>x.id==reqDeptId); if(d){ v.department_id=reqDeptId; v.department_name=d.name; } }catch(e){}
       }
       cDeptId = v.department_id || 0;
-      // renumber "N. Title" headings so hidden sections leave no gap (1,2,3,4,5...)
+      // number the "N. Title" headings 1, 2, 3... over the whole form, so a hidden section leaves no gap
       let n=0;
-      document.querySelectorAll('#step-2 label,#step-2 h4,#step-3 label,#step-3 h4,#step-3 div').forEach(el=>{
+      document.querySelectorAll('#step-1 label,#step-3 label,#step-3 h4,#step-3 div').forEach(el=>{
         const t=[...el.childNodes].find(c=>c.nodeType===3&&c.nodeValue.trim());
         if(!t||!/^\s*\d+\.\s/.test(t.nodeValue)) return;
-        const hid=el.closest('#sec-lab,#sec-proc'); if(hid&&hid.style.display==='none') return;
+        for(let b=el; b&&b.id!=='step-1'&&b.id!=='step-3'; b=b.parentElement) if(b.style.display==='none') return;
         t.nodeValue=t.nodeValue.replace(/^(\s*)\d+\./,'$1'+(++n)+'.');
       }); // after payment/insurance globals below are set
       cPaymentType = v.payment_type || 'cash';
@@ -1304,7 +1341,7 @@ async function loadConsultEvents(){
     if(!j.success||!j.data.length) return;
     const auditEl=document.getElementById('c-audit-trail'); auditEl.style.display='block';
     let box=document.getElementById('c-audit-events');
-    if(!box){ box=document.createElement('div'); box.id='c-audit-events'; box.style.cssText='margin-top:10px;border-top:2px solid #e5e7eb;padding-top:8px;'; auditEl.appendChild(box); }
+    if(!box){ box=document.createElement('div'); box.id='c-audit-events'; box.style.cssText='margin-top:10px;border-top:2px solid #e5e7eb;padding-top:8px;'; document.getElementById('c-audit-body').appendChild(box); }
     // same user doing the same thing back-to-back = one row: latest time + repeat count
     const evs=[]; j.data.forEach(e=>{ const p=evs[evs.length-1]; if(p&&p.user_name===e.user_name&&p.event===e.event&&(p.detail||'')===(e.detail||'')&&!parseInt(e.is_handover)&&!parseInt(p.is_handover)){ p.n++; if(e.created_at>p.created_at) p.created_at=e.created_at; } else evs.push({...e,n:1}); });
     box.innerHTML='<div style="font-size:12px;font-weight:700;color:#374151;margin-bottom:4px;">Full activity (all users)</div>'+evs.map(e=>`
@@ -1368,7 +1405,10 @@ async function loadExisting(){
 
       if(c.chief_complaint) document.getElementById('f-complaints').value=c.chief_complaint;
       if(c.history) document.getElementById('f-past-history').value=c.history;
+      if(c.antecedents) document.getElementById('f-antecedents').value=c.antecedents;
+      if(c.complement_anamnese) document.getElementById('f-complement-anamnese').value=c.complement_anamnese;
       if(c.examination) document.getElementById('f-physical-exam').value=c.examination;
+      if(c.echographic) document.getElementById('f-echographic').value=c.echographic;
       if(c.differential_diagnosis) document.getElementById('f-diff-diagnosis').value=c.differential_diagnosis;
       if(c.treatment_plan) document.getElementById('f-treatment-plan').value=c.treatment_plan;
       if(c.diagnosis){
@@ -1389,6 +1429,17 @@ async function loadExisting(){
           });
         }
       }
+      // Who wrote each field; others' fields read-only with "Add new" under them; closed visit read-only (js/field-ownership.js)
+      // Fields 1 to 7 belong to the first doctor: a doctor who takes over only reads them (also enforced in clinical_guard.php),
+      // except Echographic, which they may fill when the first doctor left it empty
+      CFO.setup({api:consultAPI,
+        firstDoctorOnly:['chief_complaint','history','antecedents','complement_anamnese','examination','echographic','differential_diagnosis'],
+        handover:['echographic'],
+        fields:{'f-complaints':'chief_complaint','f-past-history':'history','f-antecedents':'antecedents','f-complement-anamnese':'complement_anamnese','f-physical-exam':'examination','f-echographic':'echographic','f-diff-diagnosis':'differential_diagnosis','f-treatment-plan':'treatment_plan','f-final-rx-note':'prescription_note'},
+        body:()=>({visit_id:visitId, patient_id:patientId||window._currentVisit?.patient_id, department_id:cDeptId||window._currentVisit?.department_id}),
+        rx:{section:'sec-final-rx', collect:collectFinalRx}});
+      CFO.apply(c);
+      renderDiagnoses();
     }
   }catch(e){}
 }
@@ -1542,10 +1593,13 @@ async function searchDiagnoses(){
       const j=await (await fetch(diagnosesAPI+'&search='+encodeURIComponent(q))).json();
       if(document.getElementById('f-final-diagnosis').value.trim()!==q) return; // stale
       const rows=((j.success&&j.data)||[]).filter(d=>!selectedDiagnoses.includes(d.name));
+      lastDiagRows=rows;
       const row='padding:8px 12px;cursor:pointer;font-size:13px;border-bottom:1px solid var(--gray-100);';
       let h=rows.map(d=>'<div onclick="selectDiagnosis(\''+cEsc(d.name).replace(/'/g,"\\'")+'\','+d.id+')" style="'+row+'" onmouseover="this.style.background=\'var(--gray-50)\'" onmouseout="this.style.background=\'\'">'+cEsc(d.name)+'</div>').join('');
       const exact=((j.data)||[]).some(d=>d.name.toLowerCase()===q.toLowerCase())||selectedDiagnoses.some(d=>d.toLowerCase()===q.toLowerCase());
-      if(q&&!exact) h+='<div onclick="addNewDiagnosis()" style="'+row+'color:var(--primary-color);font-weight:600;"><i class="fas fa-plus"></i> Add "'+cEsc(q)+'" as new diagnosis</div>';
+      // Not in the list: the doctor may write their own diagnosis (saved as written, coded UNCLASSIFIED in reports)
+      window._dxTyped=q;
+      if(q&&!exact) h+='<div onclick="selectDiagnosis(window._dxTyped,0)" style="'+row+'color:#1d4ed8;font-weight:500;" onmouseover="this.style.background=\'#eff6ff\'" onmouseout="this.style.background=\'\'"><i class="fas fa-pen" style="margin-right:6px;"></i>Use "'+cEsc(q)+'" as written'+(rows.length?'':' (not in the list)')+'</div>';
       list.innerHTML=h||'<div style="padding:8px 12px;font-size:12px;color:var(--gray-400);">No results</div>';
     }catch(e){ list.innerHTML=''; }
   },250);
@@ -1559,6 +1613,8 @@ function diagToggle(){
 document.addEventListener('click',e=>{ if(!e.target.isConnected) return; const dd=document.getElementById('diagnosis-dropdown'); if(dd && !e.target.closest('#diag-box') && !e.target.closest('#diagnosis-dropdown')) dd.style.display='none'; });
 
 function selectDiagnosis(name,id){
+  // Final diagnosis written by another doctor: what this doctor picks is saved as their own additional diagnosis
+  if(window.CFO&&CFO.foreign('diagnosis')&&!CFO.closed()){ CFO.pickDiagnosis(name); const i=document.getElementById('f-final-diagnosis'); i.value=''; searchDiagnoses(); return; }
   if(!selectedDiagnoses.includes(name)){
     selectedDiagnoses.push(name);
     renderDiagnoses();
@@ -1568,18 +1624,22 @@ function selectDiagnosis(name,id){
   searchDiagnoses();
 }
 
+let lastDiagRows=[];
+// Returns the list's diagnosis whose name is exactly what was typed, or null (a diagnosis may also be written freely)
+async function findListedDiagnosis(val){
+  try{
+    const j=await (await fetch(diagnosesAPI+'&search='+encodeURIComponent(val))).json();
+    return ((j.success&&j.data)||[]).find(d=>d.name.trim().toLowerCase()===val.toLowerCase())||null;
+  }catch(e){ return null; }
+}
+// Enter in the search box: take the exact match, else the only match shown, else the doctor's own text as written
 async function addNewDiagnosis(){
   const inp=document.getElementById('f-final-diagnosis');
   const val=inp.value.trim();
-  if(!val){alert('Type a diagnosis name first.');return;}
-  // Save to DB
-  try{
-    const r=await fetch(diagnosesAPI,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:val})});
-    const j=await r.json();
-    if(j.success){
-      selectDiagnosis(val,j.data.id);
-    }else{alert(j.message);}
-  }catch(e){}
+  if(!val){alert('Type a word to search the diagnosis list first.');return;}
+  const d=await findListedDiagnosis(val) || (lastDiagRows.length===1?lastDiagRows[0]:null);
+  if(d){ selectDiagnosis(d.name,d.id); return; }
+  selectDiagnosis(val,0);
 }
 
 // ============ SAVE ONE FIELD (1-4) ============
@@ -1605,7 +1665,7 @@ async function saveField(id,key,btn){
   finally{ if(btn){ btn.disabled=false; btn.innerHTML=old; } S.busy=false; if(S.dirty&&el.value.trim()!==S.saved) saveField(id,key); }
 }
 // Autosave: debounce on input, immediate on blur; skipped when visit completed
-[['f-complaints','chief_complaint'],['f-past-history','history'],['f-physical-exam','examination'],['f-diff-diagnosis','differential_diagnosis'],['f-treatment-plan','treatment_plan']].forEach(([id,key])=>{
+[['f-complaints','chief_complaint'],['f-past-history','history'],['f-antecedents','antecedents'],['f-complement-anamnese','complement_anamnese'],['f-physical-exam','examination'],['f-echographic','echographic'],['f-diff-diagnosis','differential_diagnosis'],['f-treatment-plan','treatment_plan']].forEach(([id,key])=>{
   const el=document.getElementById(id); if(!el) return;
   let t; const S=_sfState[id]=_sfState[id]||{saved:null,busy:false,dirty:false};
   const locked=()=>window._currentVisitOrders?.is_completed||window._currentVisit?.status==='completed';
@@ -1677,14 +1737,18 @@ function finalRxRowHtml(rx){
   const lb=t=>'<label style="font-size:12px;font-weight:500;color:var(--gray-600);">'+t+'</label>';
   const inp='style="width:100%;padding:9px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;"';
   const route=['Oral','IV','IM','SC','Topical','Inhalation','Rectal','Other'].map(o=>'<option'+(o===rx.route?' selected':'')+'>'+o+'</option>').join('');
-  return '<div class="final-rx-row" style="display:grid;grid-template-columns:2fr 1fr 1fr 1fr 70px 100px auto;gap:10px;margin-bottom:4px;align-items:end;">'
-    +'<div>'+lb('Medication')+'<input type="text" class="final-rx-med" list="final-rx-med-list" placeholder="Type medication name..." value="'+v(rx.medication)+'" '+inp+'></div>'
-    +'<div>'+lb('Dosage')+'<input type="text" class="final-rx-dose" placeholder="e.g. 500mg" value="'+v(rx.dosage)+'" '+inp+'></div>'
-    +'<div>'+lb('Frequency')+'<input type="text" class="final-rx-freq" placeholder="e.g. 3x/day" value="'+v(rx.frequency)+'" '+inp+'></div>'
-    +'<div>'+lb('Duration (Days)')+'<input type="text" class="final-rx-dur" placeholder="e.g. 7" value="'+v(rx.duration)+'" '+inp+'></div>'
-    +'<div>'+lb('Qty')+'<input type="number" min="1" class="final-rx-qty" placeholder="Qty" value="'+v(rx.quantity)+'" style="width:100%;padding:9px 8px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;"></div>'
-    +'<div>'+lb('Route')+'<select class="final-rx-route" style="width:100%;padding:9px 8px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;background:white;">'+route+'</select></div>'
-    +'<button onclick="this.closest(\'.final-rx-row\').remove()" style="padding:9px 12px;background:var(--danger-color);color:white;border:none;border-radius:6px;cursor:pointer;font-size:12px;"><i class="fas fa-times"></i></button>'
+  // A row prescribed by someone else is theirs: read-only, no delete (the server keeps their saved copy anyway)
+  const foreign=!!(rx.by&&+rx.by!==+cUserId), ro=foreign?' readonly':'', lockS=foreign?'background:#f9fafb;':'';
+  const inp2=foreign?inp.replace('font-size:13px;','font-size:13px;'+lockS):inp;
+  return '<div class="final-rx-row" data-by="'+v(rx.by||'')+'" style="display:grid;grid-template-columns:2fr 1fr 1fr 1fr 70px 100px auto;gap:10px;margin-bottom:4px;align-items:end;">'
+    +'<div>'+lb('Medication'+(foreign?' <span style="color:var(--gray-400);font-weight:400;">by '+v(rx.by_name||'another doctor')+'</span>':''))+'<input type="text" class="final-rx-med" list="final-rx-med-list" placeholder="Type medication name..." value="'+v(rx.medication)+'" '+inp2+ro+'></div>'
+    +'<div>'+lb('Dosage')+'<input type="text" class="final-rx-dose" placeholder="e.g. 500mg" value="'+v(rx.dosage)+'" '+inp2+ro+'></div>'
+    +'<div>'+lb('Frequency')+'<input type="text" class="final-rx-freq" placeholder="e.g. 3x/day" value="'+v(rx.frequency)+'" '+inp2+ro+'></div>'
+    +'<div>'+lb('Duration (Days)')+'<input type="text" class="final-rx-dur" placeholder="e.g. 7" value="'+v(rx.duration)+'" '+inp2+ro+'></div>'
+    +'<div>'+lb('Qty')+'<input type="number" min="1" class="final-rx-qty" placeholder="Qty" value="'+v(rx.quantity)+'" style="width:100%;padding:9px 8px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;'+lockS+'"'+ro+'></div>'
+    +'<div>'+lb('Route')+'<select class="final-rx-route"'+(foreign?' disabled':'')+' style="width:100%;padding:9px 8px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;background:white;">'+route+'</select></div>'
+    +(foreign?'<span title="Only the prescriber can change this line" style="padding:9px 12px;color:var(--gray-400);"><i class="fas fa-user-lock"></i></span>'
+      :'<button onclick="this.closest(\'.final-rx-row\').remove()" style="padding:9px 12px;background:var(--danger-color);color:white;border:none;border-radius:6px;cursor:pointer;font-size:12px;"><i class="fas fa-times"></i></button>')
     +'</div>';
 }
 // Take-home medication: typed freely, remembered names, autosaved, never billed
@@ -1693,7 +1757,8 @@ function collectFinalRx(){
   return [...document.querySelectorAll('#final-rx-items .final-rx-row')].map(row=>({
     medication:row.querySelector('.final-rx-med').value.trim(), dosage:row.querySelector('.final-rx-dose').value.trim(),
     frequency:row.querySelector('.final-rx-freq').value.trim(), duration:row.querySelector('.final-rx-dur').value.trim(),
-    quantity:parseInt(row.querySelector('.final-rx-qty').value)||null, route:row.querySelector('.final-rx-route').value, destination:'external'
+    quantity:parseInt(row.querySelector('.final-rx-qty').value)||null, route:row.querySelector('.final-rx-route').value, destination:'external',
+    ...(row.dataset.by?{by:+row.dataset.by}:{})
   })).filter(x=>x.medication);
 }
 let _rxT, _rxBusy=false, _rxDirty=false, _rxPending=false;
@@ -1798,6 +1863,11 @@ function _resetOrderForm(boxSel,rowSel,insClass){
   if(rows[0]) rows[0].querySelectorAll('input:not([type=checkbox]),select').forEach(e=>{ if(e.tagName==='SELECT') e.selectedIndex=0; else e.value=e.defaultValue; });
   document.querySelectorAll(boxSel+' .rx-price-info').forEach(e=>e.innerHTML='');
 }
+// Edit / delete lock of an ordered item: paid, or the visit is finished and the item's invoice is not pending.
+// A pending invoice (never paid, or the cashier reverted the payment) stays editable by the one who ordered it (the server checks the same).
+// Entered by someone else (server sends author_id = the person cg_guard allows): no edit / delete, even for the admin
+function cNotMine(x){ return !!x && ('author_id' in x) && parseInt(x.author_id||0,10)!==cUserId; }
+function cItemLocked(x, visitDone){ return x.invoice_status==='paid' || (!!visitDone && !['draft','issued'].includes(x.invoice_status)); }
 function billQueueRender(){
   const lb=document.getElementById('inv-badge-lab'); if(lb){ const n=((window._currentVisitOrders||{}).labs||[]).filter(x=>x.status==='completed').length; lb.textContent=n; lb.style.display=n?'':'none'; } // lab results ready
   const pend=document.getElementById('c-bill-pending'), sent=document.getElementById('c-bill-sent'), btn=document.getElementById('btn-bill-send');
@@ -1813,10 +1883,18 @@ function billQueueRender(){
   const d = window._currentVisitOrders || {};
   const strip = t => String(t||'').replace(/\s*\[[\s\S]*?RWF[\s\S]*?\]/gi,'').replace(/\s*-\s*[\d,]+\s*RWF/gi,'');
   let sh='';
-  (d.pharmacy||[]).forEach(it=>sh+=row('pharmacy',it.medication_name+' × '+(it.quantity||1)));
-  (d.labs||[]).forEach(it=>sh+=row('lab',strip(it.test_name)));
-  (d.procedures||[]).forEach(it=>sh+=row('procedure',strip(it.procedure_name)));
-  (d.imaging||[]).forEach(it=>sh+=row('imaging',it.imaging_name));
+  const done=!!(d.is_completed||(d.visit&&d.visit.status==='completed')), paid=x=>cItemLocked(x,done);
+  const js=v=>cEsc(v).replace(/"/g,'&quot;').replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+  const bs='background:none;border:none;cursor:pointer;padding:2px 4px;font-size:12px;';
+  const act=(type,id,name,locked,why,canEdit)=>!id?'':locked?`<i class="fas fa-lock" title="${cEsc(why)}" style="color:var(--gray-400);font-size:11px;"></i>`
+    :(canEdit?`<button onclick="cOpenEditModal('${type}',${id})" title="Edit" style="${bs}color:#3730a3;"><i class="fas fa-edit"></i></button>`:'')
+    +`<button onclick="cDirectDelete('${type}',${id},'${js(name)}')" title="Delete (also removes it from the bill)" style="${bs}color:#dc2626;"><i class="fas fa-trash"></i></button>`;
+  const actM=(x,type,id,name,locked,why,canEdit)=>id&&!locked&&cNotMine(x)?`<i class="fas fa-user-lock" title="Entered by someone else: only they can change it" style="color:var(--gray-400);font-size:11px;"></i>`:act(type,id,name,locked,why,canEdit);
+  const why=(x,extra)=>x.invoice_status==='paid'?'Already paid: the cashier must reverse the payment first':cItemLocked(x,done)?'Visit completed':extra;
+  (d.pharmacy||[]).forEach(it=>{ const lk=paid(it)||it.item_status==='dispensed'; sh+=row('pharmacy',it.medication_name+' × '+(it.quantity||1),actM(it,'pharmacy',it.item_id,it.medication_name,lk,why(it,'Already dispensed'),true)); });
+  (d.labs||[]).forEach(it=>{ const lk=paid(it)||it.status==='completed'; sh+=row('lab',strip(it.test_name),actM(it,'lab',it.order_id,strip(it.test_name),lk,why(it,'Result already entered'),false)); });
+  (d.procedures||[]).forEach(it=>sh+=row('procedure',strip(it.procedure_name)+((it.quantity||1)>1?' × '+it.quantity:''),actM(it,'procedure',it.invoice_item_id,strip(it.procedure_name),paid(it),why(it,''),true)));
+  (d.imaging||[]).forEach(it=>{ const lk=paid(it)||it.status==='completed'; sh+=row('imaging',it.imaging_name,actM(it,'imaging',it.invoice_item_id||it.order_id,it.imaging_name,lk,why(it,'Result already entered'),false)); });
   sent.innerHTML = sh ? '<div style="font-size:11px;font-weight:700;color:#166534;text-transform:uppercase;margin:14px 0 2px;"><i class="fas fa-check-circle"></i> Already sent to billing</div>'+sh : '';
 }
 // Items with no price: ask for the price, save it in the catalogue (DB), then bill at that price. Resolves false if cancelled.
@@ -1899,18 +1977,19 @@ async function loadConsumables(){
   if(window._consList) return;
   window._consList=[];
   try{
-    const j=await (await fetch(inventoryAPI+'&action=items&active=1&limit=500')).json();
+    const j=await (await fetch(inventoryAPI+'&action=items&active=1&priced=1&limit=500')).json();
     window._consList=(j.success?(j.data.items||j.data||[]):[]);
     // ponytail: no consumable flag in stock (gloves etc. sit under "Medications"), so list all active items.
   }catch(e){ window._consList=null; }
 }
+const _ordRepeat=new Set(['med','proc','dent','lab']); // medicines / procedures / lab tests can be given more than once on a visit (another dose, a repeat test)
 async function ordSearch(t){
   const q=document.getElementById('ord-search-'+t).value.toLowerCase().trim();
   const dd=document.getElementById('ord-list-'+t);
   await Promise.all([loadMedications(),loadProcServices(),loadImagingServices(),loadSvcInsPrices(),loadConsumables()]);
   if(document.getElementById('ord-search-'+t).value.toLowerCase().trim()!==q) return; // stale
   const has=(...f)=>f.some(v=>(v||'').toLowerCase().includes(q));
-  const svc=(type,list,f)=>list.filter(f).slice(0,15).map(s=>({type,id:String(s.id),name:s.procedure_name,std:getServicePrice(s)}));
+  const svc=(type,list,f)=>list.filter(f).slice(0,15).map(s=>({type,id:String(s.id),name:s.procedure_name,std:getServicePrice(s),physio:/^physio/i.test(s.speciality||'')}));
   const found={
     med:()=>(window._medList||[]).filter(i=>has(i.name,i.generic_name)).slice(0,15).map(i=>({type:'med',id:String(i.id),name:i.name+(i.generic_name?' ('+i.generic_name+')':''),std:getDrugPrice(i.id).total})),
     proc:()=>svc('proc',procServiceList,s=>has(s.procedure_name,s.speciality,s.ichi_code)),
@@ -1918,7 +1997,7 @@ async function ordSearch(t){
     cons:()=>(window._consList||[]).filter(i=>has(i.name,i.item_code)).slice(0,15).map(i=>({type:'cons',id:String(i.id),name:i.name,std:parseFloat(i.selling_price)||0})),
     lab:()=>(labCatalogServices||[]).filter(s=>{ const sp=(s.speciality||'').toLowerCase(); return labSpecialtiesList.some(ls=>sp.includes(ls)) && has(s.procedure_name,sp,s.ichi_code); }).slice(0,15).map(s=>({type:'lab',id:String(s.id),name:s.procedure_name,std:labGetPrice(s)}))
   };
-  const res=_ordRes[t]=found[t]().filter(r=>!_ordSel.some(x=>x.type===r.type&&x.id===r.id)).map(r=>Object.assign(r,ordPrice(r.type,r.id,r.std)));
+  const res=_ordRes[t]=found[t]().filter(r=>_ordRepeat.has(r.type)||!_ordSel.some(x=>x.type===r.type&&x.id===r.id)).map(r=>Object.assign(r,ordPrice(r.type,r.id,r.std)));
   if(!res.length){ dd.innerHTML='<div style="padding:10px;color:var(--gray-400);font-size:12px;">Nothing found</div>'; return; }
   dd.innerHTML=res.map((r,i)=>{
     const on=_ordSel.some(x=>x.type===r.type&&x.id===r.id);
@@ -1930,13 +2009,14 @@ async function ordSearch(t){
 }
 async function ordPick(t,i){
   const r=(_ordRes[t]||[])[i]; if(!r) return;
-  if(_ordSel.some(x=>x.type===r.type&&x.id===r.id)) return; // already selected, no duplicate
+  if(!_ordRepeat.has(r.type)&&_ordSel.some(x=>x.type===r.type&&x.id===r.id)) return; // labs / imaging: no duplicate
   const k=_dupKey(r.name), ex=window._existingVisitItems||{};
   const exists = r.type==='cons' ? false : r.type==='lab' ? (ex.labIds&&ex.labIds.has(r.id)) || (ex.labNames&&ex.labNames.has(k))
     : r.type==='med' ? (ex.pharmacyIds&&ex.pharmacyIds.has(r.id)) || (ex.pharmacyNames&&ex.pharmacyNames.has(k))
     : r.type==='proc' ? (ex.procIds&&ex.procIds.has(r.id)) || (ex.procNames&&ex.procNames.has(k))
     : ex.imgNames&&ex.imgNames.has(k);
-  if(exists) mlToastHtml('<b>Notice</b>: "'+mlEsc(r.name)+'" was already added on this visit (maybe by another department). Added again; check it is not a double entry.',10000);   // notify, never block
+  if(exists) mlToastHtml(_ordRepeat.has(r.type) ? '<b>Note</b>: "'+mlEsc(r.name)+'" is already on this visit. Added again.'
+    : '<b>Notice</b>: "'+mlEsc(r.name)+'" was already added on this visit (maybe by another department). Added again; check it is not a double entry.', _ordRepeat.has(r.type)?5000:10000);   // notify, never block
   const it=Object.assign({qty:1,dose:'',freq:'',dur:'',note:'',bodyPart:'',tooth:'',priority:'normal',applyIns:true,stock:''},r);
   _ordSel.push(it);
   const si=document.getElementById('ord-search-'+t); si.value=''; si.focus(); // clear + refocus: ready to search the next one
@@ -1955,6 +2035,8 @@ function ordToggle(t){
   if(!open){ const i=document.getElementById('ord-search-'+t); i.value=''; ordSearch(t); i.focus(); }
 }
 function ordRefreshDropdown(){ _ordTypes.forEach(t=>{ if(document.getElementById('ord-dropdown-'+t).style.display!=='none') ordSearch(t); }); }
+// Self-pay physiotherapy paid in advance: billed from its own page, so the single order leaves this list
+function ordPhysioPackage(i){ const x=_ordSel[i]; if(!x) return; window.open('physiotherapy.php?module=physiotherapy&visit_id='+visitId+'&service_id='+encodeURIComponent(x.id),'_blank'); ordRemove(i); }
 function ordRemove(i){ _ordSel.splice(i,1); ordRender(); ordRefreshDropdown(); }
 function ordSet(i,f,v){ if(_ordSel[i]) _ordSel[i][f]=v; }
 async function ordStockNote(it){
@@ -1980,9 +2062,11 @@ function ordRenderType(ty){
     const t=_ordTag[x.type];
     let body='';
     if(x.type==='med'){
-      body=`<div style="display:grid;grid-template-columns:1fr 70px;gap:8px;margin-top:8px;">
+      body=`<div style="display:grid;grid-template-columns:1fr 1fr 1fr 70px;gap:8px;margin-top:8px;">
         <input type="text" placeholder="Dosage e.g. 500mg" value="${cEsc(x.dose)}" oninput="ordSet(${i},'dose',this.value)" ${inp}>
-        <input type="number" min="1" placeholder="Qty" value="${x.qty}" oninput="ordQty(${i},this.value)" ${inp}>
+        <input type="text" placeholder="Frequency e.g. 3x/day" value="${cEsc(x.freq)}" oninput="ordSet(${i},'freq',this.value)" ${inp}>
+        <input type="text" placeholder="Duration e.g. 5 days" value="${cEsc(x.dur)}" oninput="ordSet(${i},'dur',this.value)" ${inp}>
+        <input type="number" min="1" placeholder="Qty" value="${x.qty}" oninput="ordQty(${i},this.value)" title="Quantity" ${inp}>
       </div>
       <div id="ord-stock-${i}" style="font-size:11px;margin-top:3px;color:#b45309;">${x.stock?'<i class="fas fa-exclamation-triangle"></i> '+cEsc(x.stock)+' (you can still prescribe)':''}</div>
       ${hasIns?`<label style="display:flex;align-items:center;gap:6px;font-size:11px;color:#059669;cursor:pointer;margin-top:4px;"><input type="checkbox" ${x.applyIns?'checked':''} onchange="ordSet(${i},'applyIns',this.checked)" style="width:14px;height:14px;"> Apply insurance to this item</label>`:''}`;
@@ -1990,7 +2074,7 @@ function ordRenderType(ty){
       body=`<div style="display:grid;grid-template-columns:1fr 70px;gap:8px;margin-top:8px;">
         <input type="text" placeholder="Optional notes" value="${cEsc(x.note)}" oninput="ordSet(${i},'note',this.value)" ${inp}>
         <input type="number" min="1" placeholder="Qty" value="${x.qty}" oninput="ordSet(${i},'qty',this.value)" ${inp}>
-      </div>`;
+      </div>${x.physio&&!hasIns?`<button type="button" onclick="ordPhysioPackage(${i})" style="margin-top:8px;padding:6px 12px;background:white;color:#166534;border:1px solid #16a34a;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;"><i class="fas fa-calendar-check"></i> Package: pay several sessions in advance</button>`:''}`;
     } else if(x.type==='cons'){
       body=`<div style="margin-top:8px;display:flex;align-items:center;gap:14px;"><input type="number" min="1" placeholder="Qty" value="${x.qty}" oninput="ordSet(${i},'qty',this.value)" style="width:90px;padding:7px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;">
         <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--gray-700);cursor:pointer;"><input type="checkbox" ${x.bill===false?'':'checked'} onchange="ordSet(${i},'bill',this.checked)" style="width:14px;height:14px;"> Bill patient</label></div>`;
@@ -2020,7 +2104,7 @@ async function submitCombinedOrder(ty){
   const medDescs=meds.map(m=>'Medication — '+m.name.split(' (')[0].trim());
   const procDescs=procs.map(p=>p.name+(p.note?' — '+p.note:''));
   const imgDescs=imgs.map(i=>i.name+(i.bodyPart?' ('+i.bodyPart+')':''));
-  if(!_checkDups(medDescs.concat(procDescs,imgDescs))) return;
+  if(!_checkDups(imgDescs)) return; // medicines / procedures may be given again on purpose
   let invoiceNote = '';
   try { invoiceNote = await invoiceNoteModal('Orders — Add to Billing List'); }
   catch(e) { return; }
@@ -2039,7 +2123,7 @@ function _ordQueueCons(conss,notes){
   billQueueAdd('consumable', conss.map(c=>c.name+' × '+qtyOf(c)+(c.bill===false?' (stock only)':'')), [], async()=>{
     const j=await fetch(window.location.origin + _cBase + '/api.php?endpoint=procedures/procedures&action=nurse_use',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({visit_id:visitId,patient_id:patientId,department_id:cDeptId||reqDeptId,items,kind:'consumable',summary:'Consultation consumables: '+conss.map(c=>c.name+' x'+qtyOf(c)).join(', '),notes})}).then(x=>x.json());
-    return j.success ? {ok:true,msg:''} : {ok:false,msg:j.message||'Error'};
+    return j.success ? {ok:true,msg:((j.data&&j.data.warnings)||[]).join(' ')} : {ok:false,msg:j.message||'Error'};   // owed-stock warnings show as ⚠
   },false,null,[items,conss]);
 }
 function _ordQueueMeds(meds,invoiceNote,rxNotes){
@@ -2049,7 +2133,7 @@ function _ordQueueMeds(meds,invoiceNote,rxNotes){
     const pricing=getDrugPrice(m.id);
     const applyIns=!!_ordHasIns()&&m.applyIns;
     const unitPrice=applyIns?pricing.total:(parseFloat((window._medById||{})[m.id]?.selling_price)||0);
-    items.push({item_id:m.id, medication:name, dosage:m.dose.trim(), frequency:'', duration:'', quantity:qty});
+    items.push({item_id:m.id, medication:name, dosage:(m.dose||'').trim(), frequency:(m.freq||'').trim(), duration:(m.dur||'').trim(), quantity:qty});
     display.push(name+' × '+qty);
     invoiceItems.push({
       description:'Medication — '+name+(pricing.topup>0?' (Topup: '+pricing.topup.toLocaleString()+' RWF)':''),
@@ -2070,13 +2154,14 @@ function _ordQueueMeds(meds,invoiceNote,rxNotes){
       rxBody.allergy_override_reason=why.trim(); j=await sendRx();
     }
     if(!j.success) return {ok:false,msg:j.message||'Error'};
+    const rxIds=(j.data&&j.data.item_ids)||[]; // link each invoice line to its prescription item: removing / changing it later updates exactly that line
     const invJson=await fetch(billingAPI,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
       visit_id:visitId, patient_id:patientId, department_id:cDeptId,
       payment_type: rxApplyIns ? cPaymentType : 'self_pay',
       insurance_id: rxApplyIns ? cInsuranceId : null,
       copayment_percentage: rxApplyIns ? cCopayPct : 100,
       notes: invoiceNote || 'Prescription',
-      items:invoiceItems
+      items:invoiceItems.map((it,k)=>rxIds[k]?Object.assign({},it,{source_type:'rx_item',source_id:rxIds[k]}):it)
     })}).then(x=>x.json());
     const stockW=((j.data&&j.data.warnings)||[]).join('; ');
     if(!invJson.success) return {ok:true,msg:'prescription sent but invoice failed: '+(invJson.message||'')};
@@ -2099,6 +2184,7 @@ function _ordQueueProcs(procs,invoiceNote,procNotes,hasIns){
       visit_id:visitId,
       patient_id:patientId,
       department_id:cDeptId||reqDeptId,
+      allow_repeat:true, // same procedure again on purpose: billing.php skips its duplicate-procedure block
       payment_type: hasIns ? cPaymentType : 'self_pay',
       insurance_id: hasIns ? cInsuranceId : null,
       copayment_percentage: hasIns ? cCopayPct : 100,
@@ -2154,8 +2240,7 @@ async function submitLabOrder(){
   const hasInsNow=_ordHasIns();
   const rowData=_ordSel.filter(x=>x.type==='lab').map(x=>({id:x.id, name:x.name, basePrice:parseFloat(x.price)||0, applyIns:!!(hasInsNow&&x.applyIns), priority:'normal', std:x.std}));
   if(!rowData.length) return alert('Add at least one test.');
-  const labNames = rowData.map(t => 'Lab Test — '+t.name);
-  if(!_checkDups(labNames)) return;
+  const labNames = rowData.map(t => 'Lab Test — '+t.name); // a repeat test is allowed: no duplicate check
   let invoiceNote = '';
   try { invoiceNote = await invoiceNoteModal('Lab — Add to Billing List'); }
   catch(e) { return; }
@@ -2200,6 +2285,7 @@ async function submitLabOrder(){
         insurance_id: labApplyIns ? cInsuranceId : null,
         copayment_percentage: labApplyIns ? cCopayPct : 100,
         notes: invoiceNote || 'Lab Tests ordered',
+        allow_repeat:true, // repeat test on purpose: billing.php skips its duplicate block for lab
         items:invoiceItems
       })}).then(x=>x.json());
     }catch(e){ invJson={success:false,message:e.message}; }
@@ -2226,13 +2312,13 @@ const _invStrip=n=>String(n||'').replace(/\s*\[[\s\S]*?RWF[\s\S]*?\]/gi,'').repl
 const _invNorm=(t,n)=>{ n=_invStrip(n).replace(/\s×\s\d+$/,'').trim().toLowerCase(); return t==='med'?n.replace(/\s*\(.*$/,''):n; };
 function invCatalog(t){
   const m=(id,name,std)=>({type:t,id:String(id),name:name,std:std});
-  if(t==='lab') return (labCatalogServices||[]).filter(s=>{ const sp=(s.speciality||'').toLowerCase(); return labSpecialtiesList.some(l=>sp.includes(l)); }).map(s=>m(s.id,s.procedure_name,labGetPrice(s)));
+  if(t==='lab') return (labCatalogServices||[]).filter(s=>{ const sp=(s.speciality||'').toLowerCase(); return labSpecialtiesList.some(l=>sp.includes(l)); }).map(s=>m(s.id,s.procedure_name,labGetPrice(s))).sort((x,y)=>String(x.name||"").trim().localeCompare(String(y.name||"").trim(),undefined,{sensitivity:"base",numeric:true}));   // A to Z
   if(t==='proc') return procServiceList.map(s=>m(s.id,s.procedure_name,getServicePrice(s)));
   if(t==='img') return imagingServiceList.map(s=>m(s.id,s.procedure_name,getServicePrice(s)));
   return (window._medList||[]).map(i=>m(i.id,i.name+(i.generic_name?' ('+i.generic_name+')':''),getDrugPrice(i.id).total));
 }
 function invSent(t){ // items already saved on the server for this visit
-  const d=window._currentVisitOrders||{}, dt=_invKind[t], done=!!(d.is_completed||(d.visit&&d.visit.status==='completed')), paid=x=>done||x.invoice_status==='paid';
+  const d=window._currentVisitOrders||{}, dt=_invKind[t], done=!!(d.is_completed||(d.visit&&d.visit.status==='completed')), paid=x=>cItemLocked(x,done);
   if(t==='lab') return (d.labs||[]).map(x=>({dt,id:x.order_id,name:_invStrip(x.test_name),status:x.status||'ordered',locked:paid(x)||x.status==='completed'}));
   if(t==='proc') return (d.procedures||[]).map(x=>({dt,id:x.invoice_item_id,name:_invStrip(x.procedure_name),sid:String(x.service_id||''),status:'billed',locked:paid(x)}));
   if(t==='img') return (d.imaging||[]).map(x=>({dt,id:x.invoice_item_id||x.order_id,name:x.imaging_name,status:x.status||'ordered',result:x.result,locked:paid(x)||x.status==='completed'}));
@@ -2240,9 +2326,15 @@ function invSent(t){ // items already saved on the server for this visit
 }
 function invState(t,it){
   const si=_ordSel.findIndex(x=>x.type===t&&x.id===it.id); if(si>=0) return {src:'sel',i:si};
+  if(_ordRepeat.has(t)) return null; // can be given again: billed / queued copies are managed in the Requested tab and the Billing List
   const k=_invNorm(t,it.name);
   for(let i=0;i<billQueue.length;i++){ if(billQueue[i].kind!==_invKind[t]) continue; const j=billQueue[i].display.findIndex(d=>_invNorm(t,d)===k); if(j>=0) return {src:'q',i,j}; }
   const s=invSent(t).find(x=>x.sid?x.sid===it.id:_invNorm(t,x.name)===k); return s?{src:'sent',s}:null;
+}
+function invCopies(t,it){ // how many of this item are already billed or waiting in the Billing List
+  const k=_invNorm(t,it.name); let n=invSent(t).filter(x=>x.sid?x.sid===it.id:_invNorm(t,x.name)===k).length;
+  billQueue.forEach(e=>{ if(e.kind===_invKind[t]) n+=e.display.filter(d=>_invNorm(t,d)===k).length; });
+  return n;
 }
 async function invOpen(t){
   _invT=t; _invTab=0; _invQ='';
@@ -2265,6 +2357,16 @@ function invPatient(el='inv-pat'){
   document.getElementById(el).innerHTML=f.map(([k,x])=>k?`<div><span style="color:var(--gray-500);">${k}</span> <b>${cEsc(x==null||x===''?'—':String(x))}</b></div>`:'<div></div>').join('');
 }
 function invClose(){ document.getElementById('inv-modal').style.display='none'; _invT=null; }
+// Emergency medication: dosage, frequency, duration and quantity for each ticked medicine (i = index in _ordSel)
+function invMedFields(i){
+  const x=_ordSel[i]; if(!x) return '';
+  const st='padding:6px 8px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;min-width:0;';
+  return `<div style="display:grid;grid-template-columns:1fr 1fr 1fr 64px;gap:6px;" onclick="event.stopPropagation()">
+    <input type="text" placeholder="Dosage e.g. 500mg" value="${cEsc(x.dose)}" oninput="ordSet(${i},'dose',this.value)" style="${st}">
+    <input type="text" placeholder="Frequency e.g. 3x/day" value="${cEsc(x.freq)}" oninput="ordSet(${i},'freq',this.value)" style="${st}">
+    <input type="text" placeholder="Duration e.g. 5 days" value="${cEsc(x.dur)}" oninput="ordSet(${i},'dur',this.value)" style="${st}">
+    <input type="number" min="1" placeholder="Qty" title="Quantity" value="${x.qty}" oninput="ordQty(${i},this.value)" style="${st}"></div>`;
+}
 function invTab(n){ _invTab=n; invRender(); }
 async function invToggle(i){
   const t=_invT, it=_invList[i], st=invState(t,it);
@@ -2308,12 +2410,12 @@ function invRender(){
     _invList.forEach((it,i)=>{ if(!q||it.name.toLowerCase().includes(q)) shown.push([it,i]); });
     body.innerHTML=shown.length?'<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 24px;">'+shown.slice(0,400).map(([it,i])=>{
       const st=invState(t,it), lock=st&&st.src==='sent'&&st.s.locked;
-      return `<label style="display:flex;align-items:center;gap:10px;padding:7px 4px;border-bottom:1px solid var(--gray-100);font-size:13px;cursor:${lock?'not-allowed':'pointer'};${lock?'opacity:.6;':''}"><input type="checkbox" ${st?'checked':''} ${lock?'disabled title="Already processed or paid"':''} onchange="invToggle(${i})" style="width:16px;height:16px;"><span style="flex:1;min-width:0;">${cEsc(it.name)}</span></label>`;
+      return `<label style="display:flex;align-items:center;gap:10px;padding:7px 4px;border-bottom:1px solid var(--gray-100);font-size:13px;cursor:${lock?'not-allowed':'pointer'};${lock?'opacity:.6;':''}"><input type="checkbox" ${st?'checked':''} ${lock?'disabled title="Already processed or paid"':''} onchange="invToggle(${i})" style="width:16px;height:16px;"><span style="flex:1;min-width:0;">${cEsc(it.name)}</span>${(()=>{ const n=_ordRepeat.has(t)?invCopies(t,it):0; return n?`<span title="Already on this visit; tick to add another" style="background:#dbeafe;color:#1e40af;padding:1px 7px;border-radius:10px;font-size:10px;font-weight:700;white-space:nowrap;">on visit ×${n}</span>`:''; })()}</label>`+(t==='med'&&st&&st.src==='sel'?`<div style="padding:4px 4px 8px 30px;border-bottom:1px solid var(--gray-100);">${invMedFields(st.i)}</div>`:'');
     }).join('')+'</div>':empty;
   } else if(_invTab===1){
     let h='';
     _ordSel.forEach((x,i)=>{ if(x.type!==t) return;
-      const inp=t==='med'?`<input type="text" placeholder="Dosage e.g. 500mg" value="${cEsc(x.dose)}" oninput="ordSet(${i},'dose',this.value)" style="width:150px;padding:6px 8px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;"><input type="number" min="1" value="${x.qty}" oninput="ordQty(${i},this.value)" title="Quantity" style="width:64px;padding:6px 8px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;">`:'';
+      const inp=t==='med'?`<div style="width:440px;max-width:60%;">${invMedFields(i)}</div>`:'';
       h+=row(x.name,badge('Not saved','#fef3c7')+inp+xBtn(`ordRemove(${i});invRender()`)); });
     billQueue.forEach((e,i)=>{ if(e.kind!==_invKind[t]) return; e.display.forEach((d,j)=>{ h+=row(d,badge('In billing list','#dbeafe')+xBtn(`billQueueRemoveItem(${i},${j});invRender()`)); }); });
     if(t==='lab'||t==='img') h+=invResTable(t); else invSent(t).forEach((s,k)=>{ const act=s.locked?'<i class="fas fa-lock" style="color:var(--gray-400);"></i>':`<button onclick="invDel(${k})" title="Remove (also from billing)" style="background:none;border:none;color:#dc2626;cursor:pointer;"><i class="fas fa-trash"></i></button>`; h+=row(s.name,badge(s.status,'#dcfce7')+act); });
@@ -2327,13 +2429,54 @@ function invRender(){
 }
 document.addEventListener('keydown',e=>{ if(e.key==='Escape'&&_invT&&!document.getElementById('inv-note-input')) invClose(); });
 
+// ============ PATIENT FILES (right column card) ============
+// One file per earlier visit (patient_visits, current visit excluded). A click opens it in the Previous Visits window, without leaving the page.
+let sfData = [];
+async function sfLoad(){
+  const pid = patientId || window._currentPatient?.id, box = document.getElementById('sf-list');
+  if(!box) return;
+  if(!pid){ box.innerHTML = '<div style="font-size:12px;color:var(--gray-400);">No patient selected.</div>'; return; }
+  try{
+    const j = await (await fetch(consultAPI + '&action=patient_visits&patient_id=' + pid + '&visit_id=' + (visitId || 0))).json();
+    sfData = j.success ? (j.data || []) : [];
+    if(!j.success){ box.innerHTML = '<div style="font-size:12px;color:#b91c1c;">' + cEsc(j.message || 'Could not load the files') + '</div>'; return; }
+  }catch(e){ box.innerHTML = '<div style="font-size:12px;color:#b91c1c;">Could not load the files.</div>'; return; }
+  sfRender();
+}
+function sfRender(){
+  const box = document.getElementById('sf-list'), q = (document.getElementById('sf-q')?.value || '').trim().toLowerCase();
+  document.getElementById('sf-count').textContent = sfData.length ? sfData.length + ' file' + (sfData.length > 1 ? 's' : '') : '';
+  const rows = sfData.map((v, i) => [v, i]).filter(([v]) => !q || [v.visit_date, v.visit_no, v.diagnosis, v.department_name, ...(v.doctors || []).map(d => d.doctor + ' ' + (d.department || ''))].join(' ').toLowerCase().includes(q));
+  if(!sfData.length){ box.innerHTML = '<div style="font-size:12px;color:var(--gray-400);padding:6px 0;"><?= ds_dept($pdo) !== null ? 'No earlier visit in your department.' : "No earlier visit: this is the patient\\'s first file." ?></div>'; return; }
+  if(!rows.length){ box.innerHTML = '<div style="font-size:12px;color:var(--gray-400);padding:6px 0;">No file matches.</div>'; return; }
+  box.innerHTML = rows.map(([v, i]) => {
+    const d = new Date(String(v.visit_date || '').substring(0, 10) + 'T00:00');
+    const date = isNaN(d) ? cEsc(v.visit_date || '—') : d.toLocaleDateString('en-GB', {day: '2-digit', month: 'short', year: 'numeric'});
+    const dept = (v.doctors || []).map(x => x.department).filter(Boolean).filter((x, k, a) => a.indexOf(x) === k).join(', ') || v.department_name || '';
+    const meds = +v.med_count;
+    return `<button type="button" onclick="sfOpen(${i})" title="Open this file" style="text-align:left;width:100%;padding:9px 10px;background:white;border:1px solid var(--gray-200);border-left:3px solid var(--primary-color);border-radius:6px;cursor:pointer;font:inherit;" onmouseover="this.style.background='var(--gray-50)'" onmouseout="this.style.background='white'">
+      <div style="display:flex;align-items:center;gap:6px;"><i class="fas fa-file-medical" style="color:var(--primary-color);"></i><b style="font-size:13px;color:var(--gray-900);">${date}</b>
+        <span style="margin-left:auto;font-size:10px;font-weight:600;padding:1px 7px;border-radius:10px;background:${meds ? '#dcfce7' : '#f3f4f6'};color:${meds ? '#166534' : '#6b7280'};"><i class="fas fa-pills"></i> ${meds}</span></div>
+      <div style="font-size:11px;color:var(--gray-500);margin-top:2px;font-family:monospace;">${cEsc(v.visit_no || '')}${dept ? ' · <span style="font-family:inherit;">' + cEsc(dept) + '</span>' : ''}</div>
+      ${v.diagnosis ? `<div style="font-size:12px;color:var(--gray-700);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${cEsc(v.diagnosis)}</div>` : ''}
+    </button>`;
+  }).join('');
+}
+function sfOpen(i){
+  document.getElementById('pv-modal').style.display = 'flex';
+  document.getElementById('pv-cards').style.display = 'none';
+  window._pvList = sfData; window._pvMedsTop = true;
+  pvShow(i);
+}
+window.addEventListener('load', () => setTimeout(sfLoad, 300));
+
 // ============ PREVIOUS VISITS ============
 function pvClose(){ document.getElementById('pv-modal').style.display='none'; }
 // View button in the Previous Visits tab: one visit, no card strip, same renderer (no billing in it)
 function pvView(i){
   document.getElementById('pv-modal').style.display='flex';
   document.getElementById('pv-cards').style.display='none';
-  window._pvList=window._pvTab; pvShow(i);
+  window._pvList=window._pvTab; window._pvMedsTop=false; pvShow(i);
 }
 let _pvSel=-1;
 // Lab result is plain text or a JSON array of params [{test_name,value,unit,normal_min,normal_max,normal_value}]
@@ -2354,9 +2497,9 @@ async function pvShow(i){
   det.innerHTML='<span style="color:var(--gray-400);"><i class="fas fa-spinner fa-spin"></i> Loading...</span>';
   const vid=c.visit_id, get=u=>fetch(u).then(r=>r.json()).then(r=>r.data||null).catch(()=>null);
   const [cons,vit,ord,lab,img]=await Promise.all([
-    get(consultAPI+'&action=consultation&all=1&visit_id='+vid), get(vitalsAPI+'&action=records&visit_id='+vid),
-    get(consultAPI+'&action=visit_orders_summary&visit_id='+vid), get(consultAPI+'&action=lab_results&visit_id='+vid),
-    get(consultAPI+'&action=imaging_results&visit_id='+vid)]);
+    get(consultAPI+'&action=consultation&all=1&hist=1&visit_id='+vid), get(vitalsAPI+'&action=records&visit_id='+vid),
+    get(consultAPI+'&action=visit_orders_summary&hist=1&visit_id='+vid), get(consultAPI+'&action=lab_results&hist=1&visit_id='+vid),
+    get(consultAPI+'&action=imaging_results&hist=1&visit_id='+vid)]);
   if(_pvSel!==i) return; // user switched card meanwhile
   const txt=t=>cEsc(t).replace(/\n/g,'<br>');
   const sec=(title,body)=>body?`<div style="margin-bottom:16px;"><div style="font-size:12px;font-weight:700;color:var(--gray-500);text-transform:uppercase;margin-bottom:4px;">${title}</div><div style="font-size:13px;color:var(--gray-800);">${body}</div></div>`:'';
@@ -2366,18 +2509,32 @@ async function pvShow(i){
   const list=Array.isArray(cons)&&cons.length?cons:[{}];
   const multi=list.length>1;
   const one=k=>{
+    // Each field shows who wrote it and the entries other doctors / nurses added under it ("Add new")
+    const by=key=>{ const o=(k.field_owners||{})[key]; return o?`<div style="font-size:11px;color:var(--gray-400);">by ${cEsc(o.user_name)}</div>`:''; };
+    const added=key=>(k.field_entries||[]).filter(e=>e.field===key).map(e=>`<div style="margin-top:6px;padding:4px 8px;border-left:3px solid #93c5fd;background:#f8fafc;"><div style="font-size:11px;color:var(--gray-500);">Added by ${cEsc(e.author_name)} · ${cEsc(String(e.created_at||'').substring(0,16))}</div>${txt(e.content)}</div>`).join('');
+    const F=(key,val)=>{ const b=txt(val||''), a=added(key); return (b||a)?b+(b?by(key):'')+a:''; };
     let rx=[]; try{ rx=JSON.parse(k.prescription||'[]'); }catch(e){}
     const head=multi?`<div style="font-size:14px;font-weight:700;color:var(--primary-color);margin:0 0 10px;padding:6px 10px;background:var(--gray-50);border-radius:6px;"><i class="fas fa-stethoscope"></i> ${cEsc(k.department_name||k.dept_name||'Department')}${k.doctor_name?' · Dr. '+cEsc(k.doctor_name):''}</div>`:'';
     return `<div style="${multi?'border:1px solid var(--gray-200);border-radius:8px;padding:12px;margin-bottom:14px;':''}">${head}`+
-      sec('Chief complaints',txt(k.chief_complaint))+sec('Past medical history',txt(k.history))+sec('Physical examination',txt(k.examination))+
-      sec('Differential diagnosis',txt(k.differential_diagnosis))+sec('Final diagnosis',txt(k.diagnosis))+
+      sec('Chief complaints',F('chief_complaint',k.chief_complaint))+sec('Past medical history',F('history',k.history))+sec('Antecedents',F('antecedents',k.antecedents))+sec('Complement d’anamnèse',F('complement_anamnese',k.complement_anamnese))+sec('Physical examination',F('examination',k.examination))+sec('Echographic',F('echographic',k.echographic))+
+      sec('Differential diagnosis',F('differential_diagnosis',k.differential_diagnosis))+sec('Final diagnosis',F('diagnosis',k.diagnosis))+
       sec('Discharge prescription',ul((Array.isArray(rx)?rx:[]).map(p=>cEsc(p.medication)+' — '+cEsc([p.dosage,p.frequency,p.duration].filter(Boolean).join(', ')))))+
-      sec('Discharge medication note',txt(k.prescription_note))+
-      sec('Management & follow up',txt(k.treatment_plan))+'</div>';
+      sec('Discharge medication note',F('prescription_note',k.prescription_note))+
+      sec('Management & follow up',F('treatment_plan',k.treatment_plan))+'</div>';
   };
+  // Opened from the Patient Files card: every medication of the visit first (given / dispensed here, then take-home prescription)
+  let medsTop='';
+  if(window._pvMedsTop){
+    const given=((ord&&ord.pharmacy)||[]).map(p=>'<li><b>'+cEsc(p.medication_name)+'</b>'+([p.dosage,p.frequency,p.duration].filter(Boolean).length?' — '+cEsc([p.dosage,p.frequency,p.duration].filter(Boolean).join(', ')):'')+(p.quantity?' <span style="color:var(--gray-500);">× '+cEsc(p.quantity)+'</span>':'')+'</li>');
+    const home=list.flatMap(k=>{ let r=[]; try{ r=JSON.parse(k.prescription||'[]'); }catch(e){} return Array.isArray(r)?r:[]; }).filter(p=>p&&p.medication)
+      .map(p=>'<li><b>'+cEsc(p.medication)+'</b>'+([p.dosage,p.frequency,p.duration].filter(Boolean).length?' — '+cEsc([p.dosage,p.frequency,p.duration].filter(Boolean).join(', ')):'')+'</li>');
+    const block=(t,a)=>a.length?'<div style="font-size:12px;font-weight:700;color:#166534;margin:6px 0 2px;">'+t+'</div><ul style="margin:0;padding-left:18px;font-size:13px;">'+a.join('')+'</ul>':'';
+    medsTop='<div style="margin-bottom:16px;padding:12px 14px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;"><div style="font-size:13px;font-weight:700;color:#166534;"><i class="fas fa-pills"></i> Medications of this visit</div>'
+      +((given.length||home.length)?block('Prescribed / given in the hospital',given)+block('Take-home prescription',home):'<div style="font-size:13px;color:var(--gray-500);margin-top:4px;">No medication was prescribed on this visit.</div>')+'</div>';
+  }
   det.innerHTML=
     `<div style="font-size:13px;color:var(--gray-600);margin-bottom:14px;"><strong>${cEsc(c.visit_no||'')}</strong> · ${cEsc(String(c.visit_date||c.created_at||'').substring(0,10))}${multi?' · '+list.length+' departments':' · '+cEsc(c.department_name||'')+' · Dr. '+cEsc(c.doctor_name||'—')}</div>`+
-    sec('Vital signs',(Array.isArray(vit)?vit:[]).map(v=>`<span style="display:inline-block;margin:0 14px 4px 0;"><strong>${cEsc(v.sign_name||'')}</strong>: ${cEsc(v.value)} ${cEsc(v.unit||'')}</span>`).join(''))+
+    medsTop+sec('Vital signs',(Array.isArray(vit)?vit:[]).map(v=>`<span style="display:inline-block;margin:0 14px 4px 0;"><strong>${cEsc(v.sign_name||'')}</strong>: ${cEsc(v.value)} ${cEsc(v.unit||'')}</span>`).join(''))+
     list.map(one).join('')+
     sec('Lab tests & results',ul((Array.isArray(lab)?lab:[]).map(l=>cEsc(strip(l.test_name))+(l.result?' — '+pvLabResult(l.result):' <em style="color:var(--gray-400);">(no result)</em>'))))+
     sec('Imaging & results',ul((Array.isArray(img)?img:[]).map(l=>cEsc(l.imaging_name)+(l.result?' — <span style="white-space:pre-wrap;">'+cEsc(l.result)+'</span>':' <em style="color:var(--gray-400);">(no result)</em>'))))+
@@ -2480,7 +2637,7 @@ function getServicePrice(service){
 const procExcludedSpecialties = [
   'dentist', // Dentistry services are ordered on consultation-dental.php (Dental Clinic visits)
   'bacteriology', 'biochemistry', 'hematology', 'immuno-serology', 
-  'parasitology', 'molecular', 'anatomical pathology', 'blood transfusion'
+  'parasitology', 'molecular', 'anatomical pathology', 'blood transfusion', 'laboratory'
 ];
 
 let _procP, _imgP;
@@ -2488,7 +2645,7 @@ function loadProcServices(){ return _procP||(_procP=_loadProcServices()); }
 async function _loadProcServices(){
   await loadHospitalCategory();
   try{
-    const r=await fetch(window.location.origin + _cBase + '/api.php?endpoint=service-catalog&category=procedure&visit_id='+visitId);
+    const r=await fetch(window.location.origin + _cBase + '/api.php?endpoint=service-catalog&priced=1&category=procedure&visit_id='+visitId);
     const j=await r.json();
     const all=j.data||[];
     procServiceList=all.filter(s => {
@@ -2504,7 +2661,7 @@ function loadImagingServices(){ return _imgP||(_imgP=_loadImagingServices()); }
 async function _loadImagingServices(){
   await loadHospitalCategory();
   try{
-    const r=await fetch(window.location.origin + _cBase + '/api.php?endpoint=service-catalog&search=imaging&visit_id='+visitId);
+    const r=await fetch(window.location.origin + _cBase + '/api.php?endpoint=service-catalog&priced=1&search=imaging&visit_id='+visitId);
     const j=await r.json();
     const all=j.data||[];
     imagingServiceList=all.filter(s=>(s.speciality||'').toLowerCase().startsWith('imaging'));
@@ -2570,7 +2727,8 @@ async function resolveRecurrence(){
 }
 function renderDiagnoses(){
   document.getElementById('diag-ph').style.display=selectedDiagnoses.length?'none':'';
-  document.getElementById('diag-chips').innerHTML=selectedDiagnoses.map((d,i)=>`<span style="display:inline-flex;align-items:center;gap:6px;padding:3px 9px;background:#f3f4f6;border:1px solid #d1d5db;border-radius:5px;font-size:13px;font-weight:600;color:var(--gray-700);">${cEsc(d)}<i class="fas fa-times" onclick="event.stopPropagation();removeDiagnosis(${i})" title="Remove" style="cursor:pointer;color:#9ca3af;font-size:11px;"></i></span>`).join('');
+  const dxLocked=window.CFO&&(CFO.foreign('diagnosis')||CFO.closed()); // someone else's (or a closed visit's) diagnosis cannot be removed
+  document.getElementById('diag-chips').innerHTML=selectedDiagnoses.map((d,i)=>`<span style="display:inline-flex;align-items:center;gap:6px;padding:3px 9px;background:#f3f4f6;border:1px solid #d1d5db;border-radius:5px;font-size:13px;font-weight:600;color:var(--gray-700);">${cEsc(d)}${dxLocked?'':`<i class="fas fa-times" onclick="event.stopPropagation();removeDiagnosis(${i})" title="Remove" style="cursor:pointer;color:#9ca3af;font-size:11px;"></i>`}</span>`).join('');
 }
 
 // ============ SAVE & COMPLETE ============
@@ -2581,8 +2739,11 @@ async function saveAndComplete(){
   // If doctor typed a diagnosis in the input without clicking 'Add New', add it automatically
   const diagInput = document.getElementById('f-final-diagnosis');
   const typedDiag = diagInput ? diagInput.value.trim() : '';
-  if(typedDiag && !selectedDiagnoses.includes(typedDiag)){
-    selectedDiagnoses.push(typedDiag);
+  const listedDiag = typedDiag ? await findListedDiagnosis(typedDiag) : null;
+  const pickedDiag = listedDiag ? listedDiag.name : typedDiag; // not in the list: the doctor's own text, as written
+  if(pickedDiag && window.CFO && CFO.foreign('diagnosis')){ await CFO.pickDiagnosis(pickedDiag); diagInput.value=''; }
+  else if(pickedDiag && !selectedDiagnoses.includes(pickedDiag)){
+    selectedDiagnoses.push(pickedDiag);
     renderDiagnoses();
     diagInput.value = '';
     const dd = document.getElementById('diagnosis-dropdown');
@@ -2595,7 +2756,7 @@ async function saveAndComplete(){
   // Enforce Final Diagnosis requirement
   const finalDiagStr = selectedDiagnoses.join(', ').trim();
   if(!finalDiagStr){
-    alert('Final Diagnosis is required.\n\nYou cannot save and complete the consultation without entering at least one final diagnosis.\n\nPlease search, select, or type a final diagnosis above.');
+    alert('Final Diagnosis is required.\n\nYou cannot save and complete the consultation without entering at least one final diagnosis.\n\nSearch the list and click a diagnosis, or type your own and press Enter.');
     const dBox=document.getElementById('diag-box');
     if(dBox){
       dBox.scrollIntoView({behavior:'smooth', block:'center'});
@@ -2635,9 +2796,13 @@ async function saveAndComplete(){
       doctor_id:cUserId, doctor_name:cUserName,
       chief_complaint:document.getElementById('f-complaints').value.trim(),
       history:document.getElementById('f-past-history').value.trim(),
+      antecedents:document.getElementById('f-antecedents').value.trim(),
+      complement_anamnese:document.getElementById('f-complement-anamnese').value.trim(),
       examination:document.getElementById('f-physical-exam').value.trim(),
+      echographic:document.getElementById('f-echographic').value.trim(),
       differential_diagnosis:document.getElementById('f-diff-diagnosis').value.trim(),
       final_diagnosis:finalDiagStr,
+      final_diagnosis_list:selectedDiagnoses,
       treatment_plan:document.getElementById('f-treatment-plan').value.trim(),
       prescription:prescription,
       prescription_note:document.getElementById('f-final-rx-note').value.trim(),
@@ -2845,6 +3010,11 @@ const cUserName = <?php
   echo json_encode($fn ?: 'Doctor');
 ?>;
 
+// All history tab: say why it is empty, never a blank box
+function cOrdersNote(text, isError){
+  document.getElementById('c-orders-summary').style.display='block';
+  document.getElementById('c-orders-summary-content').innerHTML='<div style="padding:20px;text-align:center;font-size:13px;color:'+(isError?'#991b1b':'var(--gray-500)')+';"><i class="fas '+(isError?'fa-exclamation-triangle':'fa-info-circle')+'"></i> '+cEsc(text)+'</div>';
+}
 async function loadOrdersSummary(){
   if(window.ctRefresh) ctRefresh(); // billing changed: keep Invoicing / Results / Medication tabs current
   const container = document.getElementById('c-orders-summary');
@@ -2860,7 +3030,7 @@ async function loadOrdersSummary(){
     const r = await fetch(window.location.origin + _cBase + '/api.php?endpoint=consultation/consult&action=visit_orders_summary&visit_id='+visitId+cDeptQ());
     const j = await r.json();
     if(!j.success || !j.data){
-      container.style.display='none';
+      cOrdersNote('Could not load the orders: '+(j.message||'server error')+'. This does not mean they were deleted; refresh the page.', true);
       return;
     }
 
@@ -2917,7 +3087,7 @@ async function loadOrdersSummary(){
 
     const totalCount = (d.pharmacy?.length||0) + (d.labs?.length||0) + (d.procedures?.length||0) + (d.imaging?.length||0);
     if(totalCount === 0){
-      container.style.display='none';
+      cOrdersNote('No orders on this visit (medicines, lab tests, procedures, imaging). The notes are in the Consultation tab.');
       return;
     }
 
@@ -2939,7 +3109,7 @@ async function loadOrdersSummary(){
     // Notice banner
     html += `<div style="${card}padding:10px 16px;background:${isCompleted?'#f3f4f6':'#f0fdf4'};border-bottom:1px solid ${isCompleted?'#e5e7eb':'#bbf7d0'};display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
       <div style="font-size:12px;font-weight:600;color:${isCompleted?'#4b5563':'#166534'};">
-        <i class="fas ${isCompleted?'fa-lock':'fa-check-circle'}"></i> ${isCompleted ? 'Visit Completed — Orders and added items are locked.' : 'Active Visit Orders — Edit quantity or delete items below (automatically syncs with billing & accounting).'}
+        <i class="fas ${isCompleted?'fa-lock':'fa-check-circle'}"></i> ${isCompleted ? 'Visit Completed — only items on an unpaid (pending) invoice can still be changed.' : 'Active Visit Orders — Edit quantity or delete items below (automatically syncs with billing & accounting).'}
       </div>
       <div style="font-size:11px;font-weight:600;background:white;padding:2px 10px;border-radius:12px;border:1px solid ${isCompleted?'#d1d5db':'#86efac'};color:${isCompleted?'#4b5563':'#15803d'};">
         Total Items: ${totalCount} · Total Amount: <span class="px">${fmt(grand)} RWF</span>
@@ -2970,7 +3140,7 @@ async function loadOrdersSummary(){
       d.pharmacy.forEach(it=>{
         const statusBadge = it.item_status === 'dispensed' ? '<span style="background:#dcfce7;color:#166534;padding:2px 8px;border-radius:10px;font-size:10px;font-weight:600;">Dispensed</span>' : '<span style="background:#fef3c7;color:#92400e;padding:2px 8px;border-radius:10px;font-size:10px;font-weight:600;">Awaiting pharmacy</span>';
         const safeMedName = cEsc(it.medication_name).replace(/'/g, "\\'");
-        const actionHtml = !isCompleted ? `
+        const actionHtml = cNotMine(it) ? `<span style="font-size:11px;color:var(--gray-400);" title="Entered by someone else: only they can change it"><i class="fas fa-user-lock"></i></span>` : !cItemLocked(it,isCompleted) ? `
           <button onclick="cOpenEditModal('pharmacy', ${it.item_id})" style="padding:4px 8px;background:#e0e7ff;color:#3730a3;border:1px solid #c7d2fe;border-radius:4px;font-size:11px;font-weight:600;cursor:pointer;" title="Edit Quantity"><i class="fas fa-edit"></i> Edit Qty</button>
           <button onclick="cDirectDelete('pharmacy', ${it.item_id}, '${safeMedName}')" style="padding:4px 8px;background:#fee2e2;color:#dc2626;border:1px solid #fecaca;border-radius:4px;font-size:11px;font-weight:600;cursor:pointer;margin-left:4px;" title="Delete Item"><i class="fas fa-trash"></i></button>
         ` : `<span style="font-size:11px;color:var(--gray-400);"><i class="fas fa-lock"></i></span>`;
@@ -3011,7 +3181,7 @@ async function loadOrdersSummary(){
       d.labs.forEach(it=>{
         const statusBadge = it.status === 'completed' ? '<span style="background:#dcfce7;color:#166534;padding:2px 8px;border-radius:10px;font-size:10px;font-weight:600;">Completed</span>' : '<span style="background:#eff6ff;color:#1e40af;padding:2px 8px;border-radius:10px;font-size:10px;font-weight:600;">Ordered</span>';
         const safeTestName = cEsc(it.test_name).replace(/'/g, "\\'");
-        const actionHtml = !isCompleted ? `
+        const actionHtml = cNotMine(it) ? `<span style="font-size:11px;color:var(--gray-400);" title="Entered by someone else: only they can change it"><i class="fas fa-user-lock"></i></span>` : !cItemLocked(it,isCompleted) ? `
           <button onclick="cOpenEditModal('lab', ${it.order_id})" style="padding:4px 8px;background:#e0e7ff;color:#3730a3;border:1px solid #c7d2fe;border-radius:4px;font-size:11px;font-weight:600;cursor:pointer;" title="Edit Notes"><i class="fas fa-edit"></i> Edit</button>
           <button onclick="cDirectDelete('lab', ${it.order_id}, '${safeTestName}')" style="padding:4px 8px;background:#fee2e2;color:#dc2626;border:1px solid #fecaca;border-radius:4px;font-size:11px;font-weight:600;cursor:margin-left:4px;" title="Delete Test"><i class="fas fa-trash"></i></button>
         ` : `<span style="font-size:11px;color:var(--gray-400);"><i class="fas fa-lock"></i></span>`;
@@ -3049,7 +3219,7 @@ async function loadOrdersSummary(){
             <tbody>`;
       d.procedures.forEach(it=>{
         const safeProcName = cEsc(it.procedure_name).replace(/'/g, "\\'");
-        const actionHtml = !isCompleted ? `
+        const actionHtml = cNotMine(it) ? `<span style="font-size:11px;color:var(--gray-400);" title="Entered by someone else: only they can change it"><i class="fas fa-user-lock"></i></span>` : !cItemLocked(it,isCompleted) ? `
           <button onclick="cOpenEditModal('procedure', ${it.invoice_item_id})" style="padding:4px 8px;background:#e0e7ff;color:#3730a3;border:1px solid #c7d2fe;border-radius:4px;font-size:11px;font-weight:600;cursor:pointer;" title="Edit Quantity"><i class="fas fa-edit"></i> Edit Qty</button>
           <button onclick="cDirectDelete('procedure', ${it.invoice_item_id}, '${safeProcName}')" style="padding:4px 8px;background:#fee2e2;color:#dc2626;border:1px solid #fecaca;border-radius:4px;font-size:11px;font-weight:600;cursor:pointer;margin-left:4px;" title="Delete Procedure"><i class="fas fa-trash"></i></button>
         ` : `<span style="font-size:11px;color:var(--gray-400);"><i class="fas fa-lock"></i></span>`;
@@ -3104,7 +3274,7 @@ async function loadOrdersSummary(){
           resBtns += `<button onclick="cOpenImagingResultModal(${idx})" style="padding:4px 8px;background:#059669;color:white;border:none;border-radius:4px;font-size:11px;font-weight:600;cursor:pointer;margin-right:4px;" title="Add Imaging Result"><i class="fas fa-file-medical"></i> Add Result</button>`;
         }
 
-        const editDeleteHtml = !isCompleted ? `
+        const editDeleteHtml = cNotMine(it) ? `<span style="font-size:11px;color:var(--gray-400);" title="Entered by someone else: only they can change it"><i class="fas fa-user-lock"></i></span>` : !cItemLocked(it,isCompleted) ? `
           <button onclick="cOpenEditModal('imaging', ${imgKeyId})" style="padding:4px 8px;background:#f3f4f6;color:var(--gray-700);border:1px solid var(--gray-300);border-radius:4px;font-size:11px;font-weight:600;cursor:pointer;" title="Edit Quantity"><i class="fas fa-pencil-alt"></i> Qty</button>
           <button onclick="cDirectDelete('imaging', ${imgKeyId}, '${safeImgName}')" style="padding:4px 8px;background:#fee2e2;color:#dc2626;border:1px solid #fecaca;border-radius:4px;font-size:11px;font-weight:600;cursor:pointer;margin-left:4px;" title="Delete Imaging"><i class="fas fa-trash"></i></button>
         ` : `<span style="font-size:11px;color:var(--gray-400);"><i class="fas fa-lock"></i></span>`;
@@ -3124,7 +3294,7 @@ async function loadOrdersSummary(){
     content.innerHTML = `<div style="background:white;border-radius:var(--radius);box-shadow:var(--shadow);margin-bottom:16px;overflow:hidden;">${html}</div>`;
   }catch(e){
     console.error('Error loading orders summary:', e);
-    container.style.display='none';
+    cOrdersNote('Could not load the orders. This does not mean they were deleted; check the connection and refresh the page.', true);
   }
 }
 
@@ -3220,7 +3390,7 @@ function cOpenEditModal(itemType, itemId){
   document.body.appendChild(modal);
 }
 
-async function cSubmitEditOrder(itemType, itemId){
+async function cSubmitEditOrder(itemType, itemId, confirmRaise){
   const visitId = <?php echo (int)($_GET['visit_id'] ?? 0); ?>;
   const btn = document.getElementById('c-btn-save-edit');
   const alertEl = document.getElementById('c-edit-modal-alert');
@@ -3250,10 +3420,15 @@ async function cSubmitEditOrder(itemType, itemId){
         dosage: dosage,
         frequency: frequency,
         duration: duration,
-        notes: notes
+        notes: notes,
+        confirm_raise: confirmRaise ? 1 : 0
       })
     });
     const j = await r.json();
+    if(j.needs_confirm && !confirmRaise){
+      if(confirm(j.message + '\n\nRaise it anyway?')) await cSubmitEditOrder(itemType, itemId, true);
+      return;
+    }
     if(j.success){
       document.getElementById('c-edit-item-modal')?.remove();
       alert('✓ Item updated! Related invoice and journal entry recalculated.');
@@ -3277,9 +3452,9 @@ async function cSubmitEditOrder(itemType, itemId){
   }
 }
 
-async function cDirectDelete(itemType, itemId, itemName){
+async function cDirectDelete(itemType, itemId, itemName, confirmLast){
   const visitId = <?php echo (int)($_GET['visit_id'] ?? 0); ?>;
-  if(!confirm(`Are you sure you want to delete "${itemName}"?\n\nThis will remove the item, recalculate the related invoice, and sync the financial journal entry.`)){
+  if(!confirmLast && !confirm(`Are you sure you want to delete "${itemName}"?\n\nThis will remove the item, recalculate the related invoice, and sync the financial journal entry.`)){
     return;
   }
 
@@ -3290,10 +3465,15 @@ async function cDirectDelete(itemType, itemId, itemName){
       body: JSON.stringify({
         visit_id: visitId,
         item_type: itemType,
-        item_id: itemId
+        item_id: itemId,
+        confirm_last: confirmLast ? 1 : 0
       })
     });
     const j = await r.json();
+    if(j.needs_confirm && !confirmLast){
+      if(confirm(j.message + '\n\nDelete it anyway?')) await cDirectDelete(itemType, itemId, itemName, true);
+      return;
+    }
     if(j.success){
       alert('✓ Item deleted! Related invoice and journal entry updated.');
       await loadOrdersSummary();

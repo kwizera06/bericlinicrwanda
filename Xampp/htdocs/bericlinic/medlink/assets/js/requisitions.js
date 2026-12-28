@@ -167,9 +167,13 @@ async function reqLoad(){
 async function reqLoadConsumables(storeId) {
   try {
     const sId = storeId || document.getElementById('req-m-store')?.value || '';
-    const r = await fetch(reqAPI + '&action=consumable_items&store_id=' + sId);
+    // only items the source (Main) store actually holds
+    const r = await fetch(reqAPI + '&action=consumable_items&in_stock=1&store_id=' + sId);
     const j = await r.json();
     cachedConsumableItems = (j.success && j.data?.items) ? j.data.items : [];
+    // Department staff are not told how much the store holds: only whether the item is available (no upper limit in the form;
+    // the server still refuses more than the store has, without saying how much)
+    if (!reqSeeStock()) cachedConsumableItems.forEach(i => { i.stock = +i.in_stock ? Infinity : 0; });
     reqEnsureItemsDatalist();
     return cachedConsumableItems;
   } catch(e) {
@@ -187,12 +191,20 @@ function reqEnsureItemsDatalist() {
   dl.innerHTML = cachedConsumableItems.map(i => {
     const code = i.item_code ? i.item_code + ' — ' : '';
     const cat = i.category_name ? ` [${i.category_name}]` : '';
-    const stock = ` (Stock: ${i.stock}${i.uom_name ? ' ' + i.uom_name : ''})`;
+    const stock = ` (Stock: ${reqStockLabel(i)})`;
     const priceVal = parseFloat(i.unit_cost !== undefined ? i.unit_cost : i.unit_price) || 0;
     const priceStr = priceVal > 0 ? ` [Cost: ${qFmt(priceVal)} RWF]` : '';
     const fullText = `${code}${i.name}${cat}${priceStr}${stock}`;
     return `<option value="${qEsc(fullText)}">`;
   }).join('');
+}
+
+function reqSeeStock() { return typeof REQ_SEE_STOCK === 'undefined' || REQ_SEE_STOCK; }
+// "12 Box" for the stock staff, "Available" / "Out of stock" for everyone else
+function reqStockLabel(i) {
+  const s = parseFloat(i.stock) || 0;
+  if (!reqSeeStock()) return s > 0 ? 'Available' : 'Out of stock';
+  return qFmt(s) + (i.uom_name ? ' ' + i.uom_name : '');
 }
 
 let newReqRowIndex = 0;
@@ -206,7 +218,8 @@ async function reqOpenModal(editId) {
     ed = j.data;
   }
   await reqInitLookups();
-  const defaultStoreId = ed ? ed.store_id : (reqFilterStore || '');
+  // Main Store comes first from the server; preselect it for a new requisition
+  const defaultStoreId = ed ? ed.store_id : (reqFilterStore || (cachedStores[0] ? cachedStores[0].id : ''));
   let storeOpts = '<option value="">-- Select Source Store --</option>';
   cachedStores.forEach(s => {
     const sel = (defaultStoreId && String(s.id) === String(defaultStoreId)) ? ' selected' : '';
@@ -232,8 +245,8 @@ async function reqOpenModal(editId) {
           <i class="fas fa-boxes"></i>
         </div>
         <div>
-          <h3 style="font-size:18px;font-weight:700;color:var(--gray-900);margin:0;">${ed ? 'Edit Requisition ' + qEsc(ed.requisition_no) : 'New Internal Consumable Requisition'}</h3>
-          <p style="font-size:12px;color:var(--gray-500);margin:2px 0 0 0;">Request consumable & supplies items for internal department consumption</p>
+          <h3 style="font-size:18px;font-weight:700;color:var(--gray-900);margin:0;">${ed ? 'Edit Requisition ' + qEsc(ed.requisition_no) : 'New Internal Requisition'}</h3>
+          <p style="font-size:12px;color:var(--gray-500);margin:2px 0 0 0;">Request medical and non-medical items from the Main Store for your department</p>
         </div>
       </div>
 
@@ -270,12 +283,29 @@ async function reqOpenModal(editId) {
         </div>
       </div>
 
+      <!-- Store stock list: pick items to request -->
+      <div style="margin-top:18px;border:1px solid var(--gray-200);border-radius:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 12px;background:var(--gray-50);border-bottom:1px solid var(--gray-200);border-radius:10px 10px 0 0;">
+          <div style="font-size:13px;font-weight:700;color:var(--gray-900);"><i class="fas fa-warehouse" style="color:var(--primary-color);margin-right:5px;"></i><span id="req-pick-title">Store stock</span></div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <input id="req-pick-q" type="text" placeholder="Search item or code..." oninput="reqPickRender()" style="padding:6px 10px;border:1px solid var(--gray-300);border-radius:6px;font-size:12px;width:190px;">
+            <select id="req-pick-kind" onchange="reqPickRender()" style="padding:6px 8px;border:1px solid var(--gray-300);border-radius:6px;font-size:12px;background:white;">
+              <option value="">All items</option>
+              <option value="medical">Medical</option>
+              <option value="non_medical">Non-medical</option>
+            </select>
+            <label style="font-size:12px;color:var(--gray-600);display:flex;align-items:center;gap:4px;"><input id="req-pick-avail" type="checkbox" checked onchange="reqPickRender()"> In stock only</label>
+          </div>
+        </div>
+        <div id="req-pick-list" style="max-height:240px;overflow-y:auto;"></div>
+      </div>
+
       <!-- Items Section -->
       <div style="margin-top:18px;">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
           <div>
-            <span style="font-size:14px;font-weight:700;color:var(--gray-900);">Requested Consumable Items</span>
-            <span style="font-size:12px;color:var(--gray-500);margin-left:6px;">(Select non-medication consumable items)</span>
+            <span style="font-size:14px;font-weight:700;color:var(--gray-900);">Requested Items</span>
+            <span style="font-size:12px;color:var(--gray-500);margin-left:6px;">(Medical and non-medical: click Add in the list above, or type below)</span>
           </div>
           <button type="button" onclick="reqAddRow()" style="padding:7px 14px;background:var(--primary-color);color:white;border:none;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;">
             <i class="fas fa-plus" style="margin-right:4px;"></i> Add Item
@@ -306,7 +336,7 @@ async function reqOpenModal(editId) {
           Unit cost and stock will automatically update based on selected store.
         </div>
         <div style="font-size:14px;font-weight:700;color:var(--gray-900);">
-          Total Estimated Expense: <span id="req-m-grand-total" style="color:var(--primary-color);font-size:16px;">0 RWF</span>
+          Estimated Value: <span id="req-m-grand-total" style="color:var(--primary-color);font-size:16px;">0 RWF</span>
         </div>
       </div>
 
@@ -326,8 +356,15 @@ async function reqOpenModal(editId) {
   </div>`;
 
   document.body.insertAdjacentHTML('beforeend', h);
+  reqPickRender();
+  // Department staff get only their own department from the server: select it and lock the picker
+  if (cachedDepts.length === 1) {
+    document.getElementById('req-m-dept').value = cachedDepts[0].id;
+    document.getElementById('req-m-dept').disabled = true;
+    document.getElementById('req-m-dept-search').style.display = 'none';
+  }
   if (!ed) { reqAddRow(); return; } // initial first row
-  document.getElementById('req-m-dept').value = ed.department_id || '';
+  if (cachedDepts.length !== 1) document.getElementById('req-m-dept').value = ed.department_id || '';
   document.getElementById('req-m-priority').value = ed.priority || 'normal';
   document.getElementById('req-m-purpose').value = ed.purpose || '';
   ed.items.forEach(i => {
@@ -357,6 +394,7 @@ function reqFilterDeptDropdown(query) {
 async function reqOnStoreChange() {
   const storeId = document.getElementById('req-m-store').value;
   await reqLoadConsumables(storeId);
+  reqPickRender();
   // Refresh all rows stock and prices
   document.querySelectorAll('#req-m-items-tbody tr').forEach(row => {
     const sel = row.querySelector('.req-item-select');
@@ -397,7 +435,7 @@ async function reqOnStoreChange() {
           if (warningEl) {
             warningEl.style.display = 'none';
           }
-          stockEl.textContent = itm.stock + (itm.uom_name ? ' ' + itm.uom_name : '');
+          stockEl.textContent = reqStockLabel(itm);
           stockEl.style.color = '#166534';
         }
 
@@ -406,7 +444,7 @@ async function reqOnStoreChange() {
         if (metaEl) {
           metaEl.innerHTML = `
             <span style="background:#e0e7ff;color:#3730a3;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:600;">${qEsc(itm.category_name || 'Consumable')}</span>
-            <span style="font-weight:600;font-size:11px;color:${stock > 0 ? '#16a34a' : '#dc2626'};margin-left:4px;">${stock} in store</span>
+            <span style="font-weight:600;font-size:11px;color:${stock > 0 ? '#16a34a' : '#dc2626'};margin-left:4px;">${reqSeeStock() ? stock + ' in store' : reqStockLabel(itm)}</span>
             <span style="font-weight:600;font-size:11px;color:var(--gray-600);margin-left:6px;">Real Cost: <b style="color:var(--primary-color);">${qFmt(realPrice)} RWF</b></span>
           `;
         }
@@ -417,6 +455,68 @@ async function reqOnStoreChange() {
   reqCalcGrandTotal();
 }
 
+// The source store's item list inside the requisition form: search, Medical / Non-medical, in stock only; Add puts the item on a row
+function reqPickRender() {
+  const box = document.getElementById('req-pick-list');
+  if (!box) return;
+  const q = (document.getElementById('req-pick-q').value || '').trim().toLowerCase();
+  const kind = document.getElementById('req-pick-kind').value;
+  const avail = document.getElementById('req-pick-avail').checked;
+  const storeSel = document.getElementById('req-m-store');
+  const storeName = storeSel && storeSel.selectedIndex > 0 ? storeSel.options[storeSel.selectedIndex].text : 'Store';
+  const inStock = cachedConsumableItems.filter(i => (parseFloat(i.stock) || 0) > 0).length;
+  document.getElementById('req-pick-title').textContent = `${storeName} stock: ${inStock} of ${cachedConsumableItems.length} items available`;
+
+  const rows = cachedConsumableItems.filter(i =>
+    (!kind || i.kind === kind) &&
+    (!avail || (parseFloat(i.stock) || 0) > 0) &&
+    (!q || (i.name || '').toLowerCase().includes(q) || (i.item_code || '').toLowerCase().includes(q))
+  );
+  if (!rows.length) {
+    box.innerHTML = `<div style="padding:24px;text-align:center;color:var(--gray-400);font-size:12px;">${
+      !cachedConsumableItems.length ? 'This store has no items yet.' :
+      avail && !inStock ? 'Nothing is in stock in this store right now. Untick "In stock only" to see every item.' : 'No item matches.'}</div>`;
+    return;
+  }
+  const shown = rows.slice(0, 300);
+  box.innerHTML = `<table style="width:100%;border-collapse:collapse;font-size:12px;">` + shown.map(i => {
+    const stock = parseFloat(i.stock) || 0;
+    const cost = parseFloat(i.unit_cost) || 0;
+    const med = i.kind === 'medical';
+    return `<tr style="border-bottom:1px solid var(--gray-100);${stock > 0 ? '' : 'opacity:.55;'}">
+      <td style="padding:7px 12px;">
+        <div style="font-weight:600;color:var(--gray-800);">${qEsc(i.name)}</div>
+        <div style="font-size:10px;color:var(--gray-500);">${qEsc(i.item_code || '')}${i.category_name ? ' · ' + qEsc(i.category_name) : ''}</div>
+      </td>
+      <td style="padding:7px 8px;"><span style="padding:1px 7px;border-radius:10px;font-size:10px;font-weight:700;background:${med ? '#dbeafe' : '#f3f4f6'};color:${med ? '#1d4ed8' : '#4b5563'};">${med ? 'Medical' : 'Non-medical'}</span></td>
+      <td style="padding:7px 8px;text-align:right;font-weight:700;color:${stock > 0 ? '#166534' : '#dc2626'};white-space:nowrap;">${qEsc(reqStockLabel(i))}</td>
+      <td style="padding:7px 8px;text-align:right;color:var(--gray-600);white-space:nowrap;">${cost > 0 ? qFmt(cost) + ' RWF' : '—'}</td>
+      <td style="padding:7px 12px;text-align:right;">${stock > 0
+        ? `<button type="button" onclick="reqPickAdd(${i.id})" style="padding:4px 10px;background:var(--primary-color);color:white;border:none;border-radius:5px;font-size:11px;font-weight:600;cursor:pointer;"><i class="fas fa-plus"></i> Add</button>`
+        : '<span style="font-size:10px;color:#dc2626;font-weight:600;">Out of stock</span>'}</td>
+    </tr>`;
+  }).join('') + `</table>` + (rows.length > shown.length ? `<div style="padding:8px;text-align:center;font-size:11px;color:var(--gray-500);">Showing 300 of ${rows.length}. Search to narrow the list.</div>` : '');
+}
+
+function reqPickAdd(itemId) {
+  const itm = cachedConsumableItems.find(x => String(x.id) === String(itemId));
+  if (!itm) return;
+  // Already on the request: add one more instead of a duplicate row
+  for (const tr of document.querySelectorAll('#req-m-items-tbody tr')) {
+    if (tr.querySelector('.req-item-select').value === String(itm.id)) {
+      const qi = tr.querySelector('.req-item-qty');
+      qi.value = Math.min((parseFloat(qi.value) || 0) + 1, parseFloat(itm.stock) || 0);
+      reqCalcRow(tr);
+      return;
+    }
+  }
+  let tr = [...document.querySelectorAll('#req-m-items-tbody tr')].find(r => !r.querySelector('.req-item-select').value && !r.querySelector('.req-item-search').value.trim());
+  if (!tr) { reqAddRow(); tr = document.querySelector('#req-m-items-tbody tr:last-child'); }
+  const inp = tr.querySelector('.req-item-search');
+  inp.value = (itm.item_code ? itm.item_code + ' — ' : '') + itm.name;
+  reqMatchItem(inp);
+}
+
 function reqAddRow() {
   newReqRowIndex++;
   const rowId = 'req-row-' + newReqRowIndex;
@@ -425,7 +525,7 @@ function reqAddRow() {
   tr.style.borderBottom = '1px solid var(--gray-100)';
   tr.innerHTML = `
     <td style="padding:8px 10px;">
-      <input type="text" class="req-item-search" list="req-items-dl" placeholder="Type consumable item name or code..." autocomplete="off" 
+      <input type="text" class="req-item-search" list="req-items-dl" placeholder="Type item name or code..." autocomplete="off" 
              oninput="reqMatchItem(this)"
              style="width:100%;padding:8px 10px;border:1px solid var(--gray-300);border-radius:6px;font-size:12px;">
       <input type="hidden" class="req-item-select" value="">
@@ -538,7 +638,7 @@ function reqMatchItem(input) {
       if (warningEl) {
         warningEl.style.display = 'none';
       }
-      stockEl.textContent = match.stock + (match.uom_name ? ' ' + match.uom_name : '');
+      stockEl.textContent = reqStockLabel(match);
       stockEl.style.color = '#166534';
     }
     
@@ -552,7 +652,7 @@ function reqMatchItem(input) {
     if (metaEl) {
       metaEl.innerHTML = `
         <span style="background:#e0e7ff;color:#3730a3;padding:1px 6px;border-radius:4px;font-size:10px;font-weight:600;">${qEsc(match.category_name || 'Consumable')}</span>
-        <span style="font-weight:600;font-size:11px;color:${stock > 0 ? '#16a34a' : '#dc2626'};margin-left:4px;">${stock} in store</span>
+        <span style="font-weight:600;font-size:11px;color:${stock > 0 ? '#16a34a' : '#dc2626'};margin-left:4px;">${reqSeeStock() ? stock + ' in store' : reqStockLabel(match)}</span>
         <span style="font-weight:600;font-size:11px;color:var(--gray-600);margin-left:6px;">Real Cost: <b style="color:var(--primary-color);">${qFmt(realPrice)} RWF</b></span>
       `;
     }
@@ -785,9 +885,9 @@ async function reqView(id){
       ? `<div style="margin-bottom:14px;padding:12px 16px;background:#f0fdf4;border-radius:8px;border:1px solid #bbf7d0;display:flex;align-items:center;gap:10px;">
           <div style="font-size:20px;color:#166534;"><i class="fas fa-check-circle"></i></div>
           <div>
-            <div style="font-weight:700;color:#166534;font-size:13px;">Stock Reduced & Journal Entry Created</div>
+            <div style="font-weight:700;color:#166534;font-size:13px;">Stock Moved to the Department Store</div>
             <div style="font-size:12px;color:#15803d;font-family:monospace;margin-top:2px;">
-              Reference: <strong>${qEsc(d.journal_reference)}</strong> | Expense debited and Inventory credited in General Ledger
+              Reference: <strong>${qEsc(d.journal_reference)}</strong> | Stock transfer between inventory accounts (no expense)
             </div>
           </div>
         </div>`
@@ -870,6 +970,7 @@ async function reqReview(id){
     let initialTotalCost = 0;
     const itemRows = d.items.map(i => {
       const stock = parseFloat(i.current_stock || 0);
+      const deptStock = parseFloat(i.dept_stock || 0);
       const reqQty = parseInt(i.quantity_requested || 0);
       const price = parseFloat(i.unit_price || 0);
       const defaultApprove = stock > 0 ? Math.min(reqQty, stock) : 0;
@@ -889,6 +990,7 @@ async function reqReview(id){
           ${stockWarning}
         </td>
         <td style="padding:10px 12px;text-align:right;">${qFmt(price)} RWF</td>
+        <td style="padding:10px 12px;text-align:center;font-weight:700;color:${deptStock > 0 ? '#1d4ed8' : (deptStock < 0 ? '#dc2626' : '#6b7280')};" title="${deptStock < 0 ? 'Negative: the department gave more than it had received (owed stock)' : ''}">${qFmt(deptStock)}${i.uom_name ? '<div style="font-size:10px;font-weight:500;color:var(--gray-500);">' + qEsc(i.uom_name) + '</div>' : ''}</td>
         <td style="padding:10px 12px;text-align:center;font-weight:600;">${reqQty}</td>
         <td style="padding:10px 12px;text-align:center;">
           <input type="number" class="rev-qty" data-id="${i.id}" data-stock="${stock}" data-item-name="${qEsc(i.item_name)}" min="0" max="${stock}" value="${defaultApprove}" 
@@ -921,7 +1023,7 @@ async function reqReview(id){
         <div style="background:#ecfdf5;border:1px solid #a7f3d0;border-radius:8px;padding:12px 16px;margin-bottom:14px;display:flex;gap:10px;align-items:center;">
           <div style="font-size:20px;color:#059669;"><i class="fas fa-magic"></i></div>
           <div style="font-size:12px;color:#065f46;">
-            <strong>Automated Action on Approval:</strong> Approving this requisition will automatically reduce inventory from <strong>${qEsc(d.store_name)}</strong> and create a General Ledger Journal Entry (<strong>Debit: Consumables Expense</strong>, <strong>Credit: Inventory Asset</strong>).
+            <strong>Automated Action on Approval:</strong> Approving this requisition will automatically move the items from <strong>${qEsc(d.store_name)}</strong> into the <strong>${qEsc(d.dept_name || 'department')}</strong> store. This is a <strong>stock movement only, not an expense</strong>: the cost is charged when the items are given to the patient.
           </div>
         </div>
 
@@ -931,6 +1033,7 @@ async function reqReview(id){
               <tr style="background:var(--gray-100);">
                 <th style="padding:9px 12px;text-align:left;">Item / Supply</th>
                 <th style="padding:9px 12px;text-align:right;">Unit Cost</th>
+                <th style="padding:9px 12px;text-align:center;" title="What the requesting department's own store holds now">${qEsc(d.dept_name || 'Department')} has now</th>
                 <th style="padding:9px 12px;text-align:center;">Requested</th>
                 <th style="padding:9px 12px;text-align:center;">Approve Qty</th>
                 <th style="padding:9px 12px;text-align:right;">Approved Value</th>
@@ -939,7 +1042,7 @@ async function reqReview(id){
             <tbody>${itemRows}</tbody>
             <tfoot>
               <tr style="background:var(--gray-50);border-top:2px solid var(--gray-200);font-weight:700;">
-                <td colspan="4" style="padding:10px 12px;text-align:right;">Total Approved Expense to Post:</td>
+                <td colspan="5" style="padding:10px 12px;text-align:right;">Total Value to Move:</td>
                 <td style="padding:10px 12px;text-align:right;color:#059669;font-size:15px;" id="rev-total-val">
                   ${qFmt(initialTotalCost)} RWF
                 </td>
@@ -955,7 +1058,7 @@ async function reqReview(id){
 
         <div style="display:flex;gap:10px;">
           <button onclick="reqDoApprove(${d.id})" style="flex:2;padding:12px;background:var(--success-color);color:white;border:none;border-radius:8px;font-weight:700;cursor:pointer;font-size:13px;">
-            <i class="fas fa-check-circle" style="margin-right:6px;"></i> Approve, Reduce Stock & Post Expense
+            <i class="fas fa-check-circle" style="margin-right:6px;"></i> Approve & Move to Department Store
           </button>
           <button onclick="reqDoReject(${d.id})" style="flex:1;padding:12px;background:#fee2e2;color:#b91c1c;border:1px solid #fecaca;border-radius:8px;font-weight:600;cursor:pointer;font-size:13px;">
             <i class="fas fa-times-circle" style="margin-right:4px;"></i> Reject
@@ -1008,7 +1111,7 @@ async function reqDoApprove(id){
     return alert('⚠️ Warning - Cannot Approve:\n\n' + errors.join('\n') + '\n\nPlease adjust approved quantities to match available store stock.');
   }
 
-  if (!confirm('Approve this requisition? This will deduct stock in batches and create a Journal Entry for recorded expenses.')) return;
+  if (!confirm('Approve this requisition? The items will move from the Main Store to the department store (stock movement only, no expense).')) return;
 
   try {
     const r = await fetch(reqAPI + '&action=approve&id=' + id, {
@@ -1019,7 +1122,7 @@ async function reqDoApprove(id){
     const j = await r.json();
     if (j.success) {
       document.getElementById('req-review-modal').remove();
-      alert(`Requisition approved successfully!\n${j.data?.journal_reference ? 'Journal Entry: ' + j.data.journal_reference : ''}\nTotal Expense: ${qFmt(j.data?.total_cost)} RWF`);
+      alert(`Requisition approved successfully!\n${j.data?.journal_reference ? 'Journal Entry: ' + j.data.journal_reference : ''}\nValue moved: ${qFmt(j.data?.total_cost)} RWF`);
       reqLoad();
     } else {
       alert('⚠️ ' + (j.message || 'Approval failed'));
@@ -1055,7 +1158,68 @@ async function reqDoReject(id){
   }
 }
 
+// ===== MY DEPARTMENT STORE (what the department currently holds) =====
+let reqStoreDept = '';
+let reqStoreSearch = '';
+let reqStoreTimer = null;
+function reqStoreSearchDebounce(v) { reqStoreSearch = v; clearTimeout(reqStoreTimer); reqStoreTimer = setTimeout(reqStoreLoad, 300); }
+
+async function reqStoreLoad() {
+  const box = document.getElementById('req-store-box');
+  if (!box) return;
+  const p = new URLSearchParams({action: 'my_store'});
+  if (reqStoreDept) p.append('department_id', reqStoreDept);
+  if (reqStoreSearch) p.append('search', reqStoreSearch);
+  let j;
+  try { j = await (await fetch(reqAPI + '&' + p)).json(); } catch (e) { j = {success: false, message: 'Failed to load the department store.'}; }
+  const tb = document.getElementById('req-store-tbody');
+  if (!j.success) { tb.innerHTML = `<tr><td colspan="6" style="padding:30px;text-align:center;color:var(--danger-color);">${qEsc(j.message || 'Error')}</td></tr>`; return; }
+  const {department, departments, rows} = j.data;
+
+  // Reviewers / admin choose which department to look at; department staff are fixed to their own
+  const pick = document.getElementById('req-store-dept');
+  if (departments && departments.length && pick.options.length <= 1) {
+    pick.innerHTML = '<option value="">-- Select department --</option>' + departments.map(d => `<option value="${d.id}">${qEsc(d.name)}</option>`).join('');
+    pick.style.display = '';
+  }
+  if (department) pick.value = department.id;
+  document.getElementById('req-store-title').textContent = department ? (department.store_name || department.name + ' (no store yet)') : 'Select a department';
+
+  const have = rows.filter(r => +r.quantity > 0), owed = rows.filter(r => +r.quantity < 0);
+  const qty = have.reduce((a, r) => a + +r.quantity, 0), val = have.reduce((a, r) => a + +r.value, 0);
+  document.getElementById('req-store-sum').innerHTML = department
+    ? `${have.length} items in stock · ${qFmt(qty)} units · RWF ${qFmt(Math.round(val))}` +
+      (owed.length ? ` · <span style="color:#dc2626;font-weight:700;"><i class="fas fa-exclamation-triangle"></i> ${owed.length} item(s) owed: given before the stock arrived. Request them from the Main Store.</span>` : '')
+    : '';
+
+  if (!department) { tb.innerHTML = '<tr><td colspan="6" style="padding:40px;text-align:center;color:var(--gray-400);">Pick a department to see its store.</td></tr>'; return; }
+  if (!rows.length) {
+    tb.innerHTML = `<tr><td colspan="6" style="padding:50px;text-align:center;color:var(--gray-400);">
+      <i class="fas fa-box-open" style="font-size:32px;display:block;margin-bottom:8px;color:var(--gray-300);"></i>
+      ${reqStoreSearch ? 'No item matches your search.' : 'This store is empty. Items arrive here when a requisition from the Main Store is approved.'}</td></tr>`;
+    return;
+  }
+  const today = new Date().toISOString().slice(0, 10);
+  tb.innerHTML = rows.map(r => {
+    const exp = r.next_expiry || '';
+    const expStyle = exp && exp < today ? 'color:#dc2626;font-weight:700;' : 'color:var(--gray-600);';
+    const neg = +r.quantity < 0;   // owed: given to patients before the stock arrived; the next approved requisition fills it first
+    return `<tr style="border-bottom:1px solid var(--gray-100);${neg ? 'background:#fef2f2;' : ''}">
+      <td style="padding:10px 14px;font-family:monospace;font-size:12px;color:var(--gray-500);">${qEsc(r.item_code || '')}</td>
+      <td style="padding:10px 14px;font-weight:600;color:var(--gray-800);">${qEsc(r.item_name)}${neg ? ' <span style="margin-left:6px;padding:1px 7px;border-radius:10px;font-size:10px;font-weight:700;background:#fee2e2;color:#b91c1c;">OWED</span>' : ''}</td>
+      <td style="padding:10px 14px;font-size:12px;color:var(--gray-500);">${qEsc(r.category_name || '')}</td>
+      <td style="padding:10px 14px;text-align:right;font-weight:700;${neg ? 'color:#dc2626;' : ''}">${qFmt(r.quantity)} <span style="font-weight:400;font-size:11px;color:var(--gray-500);">${qEsc(r.uom_name || '')}</span></td>
+      <td style="padding:10px 14px;font-size:12px;${expStyle}">${exp ? qEsc(exp) + (exp < today ? ' (expired)' : '') : '—'}</td>
+      <td style="padding:10px 14px;text-align:right;font-size:12px;">${qFmt(Math.round(r.value))} RWF</td>
+    </tr>`;
+  }).join('');
+}
+
 // Initial Load
-reqInitLookups().then(() => {
-  reqLoad();
-});
+if (typeof REQ_VIEW !== 'undefined' && REQ_VIEW === 'store') {
+  reqStoreLoad();
+} else {
+  reqInitLookups().then(() => {
+    reqLoad();
+  });
+}

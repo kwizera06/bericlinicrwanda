@@ -231,7 +231,7 @@ setInterval(wardLoadPending, 30000);
     <h3 style="font-size:15px;font-weight:600;"><i class="fas fa-sign-out-alt" style="color:#64748b;"></i> All Discharged Patients</h3>
     <div style="display:flex;gap:8px;align-items:center;">
       <button type="button" onclick="ndExportExcel()" style="padding:7px 12px;background:#16a34a;color:white;border:none;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;"><i class="fas fa-file-excel"></i> Excel</button>
-      <input type="text" id="nd-search" placeholder="Search..." oninput="ndFilter()" style="width:240px;padding:7px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;">
+      <input type="text" id="nd-search" placeholder="Search patient (all dates)..." oninput="ndFilter()" style="width:240px;padding:7px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;">
     </div>
   </div>
   <div style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:12px;">
@@ -298,7 +298,7 @@ async function actLoad(){
   try{
     const j = await (await fetch(wAPI+'&action=admission_activity&visit_id='+actState.visitId)).json();
     if(!j.success) throw new Error(j.message||'Could not load visit');
-    actState.rows = j.data.rows; actState.canEdit = j.data.can_edit; actState.types = j.data.types; actState.editing = null;
+    actState.rows = j.data.rows; actState.canEdit = j.data.can_edit; actState.types = j.data.types; actState.editing = null; actState.closed = !!j.data.visit_closed;
     actRender();
   }catch(e){ m.firstChild.innerHTML='<div style="color:#dc2626;">Error: '+wEsc(e.message)+'</div>'; }
 }
@@ -315,12 +315,14 @@ function actRender(){
     <th style="${th}">Date</th><th style="${th}">Type</th><th style="${th}">Details</th><th style="${th}width:70px;">Qty</th><th class="px" style="${th}text-align:right;width:110px;">Amount</th><th class="px" style="${th}text-align:right;width:100px;">Total</th><th style="${th}">By</th><th style="${th}"></th></tr></thead><tbody>${body}</tbody></table>`;
 }
 function actViewRow(r,i){
+  // can_edit per row (server): own nursing records only, billed lines for doctors or whoever added them (admin: own lines only), nothing once the visit is closed
   const btns = !actState.canEdit ? '' : r.locked ? `<span title="Invoice ${aq(r.invoice_no||'')} is paid" style="color:var(--gray-400);font-size:11px;"><i class="fas fa-lock"></i> paid</span>`
     : `<button onclick="actEdit(${i})" style="padding:3px 9px;font-size:11px;border:1px solid #c4b5fd;color:#7c3aed;background:white;border-radius:4px;cursor:pointer;"><i class="fas fa-pen"></i> Edit</button>
        <button onclick="actDelete(${i})" style="padding:3px 9px;font-size:11px;border:none;color:white;background:#dc2626;border-radius:4px;cursor:pointer;margin-left:3px;"><i class="fas fa-trash"></i></button>`;
+  const btnsShown = r.can_edit ? btns : (!actState.canEdit || r.locked ? btns : `<span title="${r.kind==='nr' ? 'Only '+aq(r.by_name||'the author')+' can change this record' : 'Only a doctor or '+aq(r.by_name||'whoever added it')+' can change this line'}" style="color:var(--gray-400);font-size:11px;"><i class="fas fa-user-lock"></i> read-only</span>`);
   return `<tr><td style="${ACT_CELL}white-space:nowrap;">${actFmtDT(r.at)}</td><td style="${ACT_CELL}">${wEsc(r.type)}</td><td style="${ACT_CELL}">${wEsc(r.description)}${r.invoice_no?`<div style="font-size:10px;color:var(--gray-400);">${wEsc(r.invoice_no)}</div>`:''}</td>
     <td style="${ACT_CELL}">${r.quantity}</td><td class="px" style="${ACT_CELL}text-align:right;">${r.unit_price?(+r.unit_price).toLocaleString():''}</td><td class="px" style="${ACT_CELL}text-align:right;">${r.total?(+r.total).toLocaleString():''}</td>
-    <td style="${ACT_CELL}">${wEsc(r.by_name||'—')}</td><td style="${ACT_CELL}white-space:nowrap;text-align:right;">${btns}</td></tr>`;
+    <td style="${ACT_CELL}">${wEsc(r.by_name||'—')}</td><td style="${ACT_CELL}white-space:nowrap;text-align:right;">${btnsShown}</td></tr>`;
 }
 function actEditRow(r,i){
   const types = actState.types[r.kind];
@@ -331,7 +333,7 @@ function actEditRow(r,i){
     <td style="${ACT_CELL}"><input id="ae-qty" type="number" min="${r.billed?1:0.01}" step="${r.billed?1:'any'}" value="${r.quantity}" oninput="actTotal()" style="${ACT_IN}"></td>
     <td class="px" style="${ACT_CELL}"><input id="ae-unit" type="number" min="0" step="any" value="${r.unit_price}" oninput="actTotal()" style="${ACT_IN}text-align:right;"></td>
     <td class="px" id="ae-total" style="${ACT_CELL}text-align:right;font-weight:600;"></td>
-    <td style="${ACT_CELL}"><input id="ae-by" value="${aq(r.by_name||'')}" autocomplete="off" oninput="actSuggest('by')" onfocus="actSuggest('by')" placeholder="Employee name..." style="${ACT_IN}"></td>
+    <td style="${ACT_CELL}"><input id="ae-by" value="${aq(r.by_name||'')}" ${r.kind==='nr'?'readonly title="Who recorded it cannot be changed" style="'+ACT_IN+'background:#f3f4f6;"':`autocomplete="off" oninput="actSuggest('by')" onfocus="actSuggest('by')" placeholder="Employee name..." style="${ACT_IN}"`}></td>
     <td style="${ACT_CELL}white-space:nowrap;text-align:right;"><button id="ae-save" onclick="actSave(${i})" style="padding:4px 10px;font-size:11px;border:none;color:white;background:#7c3aed;border-radius:4px;cursor:pointer;">Save</button>
       <button onclick="actState.editing=null;actHideSug();actRender()" style="padding:4px 10px;font-size:11px;border:1px solid var(--gray-200);background:white;border-radius:4px;cursor:pointer;margin-left:3px;">Cancel</button></td></tr>`;
 }
@@ -481,7 +483,9 @@ let ndRows = [];
 async function ndLoad(){
   const body = document.getElementById('nd-body');
   try{
-    const j = await (await fetch(ndAPI+'&action=discharged_admissions')).json();
+    const q = (document.getElementById('nd-search')?.value||'').trim(); // search: every discharged patient since the start
+    const j = await (await fetch(ndAPI+'&action=discharged_admissions'+(q?'&q='+encodeURIComponent(q):''))).json();
+    if(q !== (document.getElementById('nd-search')?.value||'').trim()) return; // typed on meanwhile: a newer load follows
     ndRows = j.success ? (j.data||[]) : [];
   }catch(e){ ndRows = []; }
   body.innerHTML = ndRows.length ? ndRows.map((a,i)=>`<tr class="nd-row" style="border-bottom:1px solid var(--gray-100);">
@@ -495,10 +499,8 @@ async function ndLoad(){
       <td style="padding:8px 12px;"><button type="button" onclick="ndView(${i})" style="padding:4px 10px;font-size:11px;border:1px solid var(--gray-200);border-radius:4px;background:white;cursor:pointer;"><i class="fas fa-eye"></i> View details</button></td>
     </tr>`).join('') : '<tr><td colspan="8" style="padding:30px;text-align:center;color:var(--gray-400);">No discharged patients.</td></tr>';
 }
-function ndFilter(){
-  const t = document.getElementById('nd-search').value.toLowerCase();
-  document.querySelectorAll('.nd-row').forEach(r => { r.style.display = r.textContent.toLowerCase().includes(t)?'':'none'; });
-}
+let _ndT;
+function ndFilter(){ clearTimeout(_ndT); _ndT = setTimeout(ndLoad, 400); } // the server searches all discharged patients
 // CSV that Excel opens (same approach as the discharged-patients export in michel)
 function ndExportExcel(){
   if(!ndRows.length){ alert('Nothing to export.'); return; }

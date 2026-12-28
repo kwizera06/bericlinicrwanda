@@ -3,16 +3,9 @@
 // Included by inventory-management.php inside its GET branch (uses its success()/error() helpers, $pdo, $action).
 // Issue = stock leaving a store for a department request, a requisition, a prescription or a POS sale.
 
-function dr_clinic_store_id(PDO $pdo): int {
+function dr_main_store_id(PDO $pdo): int {   // reports default to the Main Store: it issues to every department store (no Clinic Store)
     static $id = null;
-    if ($id !== null) return $id;
-    $id = 0;
-    try {
-        $v = $pdo->query("SELECT setting_value FROM hospital_settings WHERE setting_key='clinical_store_id' LIMIT 1")->fetchColumn();
-        if ($v && (int)$v > 0) return $id = (int)$v;
-        $v = $pdo->query("SELECT id FROM stores WHERE is_active=1 AND (UPPER(code)='CLINIC' OR name LIKE '%clinic%') ORDER BY (UPPER(code)='CLINIC') DESC, id LIMIT 1")->fetchColumn();
-        if ($v) $id = (int)$v;
-    } catch (Throwable $e) {}
+    if ($id === null) $id = (int)$pdo->query("SELECT id FROM stores WHERE is_active=1 AND type<>'department' ORDER BY (UPPER(code)='MAIN') DESC, id LIMIT 1")->fetchColumn();
     return $id;
 }
 function dr_is_pharmacist(): bool {
@@ -23,13 +16,13 @@ function dr_is_pharmacist(): bool {
 if ($action === "report_filters") {
     success(['departments' => $pdo->query("SELECT id, name FROM departments WHERE is_active=1 ORDER BY name")->fetchAll(),
              'users' => $pdo->query("SELECT id, TRIM(CONCAT(COALESCE(first_name,''),' ',COALESCE(last_name,''))) AS name FROM users WHERE is_active=1 ORDER BY first_name, last_name LIMIT 1000")->fetchAll(),
-             'clinic_store_id' => dr_clinic_store_id($pdo)]);
+             'main_store_id' => dr_main_store_id($pdo)]);
 }
 
 if ($action === "stock_issues" || $action === "drug_performance") {
     $isPh = dr_is_pharmacist();
     $hasRm = (bool)$pdo->query("SHOW TABLES LIKE 'request_management'")->fetchColumn(); // department requests table is optional in this install
-        $storeId = isset($_GET['store_id']) && $_GET['store_id'] !== '' ? (int)$_GET['store_id'] : dr_clinic_store_id($pdo);
+        $storeId = isset($_GET['store_id']) && $_GET['store_id'] !== '' ? (int)$_GET['store_id'] : dr_main_store_id($pdo);
         $from = $_GET['from'] ?? date('Y-m-01');
         $to = $_GET['to'] ?? date('Y-m-d');
         foreach ([$from, $to] as $d) {

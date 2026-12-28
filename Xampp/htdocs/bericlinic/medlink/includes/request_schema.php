@@ -4,7 +4,7 @@
 // calls rm_schema() first, so a fresh database heals itself. DDL commits implicitly: call it before opening a transaction.
 
 /** One role list for the final approval of a department request (handler, page and Approvals inbox). */
-const RM_APPROVER_ROLES = ['admin', 'clinical_director', 'managing_director'];
+const RM_APPROVER_ROLES = ['admin', 'storekeeper', 'storekeper'];   // administrators and storekeepers only, whatever the department
 
 function rm_approver_roles(): array { return RM_APPROVER_ROLES; }
 
@@ -16,18 +16,19 @@ function rm_reminder_days(PDO $pdo): int {
     return ($v !== false && (int)$v > 0) ? (int)$v : 3;
 }
 
-/** The clinic (dispensing) store: setting clinical_store_id, else stores.code='CLINIC', else a store named like "clinic". 0 = none found. */
-function clinic_store_id(PDO $pdo): int {
+/** The Main Store (code MAIN): the one shared store. It buys and receives stock and supplies every department store directly;
+ *  there is no Clinic Store in between. Falls back to the first active non-department store. 0 = none. */
+if (!function_exists('main_store_id')) {
+function main_store_id(PDO $pdo): int {
     static $id = null;
     if ($id !== null) return $id;
     $id = 0;
     try {
-        $v = $pdo->query("SELECT setting_value FROM hospital_settings WHERE setting_key='clinical_store_id' LIMIT 1")->fetchColumn();
-        if ($v && (int)$v > 0) return $id = (int)$v;
-        $v = $pdo->query("SELECT id FROM stores WHERE is_active=1 AND (UPPER(code)='CLINIC' OR name LIKE '%clinic%') ORDER BY (UPPER(code)='CLINIC') DESC, id LIMIT 1")->fetchColumn();
+        $v = $pdo->query("SELECT id FROM stores WHERE is_active=1 AND type<>'department' ORDER BY (UPPER(code)='MAIN') DESC, id LIMIT 1")->fetchColumn();
         if ($v) $id = (int)$v;
-    } catch (Throwable $e) { error_log('clinic_store_id: ' . $e->getMessage()); }
+    } catch (Throwable $e) { error_log('main_store_id: ' . $e->getMessage()); }
     return $id;
+}
 }
 
 /** The department's own stock location (stores.type='department', code DEPT-<id>). Created on first use. 0 = no such department. */
@@ -46,11 +47,47 @@ function dept_store_id(PDO $pdo, int $deptId): int {
 }
 }
 
+/** Nursing department: its store supplies every department that has no store of its own. */
+const NURSING_DEPT_ID = 53;
+
+/** Where a patient's medicines and consumables are taken from: the active store of the department in charge of the patient,
+ *  else the Nursing store. Never creates a store and never uses a switched-off one. 0 = not even a Nursing store. */
+function patient_stock_store_id(PDO $pdo, int $deptId): int {
+    $q = $pdo->prepare("SELECT id FROM stores WHERE code = ? AND type = 'department' AND is_active = 1 LIMIT 1");
+    if ($deptId > 0) {
+        $q->execute(['DEPT-' . $deptId]);
+        if ($id = (int)$q->fetchColumn()) return $id;
+    }
+    $q->execute(['DEPT-' . NURSING_DEPT_ID]);
+    return (int)$q->fetchColumn();
+}
+
+/** Department in charge of a visit: the ward (IPD) while the patient is admitted, else the visit's department, else the doctor's. */
+function visit_charge_dept(PDO $pdo, int $visitId, int $doctorId = 0): int {
+    if ($visitId > 0) {
+        $a = $pdo->prepare("SELECT 1 FROM bed_assignments WHERE visit_id = ? AND status = 'active' LIMIT 1");
+        $a->execute([$visitId]);
+        if ($a->fetchColumn()) return 4;   // Hospitalization (IPD)
+        $v = $pdo->prepare("SELECT department_id, doctor_id FROM visits WHERE id = ?");
+        $v->execute([$visitId]);
+        if ($row = $v->fetch(PDO::FETCH_ASSOC)) {
+            if ((int)$row['department_id'] > 0) return (int)$row['department_id'];
+            $doctorId = $doctorId ?: (int)$row['doctor_id'];
+        }
+    }
+    if ($doctorId > 0) {
+        $u = $pdo->prepare("SELECT department_id FROM users WHERE id = ?");
+        $u->execute([$doctorId]);
+        return (int)$u->fetchColumn();
+    }
+    return 0;
+}
+
 /** The Laboratory department's own store: lab consumables (Collect Sample / Deduct Consumables) are drawn from it. */
 if (!function_exists('lab_store_id')) {
 function lab_store_id(PDO $pdo): int {
     $d = (int)$pdo->query("SELECT id FROM departments WHERE name = 'Laboratory' ORDER BY id LIMIT 1")->fetchColumn();
-    return dept_store_id($pdo, $d ?: 36) ?: clinic_store_id($pdo);
+    return dept_store_id($pdo, $d ?: 36) ?: main_store_id($pdo);
 }
 }
 

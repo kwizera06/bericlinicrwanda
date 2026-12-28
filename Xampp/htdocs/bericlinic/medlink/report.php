@@ -1,5 +1,25 @@
 <?php
 // report.php
+// Personalised Detail tab: the daily cash check's save / sign / Excel run here, before any HTML is sent.
+if (($_GET['sub'] ?? '') === 'personalised' && (isset($_GET['cc_export']) || isset($_POST['cc_action']))) {
+    require_once __DIR__ . '/includes/session_check.php';
+    require_once __DIR__ . '/includes/database.php';
+    require_once __DIR__ . '/includes/dash_ui.php';
+    require_once __DIR__ . '/includes/dash/cash_check.php';
+    cc_page('report.php?module=reports&sub=personalised');
+    cc_handle_request($pdo);
+}
+// Data Extraction tab: the Excel download runs here, before any HTML is sent.
+if (($_GET['sub'] ?? '') === 'data-extraction' && !empty($_GET['de_export'])) {
+    require_once __DIR__ . '/includes/session_check.php';
+    require_once __DIR__ . '/includes/database.php';
+    require_once __DIR__ . '/includes/auth.php';
+    if (!isUserAdmin($pdo) && !canUsePage($pdo, 'report.php?module=reports&sub=data-extraction')) { http_response_code(403); exit('Not allowed'); }
+    require_once __DIR__ . '/includes/data_extraction.php';
+    @set_time_limit(300); @ini_set('memory_limit', '512M');
+    [$deFrom, $deTo] = de_range($_GET);
+    de_export($pdo, $deFrom, $deTo, de_filter(de_rows($pdo, $deFrom, $deTo), $_GET));
+}
 require_once __DIR__ . '/includes/header.php';
 $subModule = isset($_GET['sub']) ? $_GET['sub'] : 'general';
 // HMIS follows its own page grant (Roles > Page Access); the sections inside it are narrowed per role.
@@ -7,7 +27,10 @@ require_once __DIR__ . '/includes/auth.php'; // canUsePage()
 require_once __DIR__ . '/includes/hmis_access.php';
 $canHmis = $isAdmin || canUsePage($pdo, 'report.php?module=reports&sub=hmis');
 $hmisSecs = hmis_user_sections($pdo, (int)($_SESSION['user_id'] ?? 0));
-if (!$isAdmin && $subModule === 'diagnosis') {
+// Data Extraction: admins, and roles given its page in Roles & Access
+$canDataExt = $isAdmin || canUsePage($pdo, 'report.php?module=reports&sub=data-extraction');
+if (!$canDataExt && $subModule === 'data-extraction') $subModule = 'general';
+if (!$isAdmin && ($subModule === 'diagnosis' || $subModule === 'personalised')) {
     $subModule = 'general';
 }
 if (!$canHmis && $subModule === 'hmis') {
@@ -186,7 +209,7 @@ const rptBasePath = window.location.origin + '<?php echo rtrim(dirname($_SERVER[
 </div>
 </div><!-- end rpt-details-section -->
 
-<script src="assets/js/report-general.js?v=13"></script>
+<script src="assets/js/report-general.js?v=<?= @filemtime(__DIR__ . '/assets/js/report-general.js') ?>"></script>
 <?php endif; ?>
 
 <?php if ($subModule == 'financial'): ?>
@@ -1073,7 +1096,7 @@ rxLoad();
 <?php endif; ?>
 
 <?php if ($subModule == 'hmis' && $canHmis): ?>
-<!-- ===== HMIS MONTHLY REPORT (auto-generated) ===== -->
+<!-- ===== HMIS MONTHLY / WEEKLY REPORT (auto-generated) ===== -->
 <style>
 .hmis-wrap{font-family:Arial,sans-serif;font-size:13px;color:#222;}
 .hmis-section{background:#fff;border-radius:8px;box-shadow:var(--shadow);padding:16px 18px;margin-bottom:14px;}
@@ -1127,19 +1150,34 @@ rxLoad();
 <!-- Filter bar -->
 <div class="hmis-noprint" style="background:white;border-radius:var(--radius);padding:14px 18px;box-shadow:var(--shadow);margin-bottom:14px;display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;">
   <div>
-    <label style="font-size:11px;font-weight:600;color:var(--gray-500);display:block;margin-bottom:2px;">Year / Année</label>
-    <?php $hmisDefault = strtotime('first day of last month'); ?>
-    <input id="hmis-year" type="number" value="<?php echo date('Y', $hmisDefault); ?>" min="2020" max="2100" style="padding:7px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;width:90px;">
+    <label for="hmis-ptype" style="font-size:11px;font-weight:600;color:var(--gray-500);display:block;margin-bottom:2px;">Report / Rapport</label>
+    <select id="hmis-ptype" onchange="hmisPeriodType(); hmisGenerate()" style="padding:7px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;background:white;">
+      <option value="month" selected>Monthly / Mensuel</option>
+      <option value="week">Weekly / Hebdomadaire</option>
+    </select>
   </div>
   <div>
+    <label style="font-size:11px;font-weight:600;color:var(--gray-500);display:block;margin-bottom:2px;">Year / Année</label>
+    <?php $hmisDefault = strtotime('first day of last month'); ?>
+    <input id="hmis-year" type="number" oninput="hmisFillWeeks()" onchange="hmisGenerate()" value="<?php echo date('Y', $hmisDefault); ?>" min="2020" max="2100" style="padding:7px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;width:90px;">
+  </div>
+  <div id="hmis-f-month">
     <label style="font-size:11px;font-weight:600;color:var(--gray-500);display:block;margin-bottom:2px;">Month / Mois</label>
-    <select id="hmis-month" style="padding:7px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;background:white;">
+    <select id="hmis-month" onchange="hmisGenerate()" style="padding:7px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;background:white;">
       <?php for($m=1;$m<=12;$m++) echo '<option value="'.$m.'"'.($m==(int)date('n', $hmisDefault)?' selected':'').'>'.date('F',mktime(0,0,0,$m,1)).'</option>'; ?>
     </select>
+  </div>
+  <div id="hmis-f-week" style="display:none;">
+    <label for="hmis-week" style="font-size:11px;font-weight:600;color:var(--gray-500);display:block;margin-bottom:2px;">Week / Semaine (Mon–Sun)</label>
+    <select id="hmis-week" onchange="hmisGenerate()" style="padding:7px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;background:white;"></select>
   </div>
   <button onclick="hmisGenerate()" style="padding:8px 18px;background:var(--primary-color);color:white;border:none;border-radius:6px;font-weight:600;cursor:pointer;font-size:13px;"><i class="fas fa-sync-alt"></i> Generate</button>
   <button onclick="hmisPrint()" style="padding:8px 14px;background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;cursor:pointer;font-size:13px;" title="Print"><i class="fas fa-print"></i> Print</button>
   <span id="hmis-status" style="font-size:12px;color:var(--gray-500);margin-left:4px;"></span>
+</div>
+
+<div id="hmis-empty" class="hmis-noprint" role="status" style="display:none;background:#fffbeb;color:#92400e;border:1px solid #fde68a;border-radius:6px;padding:10px 14px;margin-bottom:14px;font-size:13px;">
+  <span id="hmis-empty-msg"></span> <button type="button" id="hmis-empty-btn" class="hmis-pbtn" style="margin-left:8px;"></button>
 </div>
 
 <!-- Tab Navigation (Ordered by Roman Numerals) -->
@@ -1324,7 +1362,7 @@ rxLoad();
 
 <div class="hmis-section" style="text-align:center;padding:12px;">
   <div style="font-size:17px;font-weight:700;">III. Malaria / Paludisme</div>
-  <div style="font-size:12px;color:#555;margin-top:2px;">Rapport Mensuel Paludisme / Malaria Monthly Report</div>
+  <div style="font-size:12px;color:#555;margin-top:2px;">Rapport <span class="hmis-pw" data-w="Hebdomadaire">Mensuel</span> Paludisme / Malaria <span class="hmis-pw" data-w="Weekly">Monthly</span> Report</div>
   <div class="hmis-period-label" style="font-size:13px;font-weight:600;color:#1e40af;margin-top:4px;"></div>
 </div>
 
@@ -1593,13 +1631,13 @@ rxLoad();
   <div style="display:flex;gap:14px;flex-wrap:wrap;">
     <div style="flex:1;min-width:220px;">
       <table class="hmis-tbl"><tbody>
-        <tr><td class="rl">A) Present at beginning of month</td><td class="val" id="hv-hosp-a">—</td></tr>
-        <tr><td class="rl">B) Admissions during month</td><td class="val" id="hv-hosp-b">—</td></tr>
+        <tr><td class="rl">A) Present at beginning of <span class="hmis-pw" data-w="week">month</span></td><td class="val" id="hv-hosp-a">—</td></tr>
+        <tr><td class="rl">B) Admissions during <span class="hmis-pw" data-w="week">month</span></td><td class="val" id="hv-hosp-b">—</td></tr>
         <tr><td class="rl" style="padding-left:14px;">C1. Cured / Guéris</td><td class="val" id="hv-hosp-c1">—</td></tr>
         <tr><td class="rl" style="padding-left:14px;">C2. Deaths / Décès</td><td class="val" id="hv-hosp-c2">—</td></tr>
         <tr><td class="rl" style="padding-left:14px;">C3. Unauthorized discharge</td><td class="val" id="hv-hosp-c3">—</td></tr>
         <tr><td class="rl" style="padding-left:14px;">C4. Referred to district hospital</td><td class="val" id="hv-hosp-c4">—</td></tr>
-        <tr><td class="rl">D) Present at end of month</td><td class="val" id="hv-hosp-d">—</td></tr>
+        <tr><td class="rl">D) Present at end of <span class="hmis-pw" data-w="week">month</span></td><td class="val" id="hv-hosp-d">—</td></tr>
       </tbody></table>
     </div>
     <div style="flex:1;min-width:220px;">
@@ -1726,7 +1764,7 @@ rxLoad();
         <td class="val" id="hv-wl-o1m-major">—</td><td class="val" id="hv-wl-o1m-minor">—</td><td class="val" id="hv-wl-o1m-tot">—</td>
       </tr>
       <tr>
-        <td class="rl">Patients who underwent surgery after waiting &gt; 3 months (this month)</td>
+        <td class="rl">Patients who underwent surgery after waiting &gt; 3 months (this <span class="hmis-pw" data-w="week">month</span>)</td>
         <td colspan="2" class="val0" style="text-align:center;">—</td><td class="val" id="hv-wl-o3m-done">—</td>
       </tr>
     </tbody>
@@ -2039,12 +2077,12 @@ rxLoad();
         <th>PPFP uptake (Before discharge) / PF en postpartum avant la sortie de maternité</th>
         <th>New Users of FP methods / Nouveaux (elles) Utilisateurs(trices) de la méthode de PF</th>
         <th>Stopped FP Method / Arrêt de la méthode PF</th>
-        <th>Active users at end of month / Utilisateur/trice à la fin du mois</th></tr>
+        <th>Active users at end of <span class="hmis-pw" data-w="week">month</span> / Utilisateur/trice à la fin <span class="hmis-pw" data-w="de la semaine">du mois</span></th></tr>
     </thead>
     <tbody id="hmis-fp-tbody"><tr><td colspan="7" class="hmis-loading"><i class="fas fa-spinner fa-spin"></i></td></tr></tbody>
   </table>
   </div>
-  <div style="font-size:12px;margin-top:6px;color:#6b7280;">Family-planning drugs dispensed this month on a visit with no family-planning record (not counted above):
+  <div style="font-size:12px;margin-top:6px;color:#6b7280;">Family-planning drugs dispensed this <span class="hmis-pw" data-w="week">month</span> on a visit with no family-planning record (not counted above):
     <b><span class="val" id="hv-fp-unrecorded" style="display:inline;">0</span></b></div>
 </div>
 
@@ -2242,11 +2280,63 @@ function setHtml(id, val) {
   if (el) el.innerHTML = val;
 }
 
+// ── Period: monthly, or weekly by ISO week (Monday to Sunday) ─────────
+let hmisWeekly = false; // type of the report now on screen, not of the selector
+let hmisSeq = 0;
+function hmisWeekMonday(year, week){ // week 1 is the week that contains 4 January
+  const d = new Date(Date.UTC(year, 0, 4));
+  d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7) + (week - 1) * 7);
+  return d;
+}
+function hmisWeekOf(date){ // local calendar date => ISO year and week
+  const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+  d.setUTCDate(d.getUTCDate() + 3 - ((d.getUTCDay() + 6) % 7)); // the Thursday decides the year
+  const year = d.getUTCFullYear();
+  return {year, week: Math.round((d - hmisWeekMonday(year, 1)) / 604800000 + 0.5)};
+}
+function hmisWeekText(year, week){
+  const a = hmisWeekMonday(year, week), b = new Date(a.getTime() + 6 * 86400000);
+  const f = d => d.toLocaleDateString('en-GB', {day:'2-digit', month:'short', year:'numeric', timeZone:'UTC'});
+  return 'Week ' + week + ' (' + f(a) + ' – ' + f(b) + ')';
+}
+function hmisFillWeeks(pick){
+  const year = parseInt(document.getElementById('hmis-year').value), sel = document.getElementById('hmis-week');
+  if (!(year >= 2000 && year <= 2100)) return;
+  const last = hmisWeekOf(new Date(year, 11, 28)).week; // 28 December is always in the last week
+  const keep = Math.min(pick || parseInt(sel.value) || 1, last);
+  sel.innerHTML = '';
+  for (let w = 1; w <= last; w++) sel.add(new Option(hmisWeekText(year, w), w, false, w === keep));
+}
+function hmisPeriodType(){
+  const weekly = document.getElementById('hmis-ptype').value === 'week';
+  document.getElementById('hmis-f-month').style.display = weekly ? 'none' : '';
+  document.getElementById('hmis-f-week').style.display  = weekly ? '' : 'none';
+  if (weekly && !document.getElementById('hmis-week').options.length) { // first time: the last complete week
+    const t = new Date(); t.setDate(t.getDate() - 7);
+    const w = hmisWeekOf(t);
+    document.getElementById('hmis-year').value = w.year;
+    hmisFillWeeks(w.week);
+  }
+}
+// Explanations are written for the month; on a weekly report "the month" reads "the week" ("3 months", "1 month" stay).
+function hmisWord(s){
+  return !hmisWeekly ? s : String(s).replace(/the 1st of the month/g, 'the Monday of the week').replace(/\b(the|this|selected) month\b/gi, '$1 week');
+}
+function hmisApplyWords(){
+  document.querySelectorAll('.hmis-pw').forEach(el => {
+    if (el.dataset.m === undefined) el.dataset.m = el.textContent;
+    el.textContent = hmisWeekly ? el.dataset.w : el.dataset.m;
+  });
+}
+
 async function hmisGenerate(){
   const yearEl  = document.getElementById('hmis-year');
   const monthEl = document.getElementById('hmis-month');
   const year    = yearEl ? yearEl.value : new Date().getFullYear();
   const month   = monthEl ? monthEl.value : (new Date().getMonth() + 1);
+  const weekly  = document.getElementById('hmis-ptype').value === 'week';
+  const week    = document.getElementById('hmis-week').value;
+  const seq     = ++hmisSeq;
   const st      = document.getElementById('hmis-status');
   if (st) st.textContent = 'Loading…';
   hqClose();
@@ -2264,15 +2354,35 @@ async function hmisGenerate(){
   });
 
   try {
-    const res = await fetch(HMIS_API+'&year='+year+'&month='+month);
+    const res = await fetch(HMIS_API+'&year='+year+(weekly ? '&week='+week : '&month='+month));
     const j   = await res.json();
+    if (seq !== hmisSeq) return; // a newer period was asked for meanwhile
     if(!j.success){ if(st) st.textContent='Error: '+j.message; return; }
     const d = j.data;
     hmisRules = d._rules || {};
     if(st) st.textContent = 'Generated at '+new Date().toLocaleTimeString();
 
+    // An empty period looks like a broken report: say so, and offer the last period that has visits
+    const emp = document.getElementById('hmis-empty'), lastV = d._period?.last_visit;
+    emp.style.display = d._period && d._period.visits === 0 ? 'block' : 'none';
+    const lastIn = lastV && lastV >= d._period.from && lastV <= d._period.to;
+    document.getElementById('hmis-empty-msg').textContent = 'No visits are recorded from ' + d._period?.from + ' to ' + d._period?.to + ', so the visit numbers below are 0.' + (lastV ? ' The last recorded visit is dated ' + lastV + '.' : '');
+    const eb = document.getElementById('hmis-empty-btn');
+    eb.style.display = lastV && !lastIn ? '' : 'none';
+    eb.textContent = weekly ? 'Open that week' : 'Open that month';
+    eb.onclick = () => {
+      const [y, m, dd] = lastV.split('-').map(Number);
+      document.getElementById('hmis-ptype').value = weekly ? 'week' : 'month';
+      hmisPeriodType();
+      if (weekly) { const w = hmisWeekOf(new Date(y, m - 1, dd)); document.getElementById('hmis-year').value = w.year; hmisFillWeeks(w.week); }
+      else { document.getElementById('hmis-year').value = y; document.getElementById('hmis-month').value = m; }
+      hmisGenerate();
+    };
+
     // Period labels on all tabs
-    const periodText = MONTHS[parseInt(month)] + ' ' + year;
+    hmisWeekly = weekly;
+    hmisApplyWords();
+    const periodText = weekly ? hmisWeekText(+year, +week) : MONTHS[parseInt(month)] + ' ' + year;
     document.querySelectorAll('.hmis-period-label').forEach(el => {
       el.textContent = periodText;
     });
@@ -2972,7 +3082,7 @@ async function hmisGenerate(){
       'Hospitalization cases',
       'Total amount of Co-Payment (RWF)',
       'Total amount of bills submitted (RWF)',
-      'Total amount of bills paid at end of month (RWF)',
+      hmisWeekly ? 'Total amount of bills paid during the week (RWF)' : 'Total amount of bills paid at end of month (RWF)',
       'Social cases (number of cases)',
       'Amount billed for Social Cases (RWF)',
     ];
@@ -3031,6 +3141,24 @@ HMIS_ALL_TABS.filter(t => !HMIS_ALLOWED.includes(t)).forEach(t => {
 if (ALL_HMIS_TABS.length) hmisInnerTab(ALL_HMIS_TABS[0]);
 else document.getElementById('hmis-status').textContent = 'No HMIS section is enabled for your role.';
 
+// Sections with a table wider than A4 portrait print in landscape; one still too wide is scaled to fit, so no column is cut off.
+function hmisFitPages(doc){
+  const PORTRAIT = 710, LANDSCAPE = 1040; // printable CSS px of A4 with 10 mm margins
+  doc.querySelectorAll('.hmis-print-section').forEach(sec => {
+    const over = () => Math.max(0, ...[...sec.querySelectorAll('table')].map(t => t.getBoundingClientRect().right - t.closest('.hmis-section').getBoundingClientRect().right + 12));
+    sec.style.width = PORTRAIT + 'px';
+    if (over() > 1) {
+      sec.classList.add('wide');
+      sec.style.width = LANDSCAPE + 'px';
+      sec.querySelectorAll('table').forEach(t => {
+        const room = t.parentElement.clientWidth, w = t.getBoundingClientRect().width;
+        if (w > room + 1) t.style.zoom = Math.floor(room / w * 100) / 100;
+      });
+    }
+    sec.style.width = '';
+  });
+}
+
 function hmisPrint(){
   hqClose();
   // Print every HMIS section, not only the inner tab that happens to be open.
@@ -3042,19 +3170,25 @@ function hmisPrint(){
   }).filter(Boolean);
   const win = window.open('', '', 'width=1100,height=800');
   if (!win) { alert('Allow pop-ups to print the report.'); return; }
+  // Only the report's own styles: the page layout (body is a flex row) would stretch the letterhead and push the tables off the paper.
   const styles = Array.from(document.styleSheets).map(s => {
-    try { return Array.from(s.cssRules).map(r => r.cssText).join('\n'); } catch (e) { return ''; }
+    try { return Array.from(s.cssRules).filter(r => /^(:root|\.hmis|\.px)/.test(r.selectorText || '')).map(r => r.cssText).join('\n'); } catch (e) { return ''; }
   }).join('\n');
   win.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8">
-    <title>HMIS Monthly Report</title>
-    <style>${styles} body{padding:14px;font-family:Arial,sans-serif;font-size:11px;}
-    .hmis-noprint{display:none!important;}.hmis-section{break-inside:avoid;}
+    <title>HMIS ${hmisWeekly ? 'Weekly' : 'Monthly'} Report</title>
+    <style>${styles} body{margin:0;padding:0;font-family:Arial,sans-serif;font-size:11px;}
+    .hmis-noprint,.hmis-q,.fas{display:none!important;}
+    *{-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+    .hmis-section{box-shadow:none;border:1px solid #ccc;padding:10px 12px;}.hmis-tbl tr{break-inside:avoid;}.hmis-section-title,.hmis-sub-title{break-after:avoid;}
+    @page{margin:10mm;}@page hmiswide{size:A4 landscape;margin:10mm;}
+    .hmis-print-section.wide{page:hmiswide;}.hmis-print-section div{overflow:visible!important;}
     .hmis-print-section{break-after:page;}
     .hmis-print-section:last-child{break-after:auto;}</style>
   </head><body>${letterhead()}${sections.join('')}</body></html>`);
   win.document.close();
+  hmisFitPages(win.document);
   win.focus();
-  setTimeout(() => win.print(), 800);
+  printWhenReady(win);
 }
 
 // ── Tab switching (Ordered by Roman numerals) ─────────────────────────
@@ -3238,7 +3372,7 @@ const HQ_SRC = [
   [/^hmis-fp-tbody$/, c=>(window.hmisFpTracked||[])[c.i] ? {src:HQ_FP_A[c.col], note:HQ_FP_NOTE} : {src:'Not tracked: no drug for this method is dispensed in pharmacy (or none is tagged for it yet). An admin can tag drugs with the button at the top of this tab.'}],
   [/^hmis-fp-age-tbody$/, c=>({src:HQ_FP_B[c.i], note:HQ_AGE})],
   [/^hv-fp-unrecorded$/, ()=>({src:'Family-planning drugs dispensed this month on a visit that has no family-planning record, so the doctor did not tick the visit type. They are not counted in the table.', note:'Open the visit and complete it in the Family Planning department to include them.'})],
-  [/^hmis-ins-tbody$/, c=>HQ_INS[c.r]||HQ_ZERO],
+  [/^hmis-ins-tbody$/, c=>hmisWeekly && c.r === 4 ? {src:'Insurer settlements <b>posted during the week</b> (Insurance → Receivables), whichever month they were billed for, net of write-offs. Non-insured column: amount patients paid on invoices of the week.', note:HQ_INS_COL} : HQ_INS[c.r]||HQ_ZERO],
 ];
 
 function hqEsc(s){ return String(s).replace(/[&<>"]/g, ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[ch])); }
@@ -3376,9 +3510,9 @@ function hqOpen(btn){
   hqPop.innerHTML =
     `<div class="hq-h">${hqEsc(c.label || 'Value')}: ${hqEsc(td.textContent.trim())}</div>`+
     `<div class="hq-c">${heads.map(h=>hqEsc(h.textContent.trim())).join(' › ')}${period ? ' · '+hqEsc(period) : ''}</div>`+
-    `<div>${info.src}</div>`+
+    `<div>${hmisWord(info.src)}</div>`+
     (kws.length ? `<div class="hq-k">Matches any of: ${kws.map(k=>'<code>'+hqEsc(k.charAt(0)==='!' ? 'NOT '+k.slice(1) : k)+'</code>').join('')}</div>` : '')+
-    notes.map(n=>`<div class="hq-n"><i class="fas fa-triangle-exclamation"></i> ${n}</div>`).join('')+
+    notes.map(n=>`<div class="hq-n"><i class="fas fa-triangle-exclamation"></i> ${hmisWord(n)}</div>`).join('')+
     hqMoreHtml(td);
   document.body.appendChild(hqPop);
 
@@ -3745,7 +3879,7 @@ function rvVisitHtml(v){
     <div style="font-size:12px;color:var(--gray-600);margin-top:2px;">${rvE(String(v.visit_time||'').slice(0,5))} · ${rvE(String(v.visit_type).replace('_',' '))} · ${v.payment_type==='insurance'?rvE(v.insurance||'Insurance'):'Private'} · ${rvE(String(v.status).replace('_',' '))}${v.doctor?' · Dr '+rvE(v.doctor):''}${v.chief_complaint?' · Complaint: '+rvE(v.chief_complaint):''}</div></div>`;
   h+=(v.consultations||[]).map(c=>{
     const vit=[c.bp_systolic?`BP ${c.bp_systolic}/${c.bp_diastolic}`:'',c.pulse?`Pulse ${c.pulse}`:'',c.temperature?`Temp ${c.temperature}`:'',c.oxygen_sat?`SpO₂ ${c.oxygen_sat}%`:'',c.respiratory_rate?`RR ${c.respiratory_rate}`:'',c.weight?`Wt ${c.weight}kg`:'',c.height?`Ht ${c.height}cm`:''].filter(Boolean).join(' · ');
-    const f=[['Chief complaint',c.chief_complaint],['History',c.history],['Examination',c.examination],['Vitals at consultation',vit],['Differential diagnosis',c.differential_diagnosis],['Diagnosis',(c.diagnosis||'')+(c.icd_code?' ['+c.icd_code+']':'')],['Treatment plan',c.treatment_plan],['Prescription note',c.prescription],['Notes',c.notes],['Outcome',c.outcome],['Referred to',c.referred_to],['Admit ward',c.admit_ward],['Follow-up',c.follow_up_date]].filter(x=>x[1]&&String(x[1]).trim());
+    const f=[['Chief complaint',c.chief_complaint],['History',c.history],['Examination',c.examination],['Echographic',c.echographic],['Vitals at consultation',vit],['Differential diagnosis',c.differential_diagnosis],['Diagnosis',(c.diagnosis||'')+(c.icd_code?' ['+c.icd_code+']':'')],['Treatment plan',c.treatment_plan],['Prescription note',c.prescription],['Notes',c.notes],['Outcome',c.outcome],['Referred to',c.referred_to],['Admit ward',c.admit_ward],['Follow-up',c.follow_up_date]].filter(x=>x[1]&&String(x[1]).trim());
     return `<div class="rv-sec"><h4>Consultation — ${rvE(c.doctor_name||'')} <span style="font-weight:500;color:var(--gray-500);">${rvE(String(c.status||'').replace('_',' '))} · ${rvT(c.created_at)}</span></h4><table><tbody>${f.map(x=>`<tr><td style="width:170px;color:var(--gray-500);">${x[0]}</td><td style="white-space:pre-wrap;">${rvE(x[1])}</td></tr>`).join('')||'<tr><td>No details recorded.</td></tr>'}</tbody></table></div>`;}).join('');
   h+=rvTable('Vital signs',v.vitals,[['Time',r=>rvT(r.recorded_at)],['Measure',r=>rvV(r.name)],['Value',r=>rvV(r.value)+' '+rvE(r.unit||'')]]);
   const lab=(v.orders||[]).filter(o=>o.order_type==='lab'), rad=(v.orders||[]).filter(o=>o.order_type!=='lab');
@@ -3879,6 +4013,27 @@ rvLoad();
 </div>
 <script>var PERF={kind:'repeat'};</script>
 <script src="assets/js/report-performance.js?v=<?php echo @filemtime(__DIR__ . '/assets/js/report-performance.js'); ?>"></script>
+<?php endif; ?>
+
+<?php if ($subModule == 'personalised' && $isAdmin): ?>
+<!-- ===== PERSONALISED DETAIL (admin): daily cash check + turnover by department and doctor ===== -->
+<?php
+require_once __DIR__ . '/includes/dash_ui.php';
+require_once __DIR__ . '/includes/dash/cash_check.php';
+require_once __DIR__ . '/includes/dash/turnover_view.php';
+cc_page('report.php?module=reports&sub=personalised');
+echo cc_render($pdo);
+$tvOk = fn($d) => is_string($d) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $d) && strtotime($d);
+$tvFrom = $tvOk($_GET['tv_from'] ?? null) ? $_GET['tv_from'] : date('Y-m-d');
+$tvTo = $tvOk($_GET['tv_to'] ?? null) ? $_GET['tv_to'] : $tvFrom;
+if ($tvTo < $tvFrom) [$tvFrom, $tvTo] = [$tvTo, $tvFrom];
+echo tv_render($pdo, $tvFrom, $tvTo, true);
+?>
+<?php endif; ?>
+
+<?php if ($subModule == 'data-extraction' && $canDataExt): ?>
+<!-- ===== DATA EXTRACTION: one row per invoice line, like the old system's monthly export ===== -->
+<?php require_once __DIR__ . '/includes/data_extraction.php'; @set_time_limit(300); echo de_render($pdo); ?>
 <?php endif; ?>
 
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

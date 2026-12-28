@@ -8,6 +8,17 @@ if (!isset($pdo)) {
 }
 global $pdo;
 require_once __DIR__ . '/../../includes/billing-calc.php';
+require_once __DIR__ . '/../../includes/request_schema.php'; // main_store_id(), patient_stock_store_id(), visit_charge_dept()
+require_once __DIR__ . '/../../includes/finance_posting.php'; // fin_store_acct()
+
+/** Prescriptions are given from the store of the department in charge of the patient (Nursing store when it has none). */
+if (!function_exists('rx_store')) {
+function rx_store(PDO $pdo, array $rx): array {
+    $sid = patient_stock_store_id($pdo, visit_charge_dept($pdo, (int)($rx['visit_id'] ?? 0), (int)($rx['doctor_id'] ?? 0)));
+    $n = $pdo->prepare("SELECT name FROM stores WHERE id = ?"); $n->execute([$sid]);
+    return [$sid, (string)($n->fetchColumn() ?: 'department store')];
+}
+}
 $sessionUserId = isset($_SESSION['user_id']) ? (int)$_SESSION['user_id'] : (isset($_SESSION['uid']) ? (int)$_SESSION['uid'] : (isset($_SESSION['logged_user_id']) ? (int)$_SESSION['logged_user_id'] : null));
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
@@ -18,7 +29,7 @@ $id = isset($_GET['id']) ? (int)$_GET['id'] : 0;
 $input = json_decode(file_get_contents('php://input'), true) ?? [];
 // The logged-in user is who did it; the browser-sent id is only a fallback for sessionless callers
 $userId = $sessionUserId ?: (!empty($input['user_id']) ? (int)$input['user_id'] : (!empty($input['created_by']) ? (int)$input['created_by'] : null));
-$pharmacyStoreId = 1005; // Clinic Store - the store the pharmacy dispenses and sells from (also its COA account id)
+$pharmacyStoreId = main_store_id($pdo); // the Main Store: there is no Clinic Store. Prescriptions are given from the department store (rx_store())
 
 if (!function_exists('success')) {
     function success($data = null, $msg = 'Success', $status = 200) {
@@ -47,8 +58,12 @@ if ($entity === 'items') {
         $where = ['is_active = 1']; $params = [];
         if ($isMed !== null) { $where[] = 'is_medication = ?'; $params[] = $isMed; }
         if ($search) { $where[] = '(name LIKE ? OR generic_name LIKE ? OR item_code LIKE ?)'; $s = "%$search%"; $params[] = $s; $params[] = $s; $params[] = $s; }
+        if (($_GET['priced'] ?? '') === '1') {   // doctors' / nurses' lists: nothing without a price
+            require_once __DIR__ . '/../../includes/tariff.php';
+            $where[] = itemPricedSql('items');
+        }
         $ws = 'WHERE ' . implode(' AND ', $where);
-        
+
         $st = $pdo->prepare("SELECT id, item_code, name, generic_name, is_medication, is_controlled, selling_price, unit_price FROM items $ws ORDER BY name ASC LIMIT $limit");
         $st->execute($params);
         success($st->fetchAll());
@@ -121,7 +136,7 @@ if ($entity === 'stock-request') {
         $reqNo = 'SRQ-'.date('Ymd').'-'.strtoupper(substr(uniqid(), -5));
         $notes = trim($input['notes'] ?? '');
         $priority = $input['priority'] ?? 'routine';
-        $userId = (int)($input['user_id'] ?? 0);
+        $userId = (int)$sessionUserId;
         
         $st = $pdo->prepare("INSERT INTO pharmacy_stock_requests (request_number, requested_by, request_date, priority, notes, status) VALUES (?, ?, CURDATE(), ?, ?, 'pending')");
         $st->execute([$reqNo, $userId, $priority, $notes]);
@@ -146,7 +161,7 @@ if ($entity === 'stock-request') {
     if ($method === 'PUT') {
         if (!$id) error('Request ID required');
         $status = $input['status'] ?? '';
-        $userId = (int)($input['user_id'] ?? 0);
+        $userId = (int)$sessionUserId;
         if (!in_array($status, ['approved', 'cancelled', 'fulfilled'])) error('Invalid status');
         
         if ($status === 'approved') {
@@ -220,7 +235,7 @@ if ($entity === 'stock-receive') {
     if ($method === 'POST') {
         $receiptNo = 'GRN-'.date('Ymd').'-'.strtoupper(substr(uniqid(), -5));
         $transferId = (int)($input['transfer_id'] ?? 0);
-        $receivedBy = (int)($input['user_id'] ?? 0);
+        $receivedBy = (int)$sessionUserId;
         $source = trim($input['source'] ?? 'central_store');
         $deliveryNote = trim($input['delivery_note'] ?? '');
         $notes = trim($input['notes'] ?? '');
@@ -371,15 +386,17 @@ if ($entity === 'prescriptions') {
             $r = $st->fetch();
             if (!$r) error('Prescription not found', 404);
             
+            // clinic_stock = what the giving store (department in charge, or Nursing) holds
+            [$rxStoreId, $r['stock_store_name']] = rx_store($pdo, $r);
             $items = $pdo->prepare("
                 SELECT pi.*, i.name, i.item_code, i.generic_name, i.selling_price, i.unit_price,
-                       COALESCE((SELECT SUM(quantity) FROM stock_batches WHERE item_id = pi.item_id AND store_id = 1005 AND is_active = 1 AND quantity > 0), 0) AS clinic_stock
+                       COALESCE((SELECT SUM(quantity) FROM stock_batches WHERE item_id = pi.item_id AND store_id = ? AND is_active = 1 AND quantity > 0), 0) AS clinic_stock
                 FROM pharmacy_prescription_items pi
                 LEFT JOIN items i ON i.id = pi.item_id
                 WHERE pi.prescription_id = ?
                 ORDER BY pi.id ASC
             ");
-            $items->execute([$id]);
+            $items->execute([$rxStoreId, $id]);
             $r['items'] = $items->fetchAll();
             success($r);
         }
@@ -411,6 +428,8 @@ if ($entity === 'prescriptions') {
         if ($visitIdFilter > 0) { 
             $where[] = "p.visit_id = ?"; 
             $params[] = $visitIdFilter; 
+        } else {
+            $where[] = "(p.visit_id IS NULL OR v.id IS NULL OR v.status <> 'cancelled')"; // visit cancelled at reception: off the pharmacy lists
         }
         if ($dateFrom) {
             $where[] = "(CASE WHEN p.prescription_date IS NOT NULL AND p.prescription_date > '1970-01-01' THEN p.prescription_date ELSE DATE(p.created_at) END) >= ?";
@@ -577,9 +596,11 @@ if ($entity === 'prescriptions') {
         if (!$rx) error('Prescription not found', 404);
         if ($rx['status'] !== 'active' && $rx['status'] !== 'dispensed_partial') error('Prescription is not active');
         
-        $clinicStoreId = $pharmacyStoreId;
-        
-        // Strictly validate available quantity in Clinic Store before processing
+        // Given from the store of the department in charge of the patient; Nursing store when that department has none
+        [$rxStoreId, $rxStoreName] = rx_store($pdo, $rx);
+        if (!$rxStoreId) error('No department store and no Nursing store is set up to give this prescription from', 422);
+
+        // Strictly validate available quantity in that store before processing
         $itemsToDispense = [];
         foreach ($dispenseItems as $di) {
             $itemId = (int)($di['item_id'] ?? 0);
@@ -601,14 +622,14 @@ if ($entity === 'prescriptions') {
 
             if ($drugItemId) {
                 $stkStmt = $pdo->prepare("SELECT COALESCE(SUM(quantity), 0) FROM stock_batches WHERE store_id = ? AND item_id = ? AND is_active = 1 AND quantity > 0");
-                $stkStmt->execute([$clinicStoreId, $drugItemId]);
+                $stkStmt->execute([$rxStoreId, $drugItemId]);
                 $availStock = (float)$stkStmt->fetchColumn();
 
                 if ($availStock <= 0) {
-                    error("Warning: Cannot dispense '{$drugName}'. Item is completely out of stock in Clinic Store (0 available).", 422);
+                    error("Warning: Cannot dispense '{$drugName}'. Item is completely out of stock in {$rxStoreName} (0 available).", 422);
                 }
                 if ($qtyDispensed > $availStock) {
-                    error("Warning: Cannot dispense '{$drugName}'. Dispensing quantity ({$qtyDispensed}) exceeds available Clinic Store stock ({$availStock} available).", 422);
+                    error("Warning: Cannot dispense '{$drugName}'. Dispensing quantity ({$qtyDispensed}) exceeds available stock in {$rxStoreName} ({$availStock} available).", 422);
                 }
             }
 
@@ -651,11 +672,11 @@ if ($entity === 'prescriptions') {
                     'total_cost' => $lineCost
                 ];
                 
-                // Stock movement: deduct from clinic store (FIFO - oldest batch first)
+                // Stock movement: deduct from the giving department store (FIFO - oldest batch first)
                 if ($drugItemId) {
                     $remaining = $qtyDispensed;
                     $batchStmt = $pdo->prepare("SELECT id, quantity, unit_cost FROM stock_batches WHERE store_id = ? AND item_id = ? AND is_active = 1 AND quantity > 0 ORDER BY (expiry_date IS NULL), expiry_date ASC, id ASC");
-                    $batchStmt->execute([$clinicStoreId, $drugItemId]);
+                    $batchStmt->execute([$rxStoreId, $drugItemId]);
                     $batches = $batchStmt->fetchAll();
                     
                     foreach ($batches as $batch) {
@@ -665,13 +686,13 @@ if ($entity === 'prescriptions') {
                         
                         // Record stock movement per batch
                         $pdo->prepare("INSERT INTO stock_movements (item_id, batch_id, from_store_id, movement_type, reference_type, reference_id, quantity, unit_cost, notes, created_by, created_at) VALUES (?, ?, ?, 'dispensing', 'prescription', ?, ?, ?, ?, ?, NOW())")
-                            ->execute([$drugItemId, $batch['id'], $clinicStoreId, $prescriptionId, $deduct, $batch['unit_cost'], 'Dispensed - Rx#'.$prescriptionId, $userId]);
+                            ->execute([$drugItemId, $batch['id'], $rxStoreId, $prescriptionId, $deduct, $batch['unit_cost'], 'Dispensed - Rx#'.$prescriptionId, $userId]);
                         
                         $remaining -= $deduct;
                     }
 
                     if ($remaining > 0) {
-                        throw new Exception("Insufficient stock in Clinic Store to dispense requested quantity of '{$piData['name']}'.");
+                        throw new Exception("Insufficient stock in {$rxStoreName} to dispense requested quantity of '{$piData['name']}'.");
                     }
                 }
             }
@@ -684,7 +705,7 @@ if ($entity === 'prescriptions') {
             $newStatus = $pendingCount === 0 ? 'dispensed_full' : 'dispensed_partial';
             $pdo->prepare("UPDATE pharmacy_prescriptions SET status = ? WHERE id = ?")->execute([$newStatus, $prescriptionId]);
             
-            // Journal Entry: Debit Cost of Goods Sold (49), Credit Clinic Store (1005)
+            // Journal Entry: Debit Cost of Goods Sold (49), Credit the inventory account the stock sits in (department stores: the Main Store account)
             if ($totalCost > 0) {
                 // Generate journal reference
                 $lastRef = $pdo->query("SELECT reference FROM journal_entries ORDER BY id DESC LIMIT 1")->fetchColumn();
@@ -693,7 +714,7 @@ if ($entity === 'prescriptions') {
                 $journalRef = 'JE-' . date('Ymd') . '-' . str_pad($refSeq, 4, '0', STR_PAD_LEFT);
                 
                 $cogsAccountId = 49; // Cost of Goods Sold (1046 was a patient receivable account)
-                $clinicAccountId = 1005; // Clinic Store
+                $stockAccountId = fin_store_acct($pdo, $rxStoreId);
                 
                 $itemsDesc = implode(', ', array_map(function($d){ return $d['name'].' x'.$d['qty']; }, array_slice($dispensedItems, 0, 3)));
                 if (count($dispensedItems) > 3) $itemsDesc .= '...';
@@ -706,9 +727,9 @@ if ($entity === 'prescriptions') {
                 $pdo->prepare("INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, line_description) VALUES (?, ?, ?, 0, ?)")
                     ->execute([$jeId, $cogsAccountId, $totalCost, 'COGS - Pharmacy dispensing Rx#'.$prescriptionId]);
                 
-                // Credit: Clinic Store (1005)
+                // Credit: inventory (Main Store account)
                 $pdo->prepare("INSERT INTO journal_entry_lines (journal_entry_id, account_id, debit, credit, line_description) VALUES (?, ?, 0, ?, ?)")
-                    ->execute([$jeId, $clinicAccountId, $totalCost, 'Stock out - Clinic Store Rx#'.$prescriptionId]);
+                    ->execute([$jeId, $stockAccountId, $totalCost, 'Stock out - ' . $rxStoreName . ' Rx#'.$prescriptionId]);
             }
             
             $pdo->commit();
@@ -730,6 +751,8 @@ if ($entity === 'prescriptions') {
 // 6. POINT OF SALE (Pharmacy POS)
 // ====================================================
 if ($entity === 'pos') {
+    // The clinic does not sell medicine over the counter and does not keep a sales store: new sales are refused (old ones stay readable).
+    if ($method === 'POST') error('Walk-in medicine sales are not used in this clinic. Medicine is given to patients through prescriptions.', 410);
     // GET - list sales or search
     if ($method === 'GET') {
         if ($id > 0) {
@@ -785,7 +808,7 @@ if ($entity === 'pos') {
         try {
             $pdo->beginTransaction();
             $itemQ = $pdo->prepare("SELECT id, name, selling_price FROM items WHERE id = ? AND is_active = 1");
-            $batchQ = $pdo->prepare("SELECT id, quantity, unit_cost FROM stock_batches WHERE item_id = ? AND store_id = ? AND is_active = 1 AND quantity > 0 AND (expiry_date IS NULL OR expiry_date >= CURDATE()) ORDER BY (expiry_date IS NULL), expiry_date ASC, received_date ASC, id ASC FOR UPDATE");
+            $batchQ = $pdo->prepare("SELECT id, quantity, unit_cost FROM stock_batches WHERE item_id = ? AND store_id = ? AND is_active = 1 AND quantity > 0 ORDER BY (expiry_date IS NULL), expiry_date ASC, received_date ASC, id ASC FOR UPDATE");
 
             $subtotal = 0;
             $totalCost = 0;

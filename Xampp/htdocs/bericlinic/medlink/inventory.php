@@ -8,7 +8,7 @@ $action = isset($_GET['action']) ? $_GET['action'] : 'list';
 
 // Page title mapping
 $subModuleTitles = [
-    'central-store' => 'Central Store',
+    'central-store' => 'Main Store',
     'items' => 'Items Master',
     'categories' => 'Item Categories',
     'opening' => 'Opening Stock',
@@ -914,21 +914,23 @@ function csRender() {
         tbody.innerHTML = rows.map(sb => {
             const isLow = sb.quantity <= sb.reorder_level && sb.reorder_level > 0;
             const isExpired = sb.expiry_date && sb.expiry_date < new Date().toISOString().split('T')[0];
+            const isEmpty = !(parseFloat(sb.quantity) > 0);
+            const td = 'padding:7px 5px;border-bottom:1px solid var(--gray-100);overflow-wrap:anywhere;vertical-align:middle;';
+            const qty = parseFloat(sb.quantity) || 0;
             return '<tr>' +
-                '<td style="padding:8px;border-bottom:1px solid var(--gray-100);font-family:monospace;font-size:12px;color:var(--primary-color);">' + escHtml(sb.item_code) + '</td>' +
-                '<td style="padding:8px;border-bottom:1px solid var(--gray-100);font-weight:500;">' + escHtml(sb.item_name) + '</td>' +
-                '<td style="padding:8px;border-bottom:1px solid var(--gray-100);font-size:12px;">' + escHtml(sb.store_name) + '</td>' +
-                '<td style="padding:8px;border-bottom:1px solid var(--gray-100);font-size:12px;">' + escHtml(sb.batch_number) + '</td>' +
-                '<td style="padding:8px;border-bottom:1px solid var(--gray-100);text-align:center;font-weight:600;">' + sb.quantity + '</td>' +
-                '<td style="padding:8px;border-bottom:1px solid var(--gray-100);text-align:right;">' + (sb.unit_cost ? Number(sb.unit_cost).toLocaleString() : '0') + '</td>' +
-                '<td style="padding:8px;border-bottom:1px solid var(--gray-100);text-align:right;font-weight:600;">' + (sb.selling_price ? Number(sb.selling_price).toLocaleString() : '0') + '</td>' +
-                '<td style="padding:8px;border-bottom:1px solid var(--gray-100);font-size:12px;">' + (sb.expiry_date||'-') + '</td>' +
-                '<td style="padding:8px;border-bottom:1px solid var(--gray-100);text-align:center;"><span style="padding:2px 6px;border-radius:4px;font-size:11px;font-weight:500;background:' + (isExpired ? '#fee2e2' : isLow ? '#fef3c7' : '#d1fae5') + ';color:' + (isExpired ? '#991b1b' : isLow ? '#92400e' : '#065f46') + ';">' + (isExpired ? 'Expired' : isLow ? 'Low' : 'OK') + '</span></td>' +
-                '<td style="padding:8px;border-bottom:1px solid var(--gray-100);text-align:center;"><button onclick="csViewPrices('+sb.item_id+')" style="padding:3px 8px;background:#7c3aed;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;"><i class="fas fa-tags"></i></button></td>' +
-                '<td style="padding:8px;border-bottom:1px solid var(--gray-100);text-align:center;"><button onclick="editItem('+sb.item_id+','+sb.id+')" style="padding:3px 8px;background:var(--primary-color);color:white;border:none;border-radius:4px;font-size:11px;cursor:pointer;" title="Edit Item"><i class="fas fa-edit"></i></button>' + (invIsAdmin ? ' <button onclick="csDeleteBatch('+sb.id+')" style="padding:3px 8px;background:var(--danger-color);color:white;border:none;border-radius:4px;font-size:11px;cursor:pointer;" title="Delete batch"><i class="fas fa-trash"></i></button>' : '') + '</td>' +
+                '<td style="' + td + 'font-family:monospace;font-size:11.5px;color:var(--primary-color);">' + escHtml(sb.item_code) + '</td>' +
+                '<td style="' + td + 'font-weight:500;">' + escHtml(sb.item_name) + '</td>' +
+                '<td style="' + td + 'font-size:12px;">' + escHtml(sb.store_name) + '</td>' +
+                '<td style="' + td + 'font-size:12px;">' + escHtml(sb.batch_number || '-') + '</td>' +
+                '<td style="' + td + 'text-align:right;font-weight:600;">' + qty.toLocaleString() + '</td>' +
+                '<td style="' + td + 'text-align:right;">' + (sb.unit_cost ? Number(sb.unit_cost).toLocaleString() : '0') + '</td>' +
+                '<td style="' + td + 'text-align:right;font-weight:600;">' + (sb.selling_price ? Number(sb.selling_price).toLocaleString() : '0') + '</td>' +
+                '<td style="' + td + 'font-size:12px;white-space:nowrap;">' + (sb.expiry_date||'-') + '</td>' +
+                '<td style="' + td + 'text-align:center;"><span style="padding:2px 6px;border-radius:4px;font-size:11px;font-weight:500;white-space:nowrap;background:' + (isEmpty ? '#f1f5f9' : isExpired ? '#fee2e2' : isLow ? '#fef3c7' : '#d1fae5') + ';color:' + (isEmpty ? '#475569' : isExpired ? '#991b1b' : isLow ? '#92400e' : '#065f46') + ';"' + (isEmpty ? ' title="No stock: click Edit to enter batch, quantity and expiry"' : '') + '>' + (isEmpty ? 'Empty' : isExpired ? 'Expired' : isLow ? 'Low' : 'OK') + '</span></td>' +
+                '<td style="' + td + 'text-align:center;white-space:nowrap;"><button onclick="csViewPrices('+sb.item_id+')" style="padding:3px 6px;background:#7c3aed;color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;" title="Prices"><i class="fas fa-tags"></i></button> <button onclick="editItem('+sb.item_id+','+sb.id+')" style="padding:3px 6px;background:var(--primary-color);color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;" title="Edit Item"><i class="fas fa-edit"></i></button>' + (invIsAdmin ? ' <button onclick="csDeleteBatch('+sb.id+')" style="padding:3px 6px;background:var(--danger-color);color:white;border:none;border-radius:4px;font-size:10px;cursor:pointer;" title="Delete batch"><i class="fas fa-trash"></i></button>' : '') + '</td>' +
                 '</tr>';
         }).join('');
-        if (!rows.length) tbody.innerHTML = '<tr><td colspan="11" style="text-align:center;padding:30px;color:var(--gray-400);">No matching items.</td></tr>';
+        if (!rows.length) tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;padding:30px;color:var(--gray-400);">No matching items.</td></tr>';
         if (document.getElementById('stock-count')) {
             document.getElementById('stock-count').textContent = rows.length + ' records found';
         }
@@ -1014,6 +1016,99 @@ function itemsApplyFilter(){
   if(status === 'inactive') filtered = filtered.filter(i => !i.is_active || i.is_active == 0);
   itemsFilteredData = filtered;
   itemsRenderTable();
+}
+
+// ---- Items Catalog: export to Excel with the user's choice of categories, filters and columns ----
+// Uses the list already loaded (itemsMasterData); starts from the filters shown on the page.
+const IX_COLS = [
+  ['code', 'Code', i => i.item_code],
+  ['name', 'Name', i => i.name],
+  ['generic', 'Generic', i => i.generic_name],
+  ['category', 'Category', i => i.category_name],
+  ['uom', 'UOM', i => i.uom_abbr || i.uom_name],
+  ['stock', 'Stock', i => i.total_stock == null ? '' : +i.total_stock],
+  ['type', 'Type', i => +i.is_medication ? 'Medication' : 'General'],
+  ['controlled', 'Controlled', i => +i.is_controlled ? 'Yes' : 'No'],
+  ['status', 'Status', i => +i.is_active ? 'Active' : 'Inactive'],
+  ['unit_price', 'Unit price', i => i.unit_price == null ? '' : +i.unit_price, 'price'],
+  ['selling_price', 'Selling price', i => i.selling_price == null ? '' : +i.selling_price, 'price'],
+  ['description', 'Description', i => i.description],
+  ['created', 'Created', i => i.created_at]
+];
+const IX_DEFAULT = ['code', 'name', 'generic', 'category', 'uom', 'stock', 'type', 'status'];
+function itemsExportOpen(){
+  if(!itemsMasterData.length) return alert('No items loaded yet.');
+  const cats = {};
+  itemsMasterData.forEach(i => { const k = String(i.category_id || ''); if(!cats[k]) cats[k] = {name: i.category_name || 'No category', n: 0}; cats[k].n++; });
+  const pageCat = document.getElementById('items-filter-category')?.value || '';
+  document.getElementById('ix-cats').innerHTML = Object.entries(cats).sort((a,b) => a[1].name.localeCompare(b[1].name)).map(([id, c]) =>
+    `<label data-name="${escHtml(c.name.toLowerCase())}" style="display:flex;gap:6px;align-items:center;cursor:pointer;"><input type="checkbox" class="ix-cat" value="${escHtml(id)}" ${!pageCat || pageCat === id ? 'checked' : ''} onchange="itemsExportCount()"> ${escHtml(c.name)} <span style="color:var(--gray-400);">(${c.n})</span></label>`).join('');
+  const saved = JSON.parse(localStorage.getItem('ix_cols') || 'null') || IX_DEFAULT;
+  document.getElementById('ix-cols').innerHTML = IX_COLS.filter(c => c[3] !== 'price' || window.canSeePrices).map(c =>
+    `<label style="display:flex;gap:6px;align-items:center;cursor:pointer;"><input type="checkbox" class="ix-col" value="${c[0]}" ${saved.includes(c[0]) ? 'checked' : ''}> ${c[1]}</label>`).join('');
+  document.getElementById('ix-type').value = document.getElementById('items-filter-type')?.value || '';
+  document.getElementById('ix-status').value = document.getElementById('items-filter-status')?.value || '';
+  document.getElementById('ix-q').value = document.getElementById('items-search')?.value || '';
+  document.getElementById('ix-stock').value = '';
+  document.getElementById('ix-cat-q').value = '';
+  document.getElementById('ix-file').value = 'items-' + new Date().toISOString().slice(0,10);
+  ['ix-type','ix-status','ix-stock','ix-q'].forEach(id => { document.getElementById(id).oninput = document.getElementById(id).onchange = itemsExportCount; });
+  document.getElementById('items-export-modal').style.display = 'flex';
+  itemsExportCount();
+}
+function itemsExportClose(){ document.getElementById('items-export-modal').style.display = 'none'; }
+function itemsExportCatAll(on){ document.querySelectorAll('#ix-cats label').forEach(l => { if(l.style.display !== 'none') l.querySelector('input').checked = on; }); itemsExportCount(); }
+function itemsExportCatFilter(){ const q = document.getElementById('ix-cat-q').value.toLowerCase().trim(); document.querySelectorAll('#ix-cats label').forEach(l => { l.style.display = !q || l.dataset.name.includes(q) ? '' : 'none'; }); }
+function itemsExportRows(){
+  const cats = new Set([...document.querySelectorAll('.ix-cat:checked')].map(c => c.value));
+  const type = document.getElementById('ix-type').value, status = document.getElementById('ix-status').value, stock = document.getElementById('ix-stock').value;
+  const q = document.getElementById('ix-q').value.toLowerCase().trim();
+  return itemsMasterData.filter(i => {
+    const s = parseFloat(i.total_stock) || 0;
+    if(!cats.has(String(i.category_id || ''))) return false;
+    if(type === 'medication' && +i.is_medication !== 1) return false;
+    if(type === 'general' && +i.is_medication === 1) return false;
+    if(status === 'active' && +i.is_active !== 1) return false;
+    if(status === 'inactive' && +i.is_active === 1) return false;
+    if(stock === 'in' && !(s > 0)) return false;
+    if(stock === 'zero' && s > 0) return false;
+    if(stock === 'low' && !(s < 10)) return false;
+    return !q || [i.name, i.item_code, i.generic_name].some(v => String(v || '').toLowerCase().includes(q));
+  }).sort((a,b) => String(a.category_name || '').localeCompare(String(b.category_name || '')) || String(a.name || '').localeCompare(String(b.name || '')));
+}
+function itemsExportCount(){
+  const n = itemsExportRows().length, c = document.querySelectorAll('.ix-cat:checked').length;
+  document.getElementById('ix-count').innerHTML = `<i class="fas fa-check-circle"></i> ${n.toLocaleString()} item(s) from ${c} categor${c === 1 ? 'y' : 'ies'} will be exported`;
+}
+function itemsExportLoadXlsx(){
+  if(window.XLSX) return Promise.resolve();
+  return new Promise((ok, fail) => { const s = document.createElement('script'); s.src = 'vendor/js/xlsx.full.min.js'; s.onload = ok; s.onerror = fail; document.head.appendChild(s); });
+}
+async function itemsExportRun(){
+  const rows = itemsExportRows();
+  const keys = [...document.querySelectorAll('.ix-col:checked')].map(c => c.value);
+  if(!rows.length) return alert('No item matches these choices.');
+  if(!keys.length) return alert('Choose at least one column.');
+  localStorage.setItem('ix_cols', JSON.stringify(keys));
+  const cols = IX_COLS.filter(c => keys.includes(c[0]));
+  const btn = document.getElementById('ix-go'); btn.disabled = true;
+  try{ await itemsExportLoadXlsx(); }catch(e){ btn.disabled = false; return alert('The Excel library could not be loaded.'); }
+  const sheet = list => {
+    const ws = XLSX.utils.aoa_to_sheet([['#'].concat(cols.map(c => c[1]))].concat(list.map((i, n) => [n + 1].concat(cols.map(c => { const v = c[2](i); return v == null ? '' : v; })))));
+    ws['!cols'] = [{wch: 5}].concat(cols.map(c => ({wch: ['name','description','generic'].includes(c[0]) ? 36 : c[0] === 'category' ? 22 : 14})));
+    return ws;
+  };
+  const wb = XLSX.utils.book_new(), used = new Set();
+  const sheetName = s => { let b = String(s || 'No category').replace(/[\\\/\?\*\[\]:]/g, ' ').slice(0, 28).trim() || 'Sheet', n = b, k = 2; while(used.has(n.toLowerCase())) n = b.slice(0, 25) + ' ' + k++; used.add(n.toLowerCase()); return n; };
+  if(document.getElementById('ix-layout').value === 'per'){
+    const groups = {};
+    rows.forEach(i => (groups[i.category_name || 'No category'] = groups[i.category_name || 'No category'] || []).push(i));
+    Object.keys(groups).forEach(g => XLSX.utils.book_append_sheet(wb, sheet(groups[g]), sheetName(g)));
+  } else XLSX.utils.book_append_sheet(wb, sheet(rows), 'Items');
+  const file = (document.getElementById('ix-file').value.trim() || 'items').replace(/[\\\/:*?"<>|]/g, '-');
+  XLSX.writeFile(wb, file.endsWith('.xlsx') ? file : file + '.xlsx');
+  btn.disabled = false;
+  itemsExportClose();
 }
 
 function itemsGoPage(page){
@@ -2303,24 +2398,42 @@ async function saveEditItem(id, batchId) {
     } catch(e) { alert('Failed'); }
 }
 // ========== CREATE ITEM ==========
+async function fiLoadInsurers() {
+    const box = document.getElementById('fi-ins'); if (!box) return;
+    try {
+        const j = await (await fetch('api.php?endpoint=insurance/companies&status=active')).json();
+        const list = (Array.isArray(j.data) ? j.data : (j.data && j.data.companies) || []).filter(c => !/^private$/i.test(c.name || ''));
+        box.innerHTML = list.length ? list.map(c => '<div><label style="display:block;font-size:12px;font-weight:500;color:var(--gray-700);margin-bottom:3px;">' + escHtml(c.name) + '</label><input type="number" min="0" step="0.01" class="fi-ins-price" data-id="' + c.id + '" placeholder="Price (RWF)" style="width:100%;padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;"></div>').join('')
+            : '<span style="color:var(--gray-400);font-size:13px;">No active insurers.</span>';
+    } catch (e) { box.innerHTML = '<span style="color:var(--danger-color);font-size:13px;">Could not load insurers.</span>'; }
+}
 async function saveItem() {
     const data = {
         name: document.getElementById('fi-name')?.value,
-        item_code: document.getElementById('fi-code')?.value,
         generic_name: document.getElementById('fi-generic')?.value,
         category_id: parseInt(document.getElementById('fi-category')?.value),
         uom_id: parseInt(document.getElementById('fi-uom')?.value) || null,
         is_medication: document.getElementById('fi-medication')?.checked ? 1 : 0,
         is_controlled: document.getElementById('fi-controlled')?.checked ? 1 : 0,
-        description: document.getElementById('fi-desc')?.value
+        description: document.getElementById('fi-desc')?.value,
+        unit_price: parseFloat(document.getElementById('fi-cost')?.value) || 0,
+        selling_price: parseFloat(document.getElementById('fi-sell')?.value) || 0,
+        reorder_level: parseFloat(document.getElementById('fi-reorder')?.value) || 0,
+        quantity: parseFloat(document.getElementById('fi-qty')?.value) || 0,
+        batch_number: (document.getElementById('fi-batch')?.value || '').trim(),
+        expiry_date: document.getElementById('fi-expiry')?.value || '',
+        insurance_prices: Object.fromEntries([...document.querySelectorAll('.fi-ins-price')].filter(i => parseFloat(i.value) > 0).map(i => [i.dataset.id, parseFloat(i.value)]))
     };
     if (!data.name || !data.category_id) return showToast('Name and Category required', 'error');
+    if (!(data.selling_price > 0)) return showToast('Enter the selling price', 'error');
+    if (data.quantity > 0 && data.is_medication && !data.expiry_date) return showToast('Enter the expiry date of this medicine batch', 'error');
+    if (data.expiry_date && data.expiry_date <= new Date().toISOString().slice(0, 10)) return showToast('The expiry date is already past', 'error');
     try {
         const r = await fetch(invAPI + 'create_item', {
             method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)
         });
         const j = await r.json();
-        if (j.success) { showToast('Item created!'); window.location.href = 'inventory.php?module=inventory&sub=items'; }
+        if (j.success) { showToast('Item created: ' + ((j.data && j.data.item_code) || '')); setTimeout(() => window.location.href = 'inventory.php?module=inventory&sub=items', 900); }
         else showToast(j.message, 'error');
     } catch(e) { showToast('Failed to create item', 'error'); }
 }
@@ -2754,6 +2867,7 @@ document.addEventListener('DOMContentLoaded', function() {
     loadCategories('fi-category');
     loadCategories('fc-category');
     loadUoms('fi-uom');
+    if (document.getElementById('fi-store')) fiLoadInsurers();
     loadStores('rs-store');
     loadStores('is-store');
     loadStores('tr-from');
@@ -2795,7 +2909,7 @@ document.addEventListener('DOMContentLoaded', function() {
         <p style="color: var(--gray-500); font-size: 14px; margin-top: 4px;">
             <?php 
             $descriptions = [
-                'central-store' => 'Manage central store inventory and stock levels',
+                'central-store' => 'Manage main store inventory and stock levels',
                 'stock' => 'Track and manage all stock items across departments',
                 'transfers' => 'Transfer stock between departments and stores',
                 'audit' => 'Conduct stock audits and reconcile inventory',
@@ -2878,14 +2992,14 @@ CENTRAL STORE
 <!-- ADD ITEM FORM -->
 <div style="background: white; border-radius: var(--radius); padding: 24px; box-shadow: var(--shadow);">
     <h3 style="font-size: 18px; font-weight: 600; color: var(--gray-900); margin-bottom: 20px;">
-        <i class="fas fa-store" style="color: var(--primary-color);"></i> Add Item to Central Store
+        <i class="fas fa-store" style="color: var(--primary-color);"></i> Add Item to Main Store
     </h3>
     <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px;">
         <div>
             <label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">
-                Item Code <span style="color: var(--danger-color);">*</span>
+                Item Code
             </label>
-            <input type="text" id="fi-code" placeholder="e.g., ITM-001" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px;">
+            <input type="text" id="fi-code" value="Generated automatically when saved" readonly title="The system gives the code" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px; background: var(--gray-50); color: var(--gray-500);">
         </div>
         <div>
             <label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">
@@ -2930,6 +3044,22 @@ CENTRAL STORE
             <textarea id="fi-desc" rows="2" placeholder="Item description" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px; resize: vertical;"></textarea>
         </div>
     </div>
+    <h4 style="font-size: 14px; font-weight: 600; color: var(--gray-800); margin: 22px 0 6px; padding-top: 14px; border-top: 1px solid var(--gray-200);"><i class="fas fa-tags" style="color: var(--primary-color);"></i> Prices</h4>
+    <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16px;">
+        <div><label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">Unit Cost (purchase price, RWF)</label><input type="number" id="fi-cost" min="0" step="0.01" placeholder="0" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px;"></div>
+        <div><label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">Selling Price (self-pay, RWF) <span style="color: var(--danger-color);">*</span></label><input type="number" id="fi-sell" min="0" step="0.01" placeholder="0" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px;"></div>
+        <div><label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">Reorder Level</label><input type="number" id="fi-reorder" min="0" step="1" placeholder="Alert when stock falls to..." style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px;"></div>
+    </div>
+    <h4 style="font-size: 14px; font-weight: 600; color: var(--gray-800); margin: 22px 0 6px; padding-top: 14px; border-top: 1px solid var(--gray-200);"><i class="fas fa-boxes" style="color: var(--primary-color);"></i> Opening Stock <span style="font-weight: 400; color: var(--gray-500); font-size: 12px;">(optional: the quantity already on the shelf)</span></h4>
+    <p style="font-size: 12px; color: var(--gray-500); margin-bottom: 10px;">Stock bought from a supplier is entered with <strong>Receive Stock</strong>, so it is posted to the accounts.</p>
+    <div style="display: grid; grid-template-columns: 1.4fr 1fr 1fr 1fr; gap: 16px;">
+        <div><label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">Store</label><input type="text" id="fi-store" value="Main Store" readonly title="New items always go into the Main Store" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px; background: var(--gray-50); color: var(--gray-600);"></div>
+        <div><label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">Quantity</label><input type="number" id="fi-qty" min="0" step="1" placeholder="0" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px;"></div>
+        <div><label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">Batch Number</label><input type="text" id="fi-batch" placeholder="e.g. B2406" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px;"></div>
+        <div><label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">Expiry Date</label><input type="date" id="fi-expiry" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px;"></div>
+    </div>
+    <h4 style="font-size: 14px; font-weight: 600; color: var(--gray-800); margin: 22px 0 6px; padding-top: 14px; border-top: 1px solid var(--gray-200);"><i class="fas fa-shield-alt" style="color: var(--primary-color);"></i> Insurance Prices <span style="font-weight: 400; color: var(--gray-500); font-size: 12px;">(empty = that insurer does not cover it: the patient pays the selling price)</span></h4>
+    <div id="fi-ins" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; margin-top: 8px;"><span style="color: var(--gray-400); font-size: 13px;">Loading insurers...</span></div>
     <div style="display: flex; gap: 12px; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--gray-200);">
         <button onclick="saveItem()" style="flex: 1; padding: 12px; background: var(--primary-color); color: white; border: none; border-radius: 8px; font-weight: 600; cursor: pointer;">
             <i class="fas fa-save"></i> Save Item
@@ -3051,21 +3181,21 @@ storesLoad();deptLoad();
         <div style="display:flex;gap:8px;margin-bottom:12px;">
           <input id="cs-search" type="text" placeholder="Search items..." oninput="csSearchDebounce()" style="flex:1;padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;">
         </div>
-        <div style="overflow-x:auto;">
-        <table style="width: 100%; border-collapse: collapse; font-size: 13px;white-space:nowrap;">
+        <div>
+        <table style="width:100%;border-collapse:collapse;font-size:12.5px;table-layout:fixed;">
+            <colgroup><col style="width:9%"><col style="width:23%"><col style="width:9%"><col style="width:13%"><col style="width:7%"><col style="width:7%"><col style="width:7%"><col style="width:9%"><col style="width:7%"><col style="width:9%"></colgroup>
             <thead>
                 <tr style="background: var(--gray-50);">
-                    <th style="padding: 8px; text-align: left; font-weight: 600; border-bottom: 2px solid var(--gray-200);">Code</th>
-                    <th style="padding: 8px; text-align: left; font-weight: 600; border-bottom: 2px solid var(--gray-200);">Item</th>
-                    <th style="padding: 8px; text-align: left; font-weight: 600; border-bottom: 2px solid var(--gray-200);">Store</th>
-                    <th style="padding: 8px; text-align: left; font-weight: 600; border-bottom: 2px solid var(--gray-200);">Batch</th>
-                    <th style="padding: 8px; text-align: center; font-weight: 600; border-bottom: 2px solid var(--gray-200);">Qty</th>
-                    <th style="padding: 8px; text-align: right; font-weight: 600; border-bottom: 2px solid var(--gray-200);">Cost</th>
-                    <th style="padding: 8px; text-align: right; font-weight: 600; border-bottom: 2px solid var(--gray-200);">Private</th>
-                    <th style="padding: 8px; text-align: left; font-weight: 600; border-bottom: 2px solid var(--gray-200);">Expiry</th>
-                    <th style="padding: 8px; text-align: center; font-weight: 600; border-bottom: 2px solid var(--gray-200);">Status</th>
-                    <th style="padding: 8px; text-align: center; font-weight: 600; border-bottom: 2px solid var(--gray-200);">Prices</th>
-                    <th style="padding: 8px; text-align: center; font-weight: 600; border-bottom: 2px solid var(--gray-200);">Edit</th>
+                    <th style="padding:7px 5px;text-align:left;font-weight:600;border-bottom:2px solid var(--gray-200);">Code</th>
+                    <th style="padding:7px 5px;text-align:left;font-weight:600;border-bottom:2px solid var(--gray-200);">Item</th>
+                    <th style="padding:7px 5px;text-align:left;font-weight:600;border-bottom:2px solid var(--gray-200);">Store</th>
+                    <th style="padding:7px 5px;text-align:left;font-weight:600;border-bottom:2px solid var(--gray-200);">Batch</th>
+                    <th style="padding:7px 5px;text-align:right;font-weight:600;border-bottom:2px solid var(--gray-200);">Qty</th>
+                    <th style="padding:7px 5px;text-align:right;font-weight:600;border-bottom:2px solid var(--gray-200);">Cost</th>
+                    <th style="padding:7px 5px;text-align:right;font-weight:600;border-bottom:2px solid var(--gray-200);">Private</th>
+                    <th style="padding:7px 5px;text-align:left;font-weight:600;border-bottom:2px solid var(--gray-200);">Expiry</th>
+                    <th style="padding:7px 5px;text-align:center;font-weight:600;border-bottom:2px solid var(--gray-200);">Status</th>
+                    <th style="padding:7px 5px;text-align:center;font-weight:600;border-bottom:2px solid var(--gray-200);">Actions</th>
                 </tr>
             </thead>
             <tbody id="stock-tbody"></tbody>
@@ -3226,7 +3356,7 @@ ITEMS MASTER
             <label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">
                 Item Code
             </label>
-            <input type="text" id="fi-code" placeholder="Auto-generated if empty" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px;">
+            <input type="text" id="fi-code" value="Generated automatically when saved" readonly title="The system gives the code" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px; background: var(--gray-50); color: var(--gray-500);">
         </div>
         <div>
             <label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">
@@ -3265,6 +3395,22 @@ ITEMS MASTER
             <textarea id="fi-desc" rows="2" placeholder="Item description" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px; resize: vertical;"></textarea>
         </div>
     </div>
+    <h4 style="font-size: 14px; font-weight: 600; color: var(--gray-800); margin: 22px 0 6px; padding-top: 14px; border-top: 1px solid var(--gray-200);"><i class="fas fa-tags" style="color: var(--primary-color);"></i> Prices</h4>
+    <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16px;">
+        <div><label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">Unit Cost (purchase price, RWF)</label><input type="number" id="fi-cost" min="0" step="0.01" placeholder="0" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px;"></div>
+        <div><label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">Selling Price (self-pay, RWF) <span style="color: var(--danger-color);">*</span></label><input type="number" id="fi-sell" min="0" step="0.01" placeholder="0" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px;"></div>
+        <div><label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">Reorder Level</label><input type="number" id="fi-reorder" min="0" step="1" placeholder="Alert when stock falls to..." style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px;"></div>
+    </div>
+    <h4 style="font-size: 14px; font-weight: 600; color: var(--gray-800); margin: 22px 0 6px; padding-top: 14px; border-top: 1px solid var(--gray-200);"><i class="fas fa-boxes" style="color: var(--primary-color);"></i> Opening Stock <span style="font-weight: 400; color: var(--gray-500); font-size: 12px;">(optional: the quantity already on the shelf)</span></h4>
+    <p style="font-size: 12px; color: var(--gray-500); margin-bottom: 10px;">Stock bought from a supplier is entered with <strong>Receive Stock</strong>, so it is posted to the accounts.</p>
+    <div style="display: grid; grid-template-columns: 1.4fr 1fr 1fr 1fr; gap: 16px;">
+        <div><label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">Store</label><input type="text" id="fi-store" value="Main Store" readonly title="New items always go into the Main Store" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px; background: var(--gray-50); color: var(--gray-600);"></div>
+        <div><label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">Quantity</label><input type="number" id="fi-qty" min="0" step="1" placeholder="0" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px;"></div>
+        <div><label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">Batch Number</label><input type="text" id="fi-batch" placeholder="e.g. B2406" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px;"></div>
+        <div><label style="display: block; font-size: 13px; font-weight: 500; color: var(--gray-700); margin-bottom: 4px;">Expiry Date</label><input type="date" id="fi-expiry" style="width: 100%; padding: 10px 14px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 14px;"></div>
+    </div>
+    <h4 style="font-size: 14px; font-weight: 600; color: var(--gray-800); margin: 22px 0 6px; padding-top: 14px; border-top: 1px solid var(--gray-200);"><i class="fas fa-shield-alt" style="color: var(--primary-color);"></i> Insurance Prices <span style="font-weight: 400; color: var(--gray-500); font-size: 12px;">(empty = that insurer does not cover it: the patient pays the selling price)</span></h4>
+    <div id="fi-ins" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; margin-top: 8px;"><span style="color: var(--gray-400); font-size: 13px;">Loading insurers...</span></div>
     <div style="display: flex; gap: 12px; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--gray-200);">
         <button onclick="saveItem()" style="flex: 1; padding: 12px; background: var(--primary-color); color: white; border: none; border-radius: 8px; font-weight: 600; cursor: pointer;">
             <i class="fas fa-save"></i> Save Item
@@ -3297,6 +3443,46 @@ ITEMS MASTER
           <option value="inactive">Inactive</option>
         </select>
         <button onclick="loadItemsMaster()" style="padding:8px 14px;background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;cursor:pointer;font-size:12px;" title="Refresh"><i class="fas fa-sync-alt"></i></button>
+        <button onclick="itemsExportOpen()" style="padding:8px 14px;background:#16a34a;color:white;border:none;border-radius:6px;cursor:pointer;font-size:12px;font-weight:600;" title="Download the items to Excel: choose categories, filters and columns"><i class="fas fa-file-excel"></i> Export Excel</button>
+      </div>
+    </div>
+    <!-- Export to Excel: choose what to download (itemsExportOpen / itemsExportRun) -->
+    <div id="items-export-modal" style="display:none;position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:10000;align-items:center;justify-content:center;padding:16px;">
+      <div style="background:white;border-radius:12px;width:640px;max-width:100%;max-height:90vh;overflow:auto;box-shadow:0 20px 50px rgba(0,0,0,.25);">
+        <div style="padding:16px 20px;border-bottom:1px solid var(--gray-200);display:flex;align-items:center;">
+          <h3 style="margin:0;font-size:17px;font-weight:700;"><i class="fas fa-file-excel" style="color:#16a34a;margin-right:6px;"></i>Export items to Excel</h3>
+          <button onclick="itemsExportClose()" style="margin-left:auto;border:none;background:none;font-size:22px;cursor:pointer;color:var(--gray-400);">&times;</button>
+        </div>
+        <div style="padding:18px 20px;display:grid;gap:16px;font-size:13px;">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">
+              <b>Categories</b>
+              <input type="text" id="ix-cat-q" placeholder="Find a category..." oninput="itemsExportCatFilter()" style="margin-left:auto;padding:5px 8px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;width:170px;">
+              <button type="button" onclick="itemsExportCatAll(true)" style="padding:4px 8px;border:1px solid var(--gray-200);background:white;border-radius:6px;font-size:12px;cursor:pointer;">All</button>
+              <button type="button" onclick="itemsExportCatAll(false)" style="padding:4px 8px;border:1px solid var(--gray-200);background:white;border-radius:6px;font-size:12px;cursor:pointer;">None</button>
+            </div>
+            <div id="ix-cats" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:4px 12px;max-height:190px;overflow:auto;border:1px solid var(--gray-200);border-radius:8px;padding:10px;"></div>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;">
+            <label><b>Type</b><select id="ix-type" style="width:100%;margin-top:4px;padding:7px;border:1px solid var(--gray-200);border-radius:6px;"><option value="">All types</option><option value="medication">Medication</option><option value="general">General</option></select></label>
+            <label><b>Status</b><select id="ix-status" style="width:100%;margin-top:4px;padding:7px;border:1px solid var(--gray-200);border-radius:6px;"><option value="">All status</option><option value="active">Active</option><option value="inactive">Inactive</option></select></label>
+            <label><b>Stock</b><select id="ix-stock" style="width:100%;margin-top:4px;padding:7px;border:1px solid var(--gray-200);border-radius:6px;"><option value="">Any stock</option><option value="in">In stock (&gt; 0)</option><option value="zero">Out of stock (0)</option><option value="low">Low stock (&lt; 10)</option></select></label>
+          </div>
+          <label><b>Search</b> <span style="color:var(--gray-500);">(name, code or generic; optional)</span><input type="text" id="ix-q" style="width:100%;margin-top:4px;padding:7px;border:1px solid var(--gray-200);border-radius:6px;"></label>
+          <div>
+            <b>Columns</b>
+            <div id="ix-cols" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:4px 12px;margin-top:6px;"></div>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+            <label><b>Layout</b><select id="ix-layout" style="width:100%;margin-top:4px;padding:7px;border:1px solid var(--gray-200);border-radius:6px;"><option value="one">One sheet (all categories)</option><option value="per">One sheet per category</option></select></label>
+            <label><b>File name</b><input type="text" id="ix-file" style="width:100%;margin-top:4px;padding:7px;border:1px solid var(--gray-200);border-radius:6px;"></label>
+          </div>
+          <div id="ix-count" style="padding:10px 12px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;color:#166534;font-weight:600;"></div>
+        </div>
+        <div style="padding:14px 20px;border-top:1px solid var(--gray-200);display:flex;gap:10px;justify-content:flex-end;">
+          <button onclick="itemsExportClose()" style="padding:9px 16px;background:white;border:1px solid var(--gray-200);border-radius:8px;cursor:pointer;">Cancel</button>
+          <button id="ix-go" onclick="itemsExportRun()" style="padding:9px 18px;background:#16a34a;color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;"><i class="fas fa-download"></i> Download Excel</button>
+        </div>
       </div>
     </div>
     <div id="items-count" style="font-size:12px;color:var(--gray-500);margin-bottom:12px;"></div>
@@ -5167,7 +5353,6 @@ async function grReceive(poId){
       <label style="font-size:12px;font-weight:600;display:block;margin-bottom:4px;">Receive to Store</label>
       <select id="gr-store" style="width:100%;padding:8px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;">
         <option value="1004">Main Store</option>
-        <option value="1005">Clinic Store</option>
       </select>
     </div>
     <div style="border:1px solid var(--gray-200);border-radius:8px;overflow:hidden;margin-bottom:16px;">
@@ -5300,7 +5485,7 @@ dfRange('si-from','si-to');
 const siFmt = n => (parseFloat(n)||0).toLocaleString(undefined,{maximumFractionDigits:2});
 (async function(){
   const [st, ca, it, fl] = await Promise.all(['stores','categories','items&active=true','report_filters'].map(a => fetch(invAPI+a).then(r=>r.json()).catch(()=>({}))));
-  const clinic = fl.data ? fl.data.clinic_store_id : 0;
+  const clinic = fl.data ? fl.data.main_store_id : 0;   // default: Main Store
   document.getElementById('si-store').innerHTML = '<option value="0">All stores</option>' + (st.data||[]).map(s=>'<option value="'+s.id+'"'+(s.id==clinic?' selected':'')+'>'+escHtml(s.name)+'</option>').join('');
   const fill = (id, rows, label) => document.getElementById(id).insertAdjacentHTML('beforeend', (rows||[]).map(x=>'<option value="'+x.id+'">'+escHtml(label(x))+'</option>').join(''));
   fill('si-cat', ca.data, x=>x.name); fill('si-item', it.data, x=>x.name); fill('si-dept', fl.data&&fl.data.departments, x=>x.name); fill('si-req', fl.data&&fl.data.users, x=>x.name);
@@ -5352,7 +5537,7 @@ dfRange('dp-from','dp-to');
 const dpFmt = n => (parseFloat(n)||0).toLocaleString(undefined,{maximumFractionDigits:2});
 fetch(invAPI+'stores').then(r=>r.json()).then(async j=>{
   const fl = await fetch(invAPI+'report_filters').then(r=>r.json()).catch(()=>({}));
-  const clinic = fl.data ? fl.data.clinic_store_id : 0;
+  const clinic = fl.data ? fl.data.main_store_id : 0;   // default: Main Store
   document.getElementById('dp-store').innerHTML = '<option value="0">All stores</option>' + (j.data||[]).map(s=>'<option value="'+s.id+'"'+(s.id==clinic?' selected':'')+'>'+escHtml(s.name)+'</option>').join('');
 }).catch(()=>{});
 function dpTable(id, title, head, rows, cells){

@@ -45,7 +45,7 @@
         '<div style="color:#6b7280">' + d.visits.length + ' visits · ' + d.lab.length + ' lab results · ' + d.documents.length + ' documents · ' + d.invoices.length + ' invoices</div>'; },
     Visits: d => !d.visits.length ? empty : d.visits.map(v => '<div class="pf-card"><b>' + esc(v.visit_date) + ' · ' + esc(v.visit_no) + ' · ' + esc(v.department || v.visit_type) +
         (v.doctor_name ? ' · Dr ' + esc(v.doctor_name) : '') + (v.visit_no.indexOf('VIS-L') === 0 ? old : '') + '</b>' +
-        [['Complaint', v.complaint], ['History', v.history], ['Examination', v.examination], ['Diagnosis', v.diagnosis], ['Treatment', v.treatment_plan], ['Notes', v.notes]]
+        [['Complaint', v.complaint], ['History', v.history], ['Examination', v.examination], ['Echographic', v.echographic], ['Diagnosis', v.diagnosis], ['Treatment', v.treatment_plan], ['Notes', v.notes]]
           .filter(x => x[1] && x[1] !== '0').map(x => '<div><span style="color:#6b7280">' + x[0] + ':</span> ' + esc(x[1]) + '</div>').join('') + '</div>').join(''),
     Lab: d => table(['Date', 'Test', 'Result', 'Comment'], d.lab.map(l => [esc(l.result_time), esc(l.test) + old, esc(l.result), esc(l.comment)])) +
       (d.blood_counts.length ? '<h4 style="margin:14px 0 6px">Blood counts' + old + '</h4>' + table(['Date', 'WBC', 'RBC', 'HGB', 'HCT', 'MCV', 'MCH', 'MCHC', 'PLT'],

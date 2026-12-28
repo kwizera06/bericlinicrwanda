@@ -3,6 +3,9 @@
 // Record and track patient payments
 
 require_once __DIR__ . '/../../includes/database.php';
+require_once __DIR__ . '/../../includes/beri_employee.php';
+require_once __DIR__ . '/../../includes/auth.php';
+require_once __DIR__ . '/../../includes/billing-calc.php'; // debtSync
 
 function jsonResponse($d, $s = 200) {
     http_response_code($s);
@@ -52,7 +55,7 @@ function updateInvoiceBalance(PDO $pdo, int $invoiceId): void {
     $invStmt->execute([$invoiceId]);
     $total = (float)$invStmt->fetchColumn();
 
-    $balance = max(0, $total - $totalPaid);
+    $balance = max(0, beri_patient_due($pdo, $invoiceId, $total) - $totalPaid);   // BERI employee: only what the patient really owes
     $status = $balance <= 0 ? 'paid' : ($totalPaid > 0 ? 'partial' : 'issued');
 
     $pdo->prepare("
@@ -60,6 +63,7 @@ function updateInvoiceBalance(PDO $pdo, int $invoiceId): void {
         SET paid_amount = ?, balance = ?, status = ?, updated_at = NOW()
         WHERE id = ?
     ")->execute([$totalPaid, $balance, $status, $invoiceId]);
+    debtSync($pdo, $invoiceId);
 }
 
 /**
@@ -318,6 +322,8 @@ try {
         ]);
 
         $paymentRecordId = (int)$pdo->lastInsertId();
+        // the user who took the money (the cash check counts it for them); the column is added by billing (pr_ensure_receiver)
+        try { $pdo->prepare("UPDATE payment_records SET received_by_user = ? WHERE id = ?")->execute([(int)($_SESSION['user_id'] ?? 0) ?: null, $paymentRecordId]); } catch (Throwable $e) {}
 
         // Allocate payment to invoice items
         $allocations = $input['allocations'] ?? [];
@@ -369,6 +375,7 @@ try {
 
         // Reverse/dispute payment
         if ($action2 === 'reverse') {
+            if (!isFinanceUser($pdo)) error('Only Finance or an administrator can reverse a payment.', 403);
             $pdo->beginTransaction();
 
             // Get payment details

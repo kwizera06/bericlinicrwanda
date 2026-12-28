@@ -4,6 +4,8 @@ if (!defined('MEDLINK_API') && PHP_SAPI !== 'cli') { http_response_code(403); ex
 // API for: managing department form templates AND submitting/fetching filled forms
 require_once __DIR__ . '/../../includes/database.php';
 require_once __DIR__ . '/../../includes/activity_log.php';
+require_once __DIR__ . '/../../includes/clinical_guard.php'; // author-only forms, closed visits locked
+cg_boot($pdo);
 
 function jsonResponse($data, $status = 200) { http_response_code($status); echo json_encode($data); exit(); }
 function success($data = null, $msg = 'Success', $status = 200) { jsonResponse(['success'=>true,'message'=>$msg,'data'=>$data], $status); }
@@ -232,17 +234,21 @@ if ($method === 'POST' && $action === 'submit') {
     $patientId    = (int)$input['patient_id'];
     $templateId   = (int)$input['template_id'];
     $departmentId = (int)$input['department_id'];
-    $filledBy     = !empty($input['filled_by']) ? (int)$input['filled_by'] : null;
+    $filledBy     = cg_uid() ?: (!empty($input['filled_by']) ? (int)$input['filled_by'] : null); // the signed-in user is the author
     $status       = $input['status'] ?? 'completed';
     $formData     = $input['form_data']; // already an object/array
 
-    // Check if a submission already exists for this visit+template
-    $existing = $pdo->prepare("SELECT id, status FROM visit_department_forms WHERE visit_id = ? AND template_id = ?");
-    $existing->execute([$visitId, $templateId]);
+    // The caller's own form for this visit + template. Someone else's form of the same template stays theirs:
+    // this person's entries become a form of their own ("Add new"), shown beside the other one.
+    $existing = $pdo->prepare("SELECT id, status FROM visit_department_forms WHERE visit_id = ? AND template_id = ? AND filled_by = ? ORDER BY id DESC LIMIT 1");
+    $existing->execute([$visitId, $templateId, (int)$filledBy]);
     $existingRow = $existing->fetch();
 
     if ($existingRow) {
-        // Update existing submission
+        // Update existing submission: its author only (closed visit: with an approved correction)
+        $g = cg_guard($pdo, 'dept_form', (int)$existingRow['id']);
+        $of = $pdo->prepare("SELECT form_data, status FROM visit_department_forms WHERE id = ?"); $of->execute([(int)$existingRow['id']]); $of = $of->fetch();
+        cg_done($pdo, $g, 'dept_form', (int)$existingRow['id'], ['form_data' => $of['form_data'] ?? '', 'status' => $of['status'] ?? ''], ['form_data' => json_encode($formData), 'status' => $status]);
         $pdo->prepare("
             UPDATE visit_department_forms
             SET form_data = ?, filled_by = ?, status = ?, notes = ?
@@ -268,6 +274,7 @@ if ($method === 'POST' && $action === 'submit') {
         success(['id' => $existingRow['id']], 'Form updated');
     } else {
         // Insert new
+        cg_require_open($pdo, $visitId, 'add forms to it');
         $stmt = $pdo->prepare("
             INSERT INTO visit_department_forms (visit_id, patient_id, template_id, department_id, filled_by, form_data, status, notes)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -329,6 +336,7 @@ if ($method === 'POST' && $action === 'assign_department') {
         if (empty($input[$f])) error("Field '$f' is required", 422);
     }
     $visitId      = (int)$input['visit_id'];
+    cg_require_open($pdo, $visitId, 'send it to a department; open a new visit for the patient');
     $patientId    = (int)$input['patient_id'];
     $departmentId = (int)$input['department_id'];
     $assignedBy   = !empty($input['assigned_by']) ? (int)$input['assigned_by'] : null;
@@ -350,7 +358,7 @@ if ($method === 'POST' && $action === 'assign_department') {
     $stmt->execute([$visitId, $patientId, $departmentId, $assignedBy, $assignedTo, $doctorNotes, $referredBy]);
 
     // Also update the visit's department_id
-    $pdo->prepare("UPDATE visits SET department_id = ?, status = 'in_progress' WHERE id = ?")
+    $pdo->prepare("UPDATE visits SET department_id = ?, status = 'in_progress' WHERE id = ? AND closed_at IS NULL")
         ->execute([$departmentId, $visitId]);
 
     success(['id' => (int)$pdo->lastInsertId()], 'Patient assigned to department');
@@ -398,7 +406,7 @@ if ($method === 'GET' && $action === 'pending_visits') {
     foreach ($pending as &$p) {
         $fStmt = $pdo->prepare("
             SELECT t.id AS template_id, t.name AS template_name, t.slug, t.is_required,
-                   (SELECT vdf.id FROM visit_department_forms vdf WHERE vdf.visit_id = ? AND vdf.template_id = t.id AND vdf.status = 'completed') AS already_completed
+                   (SELECT vdf.id FROM visit_department_forms vdf WHERE vdf.visit_id = ? AND vdf.template_id = t.id AND vdf.status = 'completed' LIMIT 1) AS already_completed
             FROM department_form_templates t
             WHERE t.department_id = ? AND t.status = 'active'
             ORDER BY t.sort_order ASC

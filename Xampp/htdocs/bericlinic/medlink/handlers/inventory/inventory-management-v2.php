@@ -1256,7 +1256,7 @@ if ($method === "GET") {
 // ============================================
 if ($method === "POST") {
     $input = json_decode(file_get_contents("php://input"), true) ?? [];
-    $userId = !empty($input['user_id']) ? (int)$input['user_id'] : (!empty($input['created_by']) ? (int)$input['created_by'] : $sessionUserId);
+    $userId = $sessionUserId;   // the signed-in user, never what the page sends
 
     // === CREATE STORE WITH COA ACCOUNT ===
     if ($action === "create_store_with_account") {
@@ -2508,7 +2508,7 @@ if ($method === "POST") {
         $sourceStockId = (int)($input['source_stock_id'] ?? 0);
         $qty = (float)($input['quantity'] ?? 0);
         $reason = trim($input['reason'] ?? 'Stock consolidation');
-        $userId = !empty($input['user_id']) ? (int)$input['user_id'] : (!empty($input['created_by']) ? (int)$input['created_by'] : $sessionUserId);
+        $userId = $sessionUserId;   // the signed-in user, never what the page sends
         
         if (!$sourceItemId || !$destItemId || !$sourceStockId || $qty <= 0) {
             error('source_item_id, dest_item_id, source_stock_id, and quantity required', 422);
@@ -2650,7 +2650,7 @@ if ($method === "POST") {
 // ============================================
 if ($method === "PUT") {
     $input = json_decode(file_get_contents("php://input"), true) ?? [];
-    $userId = !empty($input['user_id']) ? (int)$input['user_id'] : (!empty($input['created_by']) ? (int)$input['created_by'] : $sessionUserId);
+    $userId = $sessionUserId;   // the signed-in user, never what the page sends
 
     // === UPDATE ITEM ===
     if ($action === "update_item" && $id) {
@@ -2741,7 +2741,7 @@ if ($method === "PUT") {
         if (!in_array($input["status"], $allowed)) error("Invalid status", 422);
         $pdo->prepare("UPDATE purchase_requests SET status=? WHERE id=?")->execute([$input["status"], $prId]);
         if ($input["status"] === "approved") {
-            $approvedBy = !empty($input["approved_by"]) ? (int)$input["approved_by"] : $userId;
+            $approvedBy = $userId;
             $pdo->prepare("UPDATE purchase_requests SET approved_by=?, approved_at=NOW() WHERE id=?")->execute([$approvedBy, $prId]);
         }
         success(null, "Purchase request status updated");

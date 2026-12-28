@@ -115,15 +115,8 @@ async function apClear(invoiceId) {
 }
 
 // Collect payment here (same API as Invoicing): Dr cash/bank account, Cr patient receivable
-let apCashOpts = null;
 async function apPayOpen(invoiceId) {
   const r = apRows[invoiceId];
-  if (apCashOpts === null) {
-    try {
-      const j = await (await fetch(window._apiBase + '?endpoint=finance/chart-of-accounts&action=cash_balances')).json();
-      apCashOpts = ((j.data && j.data.accounts) || []).filter(a => a.account_group === 'cash').map(a => `<option value="${a.id}">${apEsc(a.account_name)}</option>`).join('');
-    } catch (e) { apCashOpts = ''; }
-  }
   const due = Math.round(r.balance);
   const m = document.createElement('div');
   m.id = 'ap-pay-modal';
@@ -139,16 +132,10 @@ async function apPayOpen(invoiceId) {
     <label style="font-size:12px;font-weight:600;">Amount</label>
     <input id="ap-pay-amount" type="number" min="1" max="${due}" value="${due}" style="${field}margin:4px 0 10px;">
     <label style="font-size:12px;font-weight:600;">Payment method</label>
-    <select id="ap-pay-method" style="${field}margin:4px 0 10px;"><option value="cash">Cash</option><option value="mobile_money">Mobile Money</option><option value="bank">Bank Transfer</option></select>
-    <label style="font-size:12px;font-weight:600;">Receive into</label>
-    <select id="ap-pay-account" style="${field}margin:4px 0 10px;">${apCashOpts || '<option value="1003">Petty Cash</option>'}</select>
-    <label style="font-size:12px;font-weight:600;">Reference (optional)</label>
-    <input id="ap-pay-ref" placeholder="Receipt / MoMo ref" style="${field}margin:4px 0 14px;">
+    <select id="ap-pay-method" style="${field}margin:4px 0 14px;"><option value="cash">Cash</option><option value="card">POS</option><option value="mobile_money">Mobile Money</option></select>
     <button id="ap-pay-btn" onclick="apPayConfirm(${r.id})" style="width:100%;padding:11px;background:#16a34a;color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;"><i class="fas fa-check"></i> Confirm payment</button>
   </div>`;
   document.body.appendChild(m);
-  const petty = [...document.getElementById('ap-pay-account').options].find(o => /petty/i.test(o.text));
-  if (petty) petty.selected = true; // cash goes to the till by default
 }
 
 async function apPayConfirm(invoiceId) {
@@ -160,8 +147,7 @@ async function apPayConfirm(invoiceId) {
   try {
     const j = await (await fetch(apAPI + '&action=record_payment_full', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({
       invoice_id: r.id, patient_amount: amount, insurance_amount: 0, insurance_id: r.insurance_id || 0,
-      bank_account_id: parseInt(document.getElementById('ap-pay-account').value), payment_method: document.getElementById('ap-pay-method').value,
-      reference: document.getElementById('ap-pay-ref').value.trim()})})).json();
+      payment_method: document.getElementById('ap-pay-method').value})})).json();
     if (!j.success) { alert(j.message || 'Payment failed'); btn.disabled = false; btn.innerHTML = '<i class="fas fa-check"></i> Confirm payment'; return; }
     document.getElementById('ap-pay-modal').remove();
     alert('✓ Payment of ' + apMoney(amount) + ' recorded' + (amount < Math.round(r.balance) ? ' — still to pay: ' + apMoney(r.balance - amount) : ''));

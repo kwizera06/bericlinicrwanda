@@ -57,7 +57,7 @@ function ensureInvoiceEditLogsTable(PDO $pdo): void {
         $pdo->exec("
             UPDATE invoices
             SET balance = 0
-            WHERE status = 'paid' AND balance != 0
+            WHERE status = 'paid' AND balance != 0 AND rate_due = 0   -- rate_due: owed on a paid bill after a rate change
         ");
         $pdo->exec("
             UPDATE payment_records
@@ -100,7 +100,8 @@ if ($action === 'approvals' || $action === 'approve') {
     // approved = settled today, after a pay-later approval or paid straight away
     $where = ($_GET['show'] ?? '') === 'approved'
         ? "i.balance <= 0 AND (i.approved_at >= CURDATE() OR EXISTS (SELECT 1 FROM payment_records pr WHERE pr.invoice_id = i.id AND pr.status = 'completed' AND pr.payment_date >= CURDATE()))"
-        : "i.balance > 0 AND v.status IN ('open','in_progress')";
+        : "i.balance > 0 AND v.status IN ('open','in_progress') AND NOT EXISTS (SELECT 1 FROM patient_debts pd WHERE pd.invoice_id = i.id AND pd.status = 'outstanding')";
+    ensurePatientDebtsTable($pdo);
     success($pdo->query("SELECT i.id, i.invoice_no, i.total, i.balance, i.paid_amount, i.insurance_id, i.created_at, i.approved_at, i.approval_note,
             v.id AS visit_id, v.visit_no, v.tariff_category, v.payment_type, p.id AS patient_id, p.patient_no,
             CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
@@ -221,14 +222,21 @@ if ($method === 'POST' && $action === 'debt_resolve') {
     $rSeq = ($lastReceipt && preg_match('/(\d+)$/', $lastReceipt, $rm)) ? (int)$rm[1] + 1 : 1;
     $receiptNo = 'RCP-' . date('Ymd') . '-' . str_pad($rSeq, 4, '0', STR_PAD_LEFT);
     $isPaid = $resolution === 'cleared';
+    $hasRbu3 = pr_ensure_receiver($pdo);
 
     $pdo->beginTransaction();
     try {
+        // Reception collects debts too: look again once the bill is locked, so the same money is never recorded twice
+        $pdo->prepare("SELECT id FROM invoices WHERE id = ? FOR UPDATE")->execute([$debt['invoice_id']]);
+        $now = $pdo->prepare("SELECT amount FROM patient_debts WHERE id = ? AND status = 'outstanding' FOR UPDATE");
+        $now->execute([$debtId]);
+        if (round((float)$now->fetchColumn()) !== $amount) throw new RuntimeException('this debt changed just now (a payment was received). Reload the page: nothing was recorded.');
         $pdo->prepare("INSERT INTO payment_records (invoice_id, patient_id, amount_paid, payment_method, payment_date, payment_time, reference_number, receipt_number, status, notes, created_at)
                        VALUES (?,?,?,?,CURDATE(),CURTIME(),?,?,?,?,NOW())")
             ->execute([$debt['invoice_id'], $patientId, $amount, $payMethod, $input['reference'] ?? null, $receiptNo,
                        $isPaid ? 'completed' : 'written_off', 'Finance debt #' . $debtId . ($note ? ': ' . $note : '')]);
         $prId = (int)$pdo->lastInsertId();
+        if ($hasRbu3) $pdo->prepare("UPDATE payment_records SET received_by_user = ? WHERE id = ?")->execute([$userId ?: null, $prId]);
 
         // Dr Cash/Bank (cleared) or Dr Expense (written off) — Cr Patient Receivable
         $pdo->prepare("INSERT INTO journal_entries (entry_date, reference, description, reference_type, reference_id, posted, posted_at, created_at) VALUES (CURDATE(),?,?,?,?,1,NOW(),NOW())")
@@ -247,6 +255,7 @@ if ($method === 'POST' && $action === 'debt_resolve') {
         $pdo->rollBack();
         error('Failed: ' . $e->getMessage());
     }
+    vrTryCloseForInvoice($pdo, (int)$debt['invoice_id']);   // the debt was keeping the visit open
     success(['receipt_no' => $receiptNo], $isPaid ? 'Debt cleared' : 'Debt written off');
 }
 
@@ -458,6 +467,23 @@ function invItemPriceKey(array $it): array {
     if (in_array(strtolower($it['category']), DRUG_CATEGORIES, true)) { $id = (int)($it['item_id'] ?: $it['service_id']); return $id ? ['item', $id] : [null, 0]; }
     return $it['service_id'] ? ['service', (int)$it['service_id']] : [null, 0];
 }
+/** Price of a catalog service for the payer: insurer's agreed price (Insurance Prices) when $insId is set, else the self-pay price.
+ *  $insId is normally the insurer company id; a patient_insurance id is mapped to its company. null = no price set anywhere (keep the sent price). */
+function billRulePrice(PDO $pdo, int $serviceId, int $insId, int $visitId, int $patientId): ?float {
+    $company = 0;
+    if ($insId) {
+        $q = $pdo->prepare("SELECT id FROM insurance_companies WHERE id = ?");
+        $q->execute([$insId]);
+        if ($q->fetchColumn()) $company = $insId;
+        else {
+            $q = $pdo->prepare("SELECT company_id FROM patient_insurance WHERE id = ? AND patient_id = ?");
+            $q->execute([$insId, $patientId]);
+            $company = (int)$q->fetchColumn();
+        }
+    }
+    $p = servicePrice($pdo, $serviceId, $company ?: null, visitTariff($pdo, $visitId, $patientId));
+    return $p > 0 ? $p : null;
+}
 function invItemListPrice(PDO $pdo, ?string $kind, int $id, int $companyId): ?float {
     if (!$kind) return null;
     $q = $pdo->prepare($kind === 'item' ? "SELECT price FROM item_insurance_prices WHERE item_id = ? AND insurance_id = ? LIMIT 1"
@@ -474,8 +500,32 @@ function invCanEditPaid(PDO $pdo): bool {
     $st->execute([$uid, $uid]);
     return (bool)array_intersect(['admin', 'administrator', 'isadmin', 'receptionist'], array_map('strtolower', $st->fetchAll(PDO::FETCH_COLUMN)));
 }
+/** Who entered an invoice line: its own author, else the person who raised the invoice (every billing action makes its own invoice). */
+function invLineAuthorId(PDO $pdo, array $line): int {
+    if (!empty($line['ordered_by'])) return (int)$line['ordered_by'];
+    if (isset($line['added_by']) && ctype_digit((string)$line['added_by']) && (int)$line['added_by']) return (int)$line['added_by'];
+    if (array_key_exists('inv_created_by', $line)) return (int)$line['inv_created_by'];
+    $q = $pdo->prepare("SELECT created_by FROM invoices WHERE id = ?");
+    $q->execute([(int)($line['invoice_id'] ?? 0)]);
+    return (int)$q->fetchColumn();
+}
+/** Only the person who entered a line may change or delete it (administrators may correct any line). Stops the request otherwise. */
+function invRequireLineOwner(PDO $pdo, array $line, bool $pricingUnpriced = false): void {
+    $uid = (int)($_SESSION['user_id'] ?? 0);
+    if (isUserAdmin($pdo)) return;
+    // A line entered at 0 RWF (no price in the catalog) is priced by billing staff: setting its price is allowed, deleting it is not
+    if ($pricingUnpriced && (float)($line['unit_price'] ?? 1) <= 0) return;
+    $author = invLineAuthorId($pdo, $line);
+    if ($author === $uid && $uid) return;
+    if ($pdo->inTransaction()) $pdo->rollBack();
+    $n = '';
+    if ($author) { $u = $pdo->prepare("SELECT TRIM(CONCAT(COALESCE(first_name,''),' ',COALESCE(last_name,''))) FROM users WHERE id = ?"); $u->execute([$author]); $n = (string)$u->fetchColumn(); }
+    error($n !== ''
+        ? '"' . ($line['description'] ?? 'This line') . "\" was entered by $n. Only $n (or an administrator) can change or delete it."
+        : '"' . ($line['description'] ?? 'This line') . '" has no recorded author. Only an administrator can change or delete it.', 403);
+}
 function invItemLoad(PDO $pdo, int $itemId): array {
-    $q = $pdo->prepare("SELECT ii.*, i.patient_id, i.visit_id, i.invoice_no, i.status AS inv_status, i.paid_amount AS inv_paid, i.payment_type, i.insurance_id
+    $q = $pdo->prepare("SELECT ii.*, i.patient_id, i.visit_id, i.invoice_no, i.status AS inv_status, i.paid_amount AS inv_paid, i.payment_type, i.insurance_id, i.created_by AS inv_created_by
                         FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE ii.id = ?");
     $q->execute([$itemId]);
     $it = $q->fetch(PDO::FETCH_ASSOC);
@@ -534,7 +584,8 @@ if ($method === 'POST' && $action === 'set_item_insurance_price') {
         // 2) this invoice: the line becomes insured at that price; a self-pay invoice becomes an insurance invoice
         $keyCol = $kind === 'item' ? "COALESCE(item_id, service_id)" : "service_id";
         $setLine = "UPDATE invoice_items SET unit_price = ?, insurance_price = ?, patient_topup = 0, apply_insurance = 1, total = GREATEST(0, quantity * ? - discount)";
-        $pdo->prepare("$setLine WHERE invoice_id = ? AND $keyCol = ?")->execute([$price, $price, $price, (int)$it['invoice_id'], $keyId]);
+        if ((int)$it['is_private']) throw new RuntimeException('This item is charged as private. Give it back to the insurance first.');
+        $pdo->prepare("$setLine WHERE invoice_id = ? AND $keyCol = ? AND is_private = 0")->execute([$price, $price, $price, (int)$it['invoice_id'], $keyId]);
         $touched = [(int)$it['invoice_id']];
         if (invItemCompanyId($pdo, $it) !== $companyId) {
             $pi = $pdo->prepare("SELECT id FROM patient_insurance WHERE patient_id = ? AND company_id = ? AND status = 'active' ORDER BY is_primary DESC, id DESC LIMIT 1");
@@ -553,7 +604,7 @@ if ($method === 'POST' && $action === 'set_item_insurance_price') {
                   AND LOWER(x.category) " . ($kind === 'item' ? "IN ($drugs)" : "NOT IN ($drugs, 'tariff_adjustment')") . "
                   AND NOT EXISTS (SELECT 1 FROM payment_records pr WHERE pr.invoice_id = i.id AND pr.status IN ('completed','written_off'))");
             $sel->execute([(int)$it['invoice_id'], $companyId, $keyId]);
-            $upd = $pdo->prepare("$setLine WHERE invoice_id = ? AND $keyCol = ?");
+            $upd = $pdo->prepare("$setLine WHERE invoice_id = ? AND $keyCol = ? AND is_private = 0");
             foreach ($sel->fetchAll(PDO::FETCH_COLUMN) as $oid) { $upd->execute([$price, $price, $price, (int)$oid, $keyId]); $touched[] = (int)$oid; $others++; }
         }
         foreach ($touched as $tid) recalcInvoice($pdo, $tid);   // totals, patient/insurance split and the journal entry
@@ -570,9 +621,10 @@ foreach (['edit_item', 'delete_item'] as $__a) if ($method === 'POST' && $action
     if ($reason === '') error('A reason is required', 422);
     if (!invCanEditPaid($pdo)) error('Only an admin or receptionist can edit or delete invoice lines', 403);
     $it = invItemLoad($pdo, (int)($input['item_id'] ?? 0));
-    $invId = (int)$it['invoice_id'];
     $isEdit = $__a === 'edit_item';
     $price = round((float)($input['price'] ?? -1), 2);
+    invRequireLineOwner($pdo, $it, $isEdit && $price > 0); // nobody changes or deletes a line someone else entered (but anyone billing may price a 0 RWF line)
+    $invId = (int)$it['invoice_id'];
     if ($isEdit && $price < 0) error('Enter a valid price', 422);
     ensureInvoiceEditLogsTable($pdo);
     $pdo->beginTransaction();
@@ -582,6 +634,8 @@ foreach (['edit_item', 'delete_item'] as $__a) if ($method === 'POST' && $action
                 ->execute([$price, $price, $price, (int)$it['id']]);
             $summary = "{$it['description']}: " . number_format((float)$it['unit_price']) . " → " . number_format($price) . " RWF";
         } else {
+            require_once __DIR__ . '/../../includes/stock.php';
+            stock_return_nurse_line($pdo, (int)$it['id']);   // a nurse's medicine / consumable goes back to its store
             $pdo->prepare("DELETE FROM invoice_items WHERE id = ?")->execute([(int)$it['id']]);
             $summary = "Line deleted: {$it['description']} (" . number_format((float)$it['total']) . " RWF)";
         }
@@ -645,6 +699,73 @@ if ($method === 'POST' && $action === 'set_item_cash_price') {
     success(['price' => $price], 'Standard price saved: ' . number_format($price) . ' RWF');
 }
 
+// Receptionist / cashier (and admin, accountant): may charge an item as private and change the insurance rate, also on a paid bill
+function invCanRate(PDO $pdo): bool {
+    if (invCanEditPaid($pdo)) return true;
+    $uid = (int)($_SESSION['user_id'] ?? 0);
+    $st = $pdo->prepare("SELECT r.slug FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ? UNION SELECT role FROM users WHERE id = ?");
+    $st->execute([$uid, $uid]);
+    return (bool)array_intersect(['cashier', 'accountant'], array_map('strtolower', $st->fetchAll(PDO::FETCH_COLUMN)));
+}
+function invRateLog(PDO $pdo, int $invId, string $type, string $summary, string $reason): void {
+    $uid = (int)($_SESSION['user_id'] ?? 0);
+    $un = $pdo->prepare("SELECT TRIM(CONCAT(COALESCE(first_name,''),' ',COALESCE(last_name,''))) FROM users WHERE id = ?"); $un->execute([$uid]);
+    $pdo->prepare("INSERT INTO invoice_edit_logs (invoice_id, user_id, user_name, action_type, edit_summary, edit_reason, ip_address, created_at) VALUES (?,?,?,?,?,?,?,NOW())")
+        ->execute([$invId, $uid ?: null, $un->fetchColumn() ?: "User #$uid", $type, $summary, $reason, $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1']);
+}
+
+// GET action=item_private_options&item_id= — price now and self-pay price of an invoice line
+if ($method === 'GET' && $action === 'item_private_options') {
+    $q = $pdo->prepare("SELECT ii.*, i.visit_id, i.patient_id, i.invoice_no, i.status AS inv_status, i.payment_type IN ('insurance','mixed') AS insured FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE ii.id = ?");
+    $q->execute([(int)($_GET['item_id'] ?? 0)]);
+    $it = $q->fetch(PDO::FETCH_ASSOC);
+    if (!$it) error('Invoice line not found', 404);
+    success(['description' => inv_no_share_note((string)$it['description']), 'invoice_no' => $it['invoice_no'], 'status' => $it['inv_status'], 'insured' => (bool)$it['insured'], 'unit_price' => (float)$it['unit_price'],
+             'private_price' => invPrivatePrice($pdo, $it, (int)$it['visit_id'], (int)$it['patient_id'])]);
+}
+
+// POST action=set_item_private {item_ids[], private: 1|0} — charge items of an insured patient as private (patient pays 100%), or undo it
+if ($method === 'POST' && $action === 'set_item_private') {
+    if (!invCanRate($pdo)) error('Only the receptionist, cashier or an admin can charge an item as private', 403);
+    $input = json_decode(file_get_contents('php://input'), true) ?? [];
+    $on = !empty($input['private']);
+    ensureInvoiceEditLogsTable($pdo);
+    ensurePatientDebtsTable($pdo);
+    $pdo->beginTransaction();
+    try {
+        $r = invSetPrivate($pdo, (array)($input['item_ids'] ?? []), $on);
+        $undone = $r['insured'] ? 'Given back to the insurance' : 'Private mark removed';
+        $summary = ($on ? 'Charged as PRIVATE: ' : "$undone: ") . implode(', ', $r['names']);
+        invRateLog($pdo, $r['invoice_id'], $on ? 'item_private' : 'item_insured', $summary, $on ? 'Charged as private' : 'Private charge undone');
+        log_activity($pdo, 'UPDATE', 'invoices', "$summary on invoice {$r['invoice_no']}", $r['invoice_id'], $r['invoice_no']);
+        $pdo->commit();
+    } catch (Throwable $e) { if ($pdo->inTransaction()) $pdo->rollBack(); error($e->getMessage(), $e instanceof RuntimeException ? 409 : 500); }
+    success($r, ($on ? 'Charged as private' : $undone) . ((float)$r['balance'] > 0 ? '. The patient still owes ' . number_format((float)$r['balance']) . ' RWF on this invoice.' : ''));
+}
+
+// POST action=set_visit_rate {visit_id, coverage_percent, reason} — insurance rate of this visit, also when it is paid (paid bills stay Paid)
+if ($method === 'POST' && $action === 'set_visit_rate') {
+    if (!invCanRate($pdo)) error('Only the receptionist, cashier or an admin can change the insurance rate', 403);
+    $input = json_decode(file_get_contents('php://input'), true) ?? [];
+    $cov = $input['coverage_percent'] ?? '';
+    if (!is_numeric($cov) || $cov < 0 || $cov > 100) error('The insurance must cover between 0 and 100%', 422);
+    $reason = trim((string)($input['reason'] ?? ''));
+    if ($reason === '') error('A reason is required', 422);
+    ensureInvoiceEditLogsTable($pdo);
+    ensurePatientDebtsTable($pdo);
+    $pdo->beginTransaction();
+    try {
+        $r = invSetWholeVisitRate($pdo, (int)($input['visit_id'] ?? 0), round(100 - (float)$cov, 2), $reason, (int)($_SESSION['user_id'] ?? 0));
+        $summary = 'Insurance rate of the visit: ' . (100 - $r['old_copay']) . '% → ' . (float)$cov . '%';
+        foreach ($r['invoices'] as $b) invRateLog($pdo, $b['id'], 'insurance_rate', $summary, $reason);
+        log_activity($pdo, 'UPDATE', 'invoices', "$summary (" . implode(', ', array_column($r['invoices'], 'invoice_no')) . ") — $reason", $r['visit_id']);
+        $pdo->commit();
+    } catch (Throwable $e) { if ($pdo->inTransaction()) $pdo->rollBack(); error($e->getMessage(), $e instanceof RuntimeException ? 409 : 500); }
+    success($r, 'Insurance now covers ' . (float)$cov . '% of this visit'
+        . ($r['due'] > 0 ? '. The patient owes ' . number_format($r['due']) . ' RWF more on paid invoices (they stay in Paid)' : '')
+        . ($r['refund'] > 0 ? '. The patient paid ' . number_format($r['refund']) . ' RWF too much: use "Record refund" on the invoice.' : ''));
+}
+
 // POST action=assign_invoice_insurance {invoice_id, pi_id} — pick which of the visit's insurers covers this invoice
 if ($method === 'POST' && $action === 'assign_invoice_insurance') {
     $input = json_decode(file_get_contents('php://input'), true) ?? [];
@@ -662,6 +783,10 @@ if ($method === 'POST' && $action === 'assign_invoice_insurance') {
     if ($piId === 0) $pick = ['company_name' => 'Self pay'];
     else foreach ($insurers as $r) if ((int)$r['pi_id'] === $piId) $pick = $r;
     if (!$pick) error('Insurer does not belong to this visit', 422);
+    if ($piId !== 0) {
+        $pv = $pdo->prepare("SELECT COUNT(*) FROM invoice_items WHERE invoice_id = ? AND is_private = 0"); $pv->execute([$invId]);
+        if (!(int)$pv->fetchColumn()) error('Every item of this invoice is charged as private. Give an item back to the insurance first.', 409);
+    }
 
     $pdo->beginTransaction();
     try {
@@ -681,11 +806,11 @@ if ($method === 'POST' && $action === 'assign_invoice_insurance') {
         } else {
             $pdo->prepare("UPDATE invoices SET payment_type = 'insurance', insurance_id = ?, ins_assigned = 1 WHERE id = ?")->execute([$piId, $invId]);
             // Coming back from self pay: insure the lines again
-            if ($inv['payment_type'] === 'self_pay') $pdo->prepare("UPDATE invoice_items SET apply_insurance = 1 WHERE invoice_id = ? AND LOWER(category) <> 'tariff_adjustment'")->execute([$invId]);
+            if ($inv['payment_type'] === 'self_pay') $pdo->prepare("UPDATE invoice_items SET apply_insurance = 1 WHERE invoice_id = ? AND LOWER(category) <> 'tariff_adjustment' AND is_private = 0")->execute([$invId]);
             // Re-price with the chosen insurer's agreed prices (items it has no price for keep their current price)
             $pdo->prepare("UPDATE invoice_items ii JOIN insurance_procedure_prices ipp ON ipp.service_id = ii.service_id AND ipp.insurance_id = ?
                            SET ii.unit_price = ipp.price, ii.insurance_price = ipp.price, ii.apply_insurance = 1, ii.total = GREATEST(0, ii.quantity * ipp.price - ii.discount)
-                           WHERE ii.invoice_id = ?")->execute([(int)$pick['company_id'], $invId]);
+                           WHERE ii.invoice_id = ? AND ii.is_private = 0")->execute([(int)$pick['company_id'], $invId]);
         }
         recalcInvoice($pdo, $invId);
         log_activity($pdo, 'UPDATE', 'invoices', 'Invoice #' . $invId . ' assigned to ' . $pick['company_name'], $invId);
@@ -703,7 +828,7 @@ if ($method === 'GET' && $action === 'sales_report') {
     $care = ($_GET['care'] ?? '') === 'hosp' ? "AND $hosp" : "AND NOT $hosp";
     $un = "TRIM(CONCAT(COALESCE(%s.first_name,''),' ',COALESCE(%s.last_name,'')))";
     $q = $pdo->prepare("
-        SELECT i.id, i.invoice_no, i.patient_id, i.insurance_id, i.payment_type, i.total, i.paid_amount, i.payment_method, i.created_at,
+        SELECT i.id, i.invoice_no, i.patient_id, i.insurance_id, i.payment_type, i.total, i.paid_amount, i.payment_method, i.created_at, i.beri_share,
                COALESCE(i.department_id, v.department_id, 0) AS dept_id, p.first_name, p.last_name,
                COALESCE(NULLIF(" . sprintf($un,'ud','ud') . ",''), NULLIF(v.doctor_name,''), NULLIF(" . sprintf($un,'uv','uv') . ",''), '') AS doctor,
                COALESCE(NULLIF(" . sprintf($un,'uc','uc') . ",''), NULLIF(" . sprintf($un,'ur','ur') . ",''), '') AS cashier,
@@ -728,25 +853,42 @@ if ($method === 'GET' && $action === 'sales_report') {
         $total = round((float)$r['total']);
         $insured = in_array($r['payment_type'], ['insurance', 'mixed'], true);
         $insAmt = 0;
-        if ($insured) $insAmt = max(0, $total - invoicePatientShare($pdo, (int)$r['id'], getPatientCopayPercentage($pdo, (int)$r['patient_id'], $r['insurance_id'] ? (int)$r['insurance_id'] : null), (float)$total));
+        if ($insured) $insAmt = max(0, $total - invoicePatientShare($pdo, (int)$r['id'], invoiceCopay($pdo, (int)$r['id']), (float)$total));
         $cash = (int)$r['n_rec'] > 0 ? round((float)$r['rec_paid']) : ($r['payment_method'] === 'unpaid' ? 0 : round((float)$r['paid_amount']));
+        // items of an insured patient charged as private
+        $pvq = $pvq ?? $pdo->prepare("SELECT description, total FROM invoice_items WHERE invoice_id = ? AND is_private = 1 ORDER BY id");
+        $pvq->execute([(int)$r['id']]);
+        $pvLines = $pvq->fetchAll(PDO::FETCH_ASSOC);
+        $pvAmt = round(array_sum(array_column($pvLines, 'total')));
+        $pvNames = array_column($pvLines, 'description');
         // one row per patient + department: same department = summed, different departments stay separate rows
         $k = $r['patient_id'] . '|' . $r['dept_id'];
         $ins = ($insured && $r['company']) ? $r['company'] : 'private';
+        if ($pvLines && $ins !== 'private') $ins .= ', private';   // so the "private" filter finds it
+        // BERI employee with another insurer: the part BERI covers is its own row, under BERI insurance
+        if (($beri = round((float)$r['beri_share'])) > 0) {
+            $total -= $beri; $insAmt = max(0, $insAmt - $beri);
+            $bk = $k . '|beri';
+            if (isset($rows[$bk])) { $rows[$bk]['invoice_no'] .= ', ' . $r['invoice_no']; $rows[$bk]['total'] += $beri; $rows[$bk]['insurance_amount'] += $beri; }
+            else $rows[$bk] = ['invoice_no' => $r['invoice_no'], 'first_name' => $r['first_name'], 'last_name' => $r['last_name'], 'doctor' => $r['doctor'], 'cashier' => $r['cashier'],
+                'insurance' => beri_insurer_name($pdo), 'total' => $beri, 'insurance_amount' => $beri, 'private_amount' => 0, 'private_items' => [], 'cash' => 0, 'debt' => 0,
+                'date' => substr($r['created_at'], 0, 10), 'time' => substr($r['created_at'], 11, 8)];
+        }
         $debt = max(0, $total - $insAmt - $cash);
         if (!isset($rows[$k])) {
             $rows[$k] = [
                 'invoice_no' => $r['invoice_no'], 'first_name' => $r['first_name'], 'last_name' => $r['last_name'],
                 'doctor' => $r['doctor'], 'cashier' => $r['cashier'], 'insurance' => $ins,
-                'total' => $total, 'insurance_amount' => $insAmt, 'cash' => $cash, 'debt' => $debt,
+                'total' => $total, 'insurance_amount' => $insAmt, 'private_amount' => $pvAmt, 'private_items' => $pvNames, 'cash' => $cash, 'debt' => $debt,
                 'date' => substr($r['created_at'], 0, 10), 'time' => substr($r['created_at'], 11, 8),   // newest invoice (rows are DESC)
             ];
             continue;
         }
         $g =& $rows[$k];
         $g['invoice_no'] .= ', ' . $r['invoice_no'];
-        foreach (['doctor' => $r['doctor'], 'cashier' => $r['cashier'], 'insurance' => $ins] as $f => $v)
+        foreach (array_merge([['doctor', $r['doctor']], ['cashier', $r['cashier']]], array_map(fn($x) => ['insurance', $x], explode(', ', $ins))) as [$f, $v])
             if ($v !== '' && !in_array($v, explode(', ', $g[$f]), true)) $g[$f] = $g[$f] === '' ? $v : $g[$f] . ', ' . $v;
+        $g['private_amount'] += $pvAmt; $g['private_items'] = array_merge($g['private_items'], $pvNames);
         $g['total'] += $total; $g['insurance_amount'] += $insAmt; $g['cash'] += $cash; $g['debt'] += $debt;
         unset($g);
     }
@@ -755,10 +897,11 @@ if ($method === 'GET' && $action === 'sales_report') {
 
 // Months (YYYY-MM, given year) that still have unpaid invoices for one care type: red dot in the month dropdown
 if ($method === 'GET' && $action === 'care_months') {
+    ensurePatientDebtsTable($pdo);
     $care = ($_GET['care'] ?? '') === 'hosp' ? 'EXISTS' : 'NOT EXISTS';
     $y = (int)($_GET['year'] ?? date('Y'));
     $q = $pdo->prepare("SELECT DISTINCT DATE_FORMAT(v.visit_date, '%Y-%m') FROM invoices i JOIN visits v ON v.id = i.visit_id
-        WHERE i.status IN ('issued','partial','draft') AND YEAR(v.visit_date) = ? AND $care (SELECT 1 FROM bed_assignments b WHERE b.visit_id = v.id)");
+        WHERE i.status IN ('issued','partial','draft') AND NOT EXISTS (SELECT 1 FROM patient_debts pd WHERE pd.invoice_id = i.id AND pd.status = 'outstanding') AND YEAR(v.visit_date) = ? AND $care (SELECT 1 FROM bed_assignments b WHERE b.visit_id = v.id)");
     $q->execute([$y]);
     success($q->fetchAll(PDO::FETCH_COLUMN));
 }
@@ -766,14 +909,143 @@ if ($method === 'GET' && $action === 'care_months') {
 
 // Badge counts for the OPD / Hospitalization switch: visits with unpaid (pending or partial) invoices
 if ($method === 'GET' && $action === 'care_counts') {
+    ensurePatientDebtsTable($pdo);
     $row = $pdo->query("
         SELECT COUNT(DISTINCT CASE WHEN b.visit_id IS NULL THEN v.id END) AS opd,
                COUNT(DISTINCT CASE WHEN b.visit_id IS NOT NULL THEN v.id END) AS hosp
         FROM invoices i
         JOIN visits v ON v.id = i.visit_id
         LEFT JOIN (SELECT DISTINCT visit_id FROM bed_assignments) b ON b.visit_id = v.id
-        WHERE i.status IN ('issued','partial','draft')")->fetch(PDO::FETCH_ASSOC);
-    success(['opd' => (int)$row['opd'], 'hosp' => (int)$row['hosp']]);
+        WHERE i.status IN ('issued','partial','draft') AND i.total > 0
+          AND NOT EXISTS (SELECT 1 FROM patient_debts pd WHERE pd.invoice_id = i.id AND pd.status = 'outstanding')")->fetch(PDO::FETCH_ASSOC); // 0 RWF invoices: nothing to collect; bills in Debt are counted apart
+    $debtVisits = (int)$pdo->query("SELECT COUNT(DISTINCT i.visit_id) FROM patient_debts d JOIN invoices i ON i.id = d.invoice_id WHERE d.status = 'outstanding' AND i.status <> 'cancelled'")->fetchColumn();
+    success(['opd' => (int)$row['opd'], 'hosp' => (int)$row['hosp'], 'debt' => $debtVisits]);
+}
+
+// ===== Cancel a visit from Invoicing (reception) =====
+// Cancel: all the visit's invoices -> cancelled (out of the ledger), visit -> cancelled. It stays listed under Pending as
+// "Cancelled" for 12 hours, when it can be reopened (invoices and visit back exactly as they were). After 12 hours it is final.
+// Refused when any money was received on the visit (refund first) or an invoice was deferred to debt.
+if (!function_exists('vc_hours')) { function vc_hours(): int { return 12; } }
+if (!function_exists('vc_schema')) { function vc_schema(PDO $pdo): void {
+    static $done = false;
+    if ($done) return;
+    $done = true;
+    $pdo->exec("CREATE TABLE IF NOT EXISTS visit_cancellations (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        visit_id INT NOT NULL,
+        prev_status VARCHAR(20) NOT NULL,
+        invoices TEXT NOT NULL,
+        reason VARCHAR(255) NOT NULL,
+        cancelled_by INT NULL,
+        cancelled_at DATETIME NOT NULL,
+        expires_at DATETIME NOT NULL,
+        reopened_by INT NULL,
+        reopened_at DATETIME NULL,
+        INDEX idx_vc_visit (visit_id),
+        INDEX idx_vc_open (reopened_at, expires_at)
+    )");
+} }
+if (!function_exists('vc_can')) { function vc_can(PDO $pdo): void {
+    $roles = function_exists('lf_roles') ? lf_roles($pdo, (int)($_SESSION['user_id'] ?? 0)) : [];
+    if (!array_intersect($roles, ['receptionist', 'cashier', 'admin', 'administrator'])) error('Only reception can cancel or reopen a visit', 403);
+} }
+
+if ($method === 'POST' && $action === 'cancel_visit') {
+    vc_can($pdo); vc_schema($pdo);
+    $input = json_decode(file_get_contents('php://input'), true) ?? [];
+    $visitId = (int)($input['visit_id'] ?? 0);
+    $reason = trim((string)($input['reason'] ?? ''));
+    if (!$visitId) error('visit_id required', 422);
+    if ($reason === '') error('Give the reason for cancelling', 422);
+    $v = $pdo->prepare("SELECT id, visit_no, status FROM visits WHERE id = ?");
+    $v->execute([$visitId]);
+    $visit = $v->fetch(PDO::FETCH_ASSOC);
+    if (!$visit) error('Visit not found', 404);
+    if ($visit['status'] === 'cancelled') error('This visit is already cancelled', 409);
+
+    $iq = $pdo->prepare("SELECT id, status, paid_amount FROM invoices WHERE visit_id = ? AND status <> 'cancelled'");
+    $iq->execute([$visitId]);
+    $invs = $iq->fetchAll(PDO::FETCH_ASSOC);
+    $ids = array_map('intval', array_column($invs, 'id'));
+    if ($ids) {
+        $in = implode(',', $ids);
+        $money = (float)$pdo->query("SELECT COALESCE(SUM(amount_paid),0) FROM payment_records WHERE invoice_id IN ($in) AND status = 'completed'")->fetchColumn();
+        if ($money > 0 || array_sum(array_map('floatval', array_column($invs, 'paid_amount'))) > 0)
+            error('Money was already received on this visit (' . number_format($money) . ' RWF). Refund it first, then cancel.', 409);
+        ensurePatientDebtsTable($pdo);
+        if ((int)$pdo->query("SELECT COUNT(*) FROM patient_debts WHERE invoice_id IN ($in) AND status = 'outstanding'")->fetchColumn()
+            + (int)$pdo->query("SELECT COUNT(*) FROM payment_records WHERE invoice_id IN ($in) AND status = 'pending'")->fetchColumn())
+            error('An invoice of this visit was deferred (debt). Settle or remove the debt first.', 409);
+    }
+
+    $uid = (int)($_SESSION['user_id'] ?? 0) ?: null;
+    $pdo->beginTransaction();
+    try {
+        if ($ids) $pdo->exec("UPDATE invoices SET status = 'cancelled' WHERE id IN (" . implode(',', $ids) . ")");
+        $pdo->prepare("UPDATE visits SET status = 'cancelled', cancelled_by = ?, cancelled_at = NOW() WHERE id = ?")->execute([$uid, $visitId]);
+        $pdo->prepare("INSERT INTO visit_cancellations (visit_id, prev_status, invoices, reason, cancelled_by, cancelled_at, expires_at)
+                       VALUES (?, ?, ?, ?, ?, NOW(), DATE_ADD(NOW(), INTERVAL " . vc_hours() . " HOUR))")
+            ->execute([$visitId, $visit['status'], json_encode(array_map(fn($i) => ['id' => (int)$i['id'], 'status' => $i['status']], $invs)), mb_substr($reason, 0, 255), $uid]);
+        $pdo->commit();
+    } catch (Throwable $e) { $pdo->rollBack(); error('Could not cancel: ' . $e->getMessage()); }
+    foreach ($ids as $iid) fin_post_invoice_safe($pdo, $iid);   // cancelled invoices leave the ledger
+    log_activity($pdo, 'UPDATE', 'visits', 'Visit cancelled from Invoicing: ' . $visit['visit_no'] . ' (' . count($ids) . ' invoice(s)) — ' . $reason, $visitId, $visit['visit_no']);
+    success(['hours' => vc_hours()], 'Visit cancelled. It can be reopened for ' . vc_hours() . ' hours.');
+}
+
+if ($method === 'POST' && $action === 'reopen_visit') {
+    vc_can($pdo); vc_schema($pdo);
+    $input = json_decode(file_get_contents('php://input'), true) ?? [];
+    $visitId = (int)($input['visit_id'] ?? 0);
+    $q = $pdo->prepare("SELECT c.*, v.visit_no, v.status vstatus, (c.expires_at > NOW()) still_open FROM visit_cancellations c JOIN visits v ON v.id = c.visit_id
+                        WHERE c.visit_id = ? AND c.reopened_at IS NULL ORDER BY c.id DESC LIMIT 1");
+    $q->execute([$visitId]);
+    $c = $q->fetch(PDO::FETCH_ASSOC);
+    if (!$c) error('No cancellation to reopen for this visit', 404);
+    if (!(int)$c['still_open']) error('More than ' . vc_hours() . ' hours have passed: this cancellation is final and cannot be reopened.', 409);
+    if ($c['vstatus'] !== 'cancelled') error('This visit is not cancelled any more', 409);
+
+    $prev = json_decode($c['invoices'], true) ?: [];
+    $uid = (int)($_SESSION['user_id'] ?? 0) ?: null;
+    $pdo->beginTransaction();
+    try {
+        $up = $pdo->prepare("UPDATE invoices SET status = ? WHERE id = ? AND visit_id = ? AND status = 'cancelled'");
+        foreach ($prev as $p) $up->execute([$p['status'], (int)$p['id'], $visitId]);
+        $pdo->prepare("UPDATE visits SET status = ?, cancelled_by = NULL, cancelled_at = NULL WHERE id = ?")->execute([$c['prev_status'], $visitId]);
+        $pdo->prepare("UPDATE visit_cancellations SET reopened_by = ?, reopened_at = NOW() WHERE id = ?")->execute([$uid, $c['id']]);
+        $pdo->commit();
+    } catch (Throwable $e) { $pdo->rollBack(); error('Could not reopen: ' . $e->getMessage()); }
+    foreach ($prev as $p) fin_post_invoice_safe($pdo, (int)$p['id']);   // invoices back in the ledger
+    log_activity($pdo, 'UPDATE', 'visits', 'Cancelled visit reopened: ' . $c['visit_no'], $visitId, $c['visit_no']);
+    success(null, 'Visit reopened');
+}
+
+// Visits cancelled less than 12 hours ago (still reopenable), shown on top of the Pending list
+if ($method === 'GET' && $action === 'cancelled_visits') {
+    vc_schema($pdo);
+    $where = ["c.reopened_at IS NULL", "c.expires_at > NOW()", "v.status = 'cancelled'"]; $params = [];
+    if (($_GET['care'] ?? '') === 'hosp') $where[] = 'EXISTS (SELECT 1 FROM bed_assignments b WHERE b.visit_id = v.id)';
+    elseif (($_GET['care'] ?? '') === 'opd') $where[] = 'NOT EXISTS (SELECT 1 FROM bed_assignments b WHERE b.visit_id = v.id)';
+    $search = trim($_GET['search'] ?? '');
+    if ($search !== '') { $where[] = "(p.first_name LIKE ? OR p.last_name LIKE ? OR p.patient_no LIKE ? OR v.visit_no LIKE ? OR p.phone LIKE ?)"; $s = "%$search%"; array_push($params, $s, $s, $s, $s, $s); }
+    $st = $pdo->prepare("SELECT c.visit_id, c.reason, c.cancelled_at, c.invoices, TIMESTAMPDIFF(SECOND, NOW(), c.expires_at) AS seconds_left,
+            v.visit_no, v.visit_date, v.payment_type AS visit_payment_type, p.id AS patient_id, p.first_name, p.last_name, p.patient_no, p.date_of_birth, p.phone AS patient_phone,
+            TRIM(CONCAT(COALESCE(u.first_name,''),' ',COALESCE(u.last_name,''))) AS cancelled_by_name
+        FROM visit_cancellations c JOIN visits v ON v.id = c.visit_id JOIN patients p ON p.id = v.patient_id LEFT JOIN users u ON u.id = c.cancelled_by
+        WHERE " . implode(' AND ', $where) . " ORDER BY c.cancelled_at DESC LIMIT 200");
+    $st->execute($params);
+    $rows = $st->fetchAll(PDO::FETCH_ASSOC);
+    $tq = $pdo->prepare("SELECT COALESCE(SUM(total),0) FROM invoices WHERE id = ?");
+    foreach ($rows as &$r) {
+        $ids = array_map(fn($x) => (int)$x['id'], json_decode($r['invoices'], true) ?: []);
+        $r['invoice_count'] = count($ids);
+        $sum = 0; foreach ($ids as $iid) { $tq->execute([$iid]); $sum += (float)$tq->fetchColumn(); }
+        $r['total_amount'] = round($sum);
+        unset($r['invoices']);
+    }
+    unset($r);
+    success($rows);
 }
 
 if ($method === 'GET' && $action === 'visits_billing') {
@@ -781,8 +1053,13 @@ if ($method === 'GET' && $action === 'visits_billing') {
     $dateTo    = $_GET['date_to']   ?? '';
     $statusFilter = $_GET['inv_status'] ?? 'pending'; // pending | paid | all
     $search    = trim($_GET['search'] ?? '');
+    // view=overview: the single Invoicing list. Every visit of the period (also those with nothing billed yet), each with its
+    // payment status: none (nothing to pay yet) / pending / partial / paid. Cancelled visits are listed apart (cancelled_visits).
+    $overview  = ($_GET['view'] ?? '') === 'overview';
+    if ($overview) $statusFilter = 'all';
 
     $where = ["v.visit_date >= '1970-01-01'"]; // always true base
+    if ($overview) $where[] = "v.status <> 'cancelled'";
     $params = [];
 
     // a visit also matches when one of its invoices was created in the range (orders added on a later day)
@@ -804,9 +1081,9 @@ if ($method === 'GET' && $action === 'visits_billing') {
     }
 
     if ($search) {
-        $where[] = "(p.first_name LIKE ? OR p.last_name LIKE ? OR p.patient_no LIKE ? OR v.visit_no LIKE ?)";
+        $where[] = "(p.first_name LIKE ? OR p.last_name LIKE ? OR p.patient_no LIKE ? OR v.visit_no LIKE ? OR p.phone LIKE ? OR CONCAT(p.first_name,' ',p.last_name) LIKE ? OR CONCAT(p.last_name,' ',p.first_name) LIKE ?)";
         $s = "%$search%";
-        $params = array_merge($params, [$s, $s, $s, $s]);
+        $params = array_merge($params, [$s, $s, $s, $s, $s, $s, $s]);
     }
 
     $ws = 'WHERE ' . implode(' AND ', $where);
@@ -816,6 +1093,7 @@ if ($method === 'GET' && $action === 'visits_billing') {
             v.id AS visit_id,
             v.visit_no,
             v.visit_date,
+            v.visit_time,
             v.payment_type AS visit_payment_type,
             p.id AS patient_id,
             p.first_name,
@@ -825,6 +1103,7 @@ if ($method === 'GET' && $action === 'visits_billing') {
             p.phone AS patient_phone,
             COALESCE(ic.name, ic2.name, ic3.name) AS company_name,
             COALESCE(
+                MAX(" . rateSql('v.id', 'v.insurance_id', 'v.patient_id') . "),
                 MAX(COALESCE(ip_chk.copayment_percentage, ip2_chk.copayment_percentage, ip3_chk.copayment_percentage)),
                 (SELECT copayment_percentage FROM insurance_packages WHERE company_id = COALESCE(ic.id, ic2.id, ic3.id) AND status = 'active' ORDER BY id ASC LIMIT 1),
                 100
@@ -848,7 +1127,7 @@ if ($method === 'GET' && $action === 'visits_billing') {
             ), 0) AS total_balance
         FROM visits v
         JOIN patients p ON p.id = v.patient_id
-        JOIN invoices i ON i.visit_id = v.id AND i.status != 'cancelled'
+        " . ($overview ? 'LEFT JOIN' : 'JOIN') . " invoices i ON i.visit_id = v.id AND i.status != 'cancelled'
         LEFT JOIN users uc ON uc.id = i.created_by
         LEFT JOIN users ur ON ur.id = i.payment_received_by
         LEFT JOIN patient_insurance pi ON pi.id = v.insurance_id AND pi.patient_id = v.patient_id
@@ -861,9 +1140,9 @@ if ($method === 'GET' && $action === 'visits_billing') {
         LEFT JOIN insurance_companies ic3 ON ic3.id = pi3.company_id AND pi.id IS NULL AND pi2.id IS NULL
         LEFT JOIN insurance_packages ip3_chk ON ip3_chk.id = pi3.package_id AND pi.id IS NULL AND pi2.id IS NULL
         $ws
-        GROUP BY v.id, v.visit_no, v.visit_date, v.payment_type, p.id, p.first_name, p.last_name, p.patient_no, p.date_of_birth, p.phone, ic.name, ic2.name, ic3.name, ic.id, ic2.id, ic3.id
-        HAVING COUNT(DISTINCT i.id) > 0
-        ORDER BY v.visit_date DESC, v.id DESC
+        GROUP BY v.id, v.visit_no, v.visit_date, v.visit_time, v.payment_type, p.id, p.first_name, p.last_name, p.patient_no, p.date_of_birth, p.phone, ic.name, ic2.name, ic3.name, ic.id, ic2.id, ic3.id
+        " . ($overview ? '' : 'HAVING COUNT(DISTINCT i.id) > 0') . "
+        ORDER BY v.visit_date DESC, v.visit_time DESC, v.id DESC
         LIMIT 500
     ");
     $stmt->execute($params);
@@ -882,8 +1161,9 @@ if ($method === 'GET' && $action === 'visits_billing') {
         $coveredAmount = 0; $covered = 0; // fully insurance-covered invoices waiting for staff confirmation
         // Get all invoices for this visit with copayment info
         $invStmt = $pdo->prepare("
-            SELECT i.id, i.payment_type, i.total, i.paid_amount, i.balance, i.insurance_id, i.status,
+            SELECT i.id, i.payment_type, i.total, i.paid_amount, i.balance, i.insurance_id, i.status, i.beri_share, '' AS company_name,
                    COALESCE(
+                        " . rateSql('i.visit_id', 'i.insurance_id', 'i.patient_id') . ",
                         ip.copayment_percentage,
                         ip2.copayment_percentage,
                         ip3.copayment_percentage,
@@ -904,6 +1184,9 @@ if ($method === 'GET' && $action === 'visits_billing') {
         ");
         $invStmt->execute([$visit['visit_id']]);
         $invoices = $invStmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($invoices as &$bInv) beri_invoice_view($pdo, $bInv);
+        unset($bInv);
+        if (array_filter($invoices, fn($x) => (float)$x['beri_share'] > 0)) $visit['company_name'] = beri_payer_label($pdo, $visit['company_name']);
         if (isset($invoices[0]['copayment_percentage'])) {
             $visit['copayment_percentage'] = $invoices[0]['copayment_percentage'];
         }
@@ -930,24 +1213,157 @@ if ($method === 'GET' && $action === 'visits_billing') {
             if (!(int)$deferredStmt->fetchColumn()) $untouchedBalance += max(0, $itemBal);
         }
 
-        $visit['total_balance'] = round($visitBalance);
+        // Bills in Debt are not Pending: they are listed and paid under Debt
+        $visit['debt_amount'] = round(visitDebt($pdo, (int)$visit['visit_id']));
+        $visit['total_balance'] = max(0, round($visitBalance) - $visit['debt_amount']);
         $visit['pending_balance'] = round($untouchedBalance);
         $visit['zero_billed'] = $zeroBilled;
         $visit['covered'] = $covered;
         $visit['covered_amount'] = round($coveredAmount);
         // medication / lab lines still at 0 RWF on an unpaid invoice (price to be set in Invoicing)
         $zq = $pdo->prepare("SELECT COUNT(*) FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id
-            WHERE i.visit_id = ? AND i.status IN ('issued','partial','draft') AND ii.category IN ('pharmacy','lab','laboratory') AND ii.unit_price <= 0");
+            WHERE i.visit_id = ? AND i.status IN ('issued','partial','draft') AND ii.category IN ('pharmacy','lab','laboratory','procedure','radiology','imaging','nursing','emergency') AND ii.unit_price <= 0");
         $zq->execute([$visit['visit_id']]);
         $visit['zero_items'] = (int)$zq->fetchColumn();
+        if ($overview) {
+            // What was paid on the visit, and what was handed to Finance / left unpaid (deferred)
+            $pq = $pdo->prepare("SELECT COALESCE(SUM(CASE WHEN pr.status = 'completed' THEN pr.amount_paid END), 0) AS paid,
+                    COUNT(CASE WHEN pr.status IN ('pending','written_off') THEN 1 END) AS deferred_records
+                FROM payment_records pr JOIN invoices i ON i.id = pr.invoice_id WHERE i.visit_id = ? AND i.status <> 'cancelled'");
+            $pq->execute([$visit['visit_id']]);
+            $pr = $pq->fetch(PDO::FETCH_ASSOC);
+            $paidSum = round((float)$pr['paid'] ?: (float)$visit['total_paid']);
+            $inDebt = $visit['debt_amount'] > 0;
+            $deferred = (int)$pr['deferred_records'] > 0;
+            $toCollect = (float)$visit['total_balance'] > 1.05 || $visit['covered'] > 0 || $visit['zero_items'] > 0;
+            if ($inDebt && !$toCollect) $st = 'debt';
+            elseif (!(int)$visit['invoice_count'] || (!$toCollect && (float)$visit['total_amount'] <= 0 && $paidSum <= 0)) $st = 'none';
+            elseif ($toCollect) $st = ($paidSum > 0 || $deferred) ? 'partial' : 'pending';
+            else $st = $deferred ? 'partial' : 'paid';
+            $visit['pay_status'] = $st;
+            $visit['paid_sum'] = $paidSum;
+            $visit['deferred'] = $deferred || $inDebt ? 1 : 0;
+        }
     }
-    
+    if ($overview) success(array_values($visits));
+
     // Filter out visits with zero balance
     $visits = array_filter($visits, function($v) {
         return floatval($v['total_balance']) > 1.05 || $v['zero_billed'] > 0 || $v['covered'] > 0 || ($v['zero_items'] ?? 0) > 0;
     });
     
     success(array_values($visits));
+}
+
+// ===== POST action=add_debt {visit_id, invoice_ids[], note}: reception (or admin) puts unpaid bills of a visit in Debt =====
+// Their exams / medicines go ahead at once (approved_at, read by payStatusSql) and they leave Pending until paid.
+// Only the bills that exist now: what is ordered later gets its own bill and is Pending again.
+if ($method === 'POST' && $action === 'add_debt') {
+    if (!invCanEditPaid($pdo)) error('Only the receptionist or an administrator can add a patient to Debt.', 403);
+    $in = json_decode(file_get_contents('php://input'), true) ?? [];
+    $debtVisit = (int)($in['visit_id'] ?? 0);
+    $ids = array_values(array_unique(array_filter(array_map('intval', (array)($in['invoice_ids'] ?? [])))));
+    $note = mb_substr(trim((string)($in['note'] ?? '')), 0, 200);
+    if (!$debtVisit || !$ids) error('Select at least one bill to add to Debt.', 422);
+    if (mb_strlen($note) < 3) error('Write why the patient pays later.', 422);
+    sort($ids);
+    ensurePatientDebtsTable($pdo);      // DDL: before the transaction
+    ensureInvoiceEditLogsTable($pdo);
+    $uid = (int)($_SESSION['user_id'] ?? 0) ?: null;
+    $uName = trim(($_SESSION['user_data']['first_name'] ?? '') . ' ' . ($_SESSION['user_data']['last_name'] ?? '')) ?: ('User #' . $uid);
+    $pdo->beginTransaction();
+    try {
+        $sum = 0; $nos = [];
+        foreach ($ids as $invId) {
+            $q = $pdo->prepare("SELECT id, invoice_no, status, visit_id, patient_id FROM invoices WHERE id = ? FOR UPDATE");
+            $q->execute([$invId]);
+            $row = $q->fetch(PDO::FETCH_ASSOC);
+            if (!$row || (int)$row['visit_id'] !== $debtVisit) throw new RuntimeException('A selected bill is not part of this visit. Reload the page.');
+            if ($row['status'] === 'cancelled') throw new RuntimeException("{$row['invoice_no']} is cancelled.");
+            if (invoiceInDebt($pdo, $invId)) throw new RuntimeException("{$row['invoice_no']} is already in Debt.");
+            if ($row['status'] !== 'paid') recalcInvoice($pdo, $invId);   // the patient's share as of now
+            $q = $pdo->prepare("SELECT balance FROM invoices WHERE id = ?");
+            $q->execute([$invId]);
+            $amount = round((float)$q->fetchColumn());
+            if ($row['status'] === 'paid' || $amount <= 0) throw new RuntimeException("{$row['invoice_no']} has nothing left to pay.");
+            $z = $pdo->prepare("SELECT description FROM invoice_items WHERE invoice_id = ? AND unit_price <= 0 AND category IN ('pharmacy','lab','laboratory','procedure','radiology','imaging','nursing','emergency') LIMIT 1");
+            $z->execute([$invId]);
+            if (($noPrice = $z->fetchColumn()) !== false) throw new RuntimeException("Set the price of \"$noPrice\" on {$row['invoice_no']} first.");
+            $pdo->prepare("INSERT INTO patient_debts (invoice_id, patient_id, amount, transferred_by, note) VALUES (?,?,?,?,?)")
+                ->execute([$invId, (int)$row['patient_id'], $amount, $uid, $note]);
+            $pdo->prepare("UPDATE invoices SET approved_by = ?, approved_at = NOW(), approval_note = ? WHERE id = ?")->execute([$uid, 'Debt: ' . $note, $invId]);
+            $pdo->prepare("INSERT INTO invoice_edit_logs (invoice_id, user_id, user_name, action_type, edit_summary, edit_reason, ip_address, created_at) VALUES (?,?,?,?,?,?,?,NOW())")
+                ->execute([$invId, $uid, $uName, 'add_debt', 'Added to Debt: ' . number_format($amount) . ' RWF', $note, $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1']);
+            $sum += $amount; $nos[] = $row['invoice_no'];
+        }
+        // a visit that was only finished (not closed) is open again: it cannot end while money is owed
+        $pdo->prepare("UPDATE visits SET status = 'in_progress' WHERE id = ? AND status = 'completed' AND consultation_status = 'done' AND closed_at IS NULL")->execute([$debtVisit]);
+        $pdo->commit();
+    } catch (RuntimeException $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        if ($e instanceof PDOException) throw $e;
+        error($e->getMessage() . ' Nothing was added to Debt.', 409);
+    }
+    success(['amount' => $sum, 'invoices' => $nos], number_format($sum) . ' RWF added to Debt (' . implode(', ', $nos) . ').');
+}
+
+// ===== Revert to Pending (administrators; a receptionist / cashier only a paid consultation invoice, never a bill in Debt) =====
+// A visit is usually paid in one go ("Pay all" makes one payment per invoice), so the screen offers all its paid invoices.
+// GET  action=revert_preview&invoice_id : the invoices of that visit that have a payment to undo
+// POST action=revert_payment {invoice_id, invoice_ids?, reason} : undo them together, or none of them
+if (in_array($_GET['action'] ?? '', ['revert_preview', 'revert_payment'], true)) {
+    require_once __DIR__ . '/../../includes/payment_revert.php';
+    $revAdmin = isUserAdmin($pdo);
+    if (!$revAdmin && !revertIsDesk($pdo)) error('Only an administrator can revert a paid invoice.', 403);
+    // Receptionist / cashier: only the paid consultation invoices of the visit
+    $revList = function (int $id) use ($pdo, $revAdmin): array {
+        $rows = revertableInvoices($pdo, $id);
+        return $revAdmin ? $rows : array_values(array_filter($rows, fn($r) => revertDeskAllowed($pdo, $r)));
+    };
+
+    ensurePatientDebtsTable($pdo);
+    if ($method === 'GET') success($revList((int)($_GET['invoice_id'] ?? 0)));
+
+    $input = json_decode(file_get_contents('php://input'), true) ?? [];
+    $invoiceId = (int)($input['invoice_id'] ?? 0);
+    $reason = trim($input['reason'] ?? '');
+    if (!$invoiceId) error('invoice_id is required', 422);
+    if ($reason === '') error('A reason / description for reverting this invoice is required.', 422);
+
+    $q = $pdo->prepare("SELECT p.patient_no, i.invoice_no FROM invoices i JOIN patients p ON p.id = i.patient_id WHERE i.id = ?");
+    $q->execute([$invoiceId]);
+    $head = $q->fetch(PDO::FETCH_ASSOC);
+    if (!$head) error('Invoice not found', 404);
+
+    $ids = array_values(array_unique(array_map('intval', (array)($input['invoice_ids'] ?? [$invoiceId]))));
+    $allowed = array_map('intval', array_column($revList($invoiceId), 'id'));
+    if (!$revAdmin && array_diff($ids, $allowed))
+        error('Receptionist and cashier can only revert a paid consultation invoice (not one in Debt). Ask an administrator for the others.', 403);
+    if (!$allowed || $ids === [$invoiceId] && !in_array($invoiceId, $allowed, true)) error('This invoice has no payment to revert — it is already pending.', 422);
+    if (!$ids) error('Select at least one invoice to revert.', 422);
+    if (array_diff($ids, $allowed)) error('A selected invoice changed or is not part of this visit. Reload the page: nothing was reverted.', 409);
+    sort($ids);
+
+    revertPrepare($pdo);
+    $userName = $_SESSION['user_name'] ?? ($_SESSION['name'] ?? ($_SESSION['username'] ?? 'Admin'));
+    $pdo->beginTransaction();
+    try {
+        $done = [];
+        foreach ($ids as $rid) $done[] = revertInvoicePayment($pdo, $rid, $reason, (int)($_SESSION['user_id'] ?? 0) ?: null, $userName);
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        error('Failed to revert, nothing was changed: ' . $e->getMessage(), $e instanceof RuntimeException && !($e instanceof PDOException) ? 409 : 500);
+    }
+    $due = array_sum(array_column($done, 'restored_balance'));
+    success([
+        'invoice_id' => $invoiceId,
+        'invoice_no' => $head['invoice_no'],
+        'patient_no' => $head['patient_no'],
+        'status' => 'issued',
+        'restored_balance' => $due,
+        'invoices' => $done,
+    ], count($done) . ' invoice(s) reverted to pending: ' . implode(', ', array_column($done, 'invoice_no')) . '. ' . number_format($due) . ' RWF to collect again.');
 }
 
 // POST action=confirm_covered {invoice_id}: staff confirms a fully insurance-covered invoice (patient owes 0) → Paid
@@ -959,7 +1375,7 @@ if ($method === 'POST' && $action === 'confirm_covered') {
     if (!$inv) error('Invoice not found', 404);
     if (!in_array($inv['status'], ['issued', 'partial', 'draft'], true)) error('Invoice is not pending', 409);
     $isIns = in_array($inv['payment_type'], ['insurance', 'mixed'], true) && (int)$inv['insurance_id'];
-    $copay = $isIns ? getPatientCopayPercentage($pdo, (int)$inv['patient_id'], (int)$inv['insurance_id']) : 100;
+    $copay = $isIns ? invoiceCopay($pdo, (int)$inv['id']) : 100;
     if (!$isIns || invoicePatientShare($pdo, (int)$inv['id'], $copay, (float)$inv['total']) > 1.05) error('Patient still owes a share on this invoice', 409);
     $pdo->prepare("UPDATE invoices SET balance = 0, status = 'paid' WHERE id = ?")->execute([$inv['id']]);
     success(null, 'Invoice confirmed as paid');
@@ -973,7 +1389,7 @@ if ($method === 'GET' && $action === 'services') {
     
     // Map category names to speciality patterns
     if ($cat) {
-        $labSpecialities = ['Bacteriology','BIOCHEMISTRY','Hematology','Immuno-Serology','SEROLOGY','Parasitology','Molecular','Anatomical Pathology','Blood Transfusion'];
+        $labSpecialities = ['Bacteriology','BIOCHEMISTRY','Hematology','Immuno-Serology','SEROLOGY','Parasitology','Molecular','Anatomical Pathology','Blood Transfusion','Laboratory'];
         if (strpos($cat, ',') !== false) {
             $cats = array_map('trim', explode(',', $cat));
             $likeClauses = [];
@@ -1004,6 +1420,7 @@ if ($method === 'GET' && $action === 'services') {
     }
     if ($search) { $where[] = '(s.procedure_name LIKE ? OR s.ichi_code LIKE ? OR s.rhic LIKE ?)'; $params[] = "%$search%"; $params[] = "%$search%"; $params[] = "%$search%"; }
     $where[] = 's.is_active = 1';
+    if (wantsPricedOnly()) $where[] = catalogPricedSql('s');   // doctors' / nurses' lists: nothing without a price
     $ws = $where ? 'WHERE '.implode(' AND ',$where) : '';
     
     // Get hospital facility category for pricing
@@ -1025,6 +1442,22 @@ if ($method === 'GET' && $action === 'services') {
 }
 
 // ===== GET invoice list or single =====
+// ===== GET rule_price: the price a catalog service will be billed at on this visit (insurer's price or self-pay), same rule as invoice creation =====
+if ($method === 'GET' && $action === 'rule_price') {
+    $visitId = (int)($_GET['visit_id'] ?? 0); $serviceId = (int)($_GET['service_id'] ?? 0);
+    if (!$visitId || !$serviceId) error('visit_id and service_id are required', 422);
+    $v = $pdo->prepare("SELECT patient_id, payment_type, insurance_id FROM visits WHERE id = ?");
+    $v->execute([$visitId]);
+    $v = $v->fetch();
+    if (!$v) error('Visit not found', 404);
+    $insured = in_array($v['payment_type'], ['insurance', 'mixed'], true) && $v['insurance_id'] && !visitForeignTariff($pdo, $visitId);
+    $ins = (int)($_GET['insurance_id'] ?? 0) ?: (int)$v['insurance_id'];
+    $price = billRulePrice($pdo, $serviceId, $insured ? $ins : 0, $visitId, (int)$v['patient_id']);
+    $agreed = false;
+    if ($insured) { $q = $pdo->prepare("SELECT price FROM insurance_procedure_prices WHERE service_id = ? AND insurance_id = ? AND price > 0 LIMIT 1"); $q->execute([$serviceId, $ins]); $agreed = (bool)$q->fetchColumn(); }
+    success(['price' => $price, 'insured' => (bool)$insured, 'agreed' => $agreed]);
+}
+
 if ($method === 'GET' && $action !== 'services') {
     if ($id) {
         $stmt = $pdo->prepare("
@@ -1035,7 +1468,7 @@ if ($method === 'GET' && $action !== 'services') {
                    v.visit_no, v.visit_date, v.visit_type,
                    COALESCE(ic.name, ic2.name, ic3.name) AS company_name,
                    COALESCE(ip.name, ip2.name, ip3.name) AS package_name,
-                   COALESCE(ip.copayment_percentage, ip2.copayment_percentage, ip3.copayment_percentage, 100) AS copayment_percentage
+                   COALESCE(" . rateSql('i.visit_id', 'i.insurance_id', 'i.patient_id') . ", ip.copayment_percentage, ip2.copayment_percentage, ip3.copayment_percentage, 100) AS copayment_percentage
             FROM invoices i
             JOIN patients p ON p.id=i.patient_id
             JOIN visits v ON v.id=i.visit_id
@@ -1057,7 +1490,8 @@ if ($method === 'GET' && $action !== 'services') {
         $iStmt = $pdo->prepare("SELECT ii.*, s.ichi_code AS service_code, s.procedure_name AS service_name FROM invoice_items ii LEFT JOIN service_catalog s ON s.id=ii.service_id WHERE ii.invoice_id=? ORDER BY ii.id");
         $iStmt->execute([$id]);
         $inv['items'] = $iStmt->fetchAll();
-        $inv['patient_share'] = itemsPatientShare($inv['items'], in_array($inv['payment_type'], ['insurance','mixed']) ? (float)$inv['copayment_percentage'] : 100, (float)$inv['total'], !empty($inv['discount_spread']));
+        beri_invoice_view($pdo, $inv);
+        $inv['patient_share'] = beri_patient_due($pdo, (int)$id, itemsPatientShare($inv['items'], in_array($inv['payment_type'], ['insurance','mixed']) ? (float)$inv['copayment_percentage'] : 100, (float)$inv['total'], !empty($inv['discount_spread'])));
         // Attach payment_records for paid/deferred breakdown
         $prStmt = $pdo->prepare("
             SELECT pr.amount_paid, pr.payment_method, pr.payment_date, pr.receipt_number, pr.status, pr.created_by,
@@ -1106,8 +1540,23 @@ if ($method === 'GET' && $action !== 'services') {
         $params[] = $status;
     }
     if ($status !== 'cancelled') $where[] = "i.status != 'cancelled'"; // cancelled invoices only on explicit request
+    // deferred=1: the Debt page, bills in Debt (or left unpaid / partly written off in the past)
+    if (!empty($_GET['deferred'])) {
+        ensurePatientDebtsTable($pdo);
+        $where[] = "i.status <> 'paid' AND (EXISTS (SELECT 1 FROM patient_debts pd WHERE pd.invoice_id = i.id AND pd.status = 'outstanding')
+                    OR EXISTS (SELECT 1 FROM payment_records dr WHERE dr.invoice_id = i.id AND dr.status IN ('pending','written_off')))";
+    }
     // Server-side date range filter on visit_date
     // a visit also matches when the invoice was created or paid in the range (billed/paid days after the visit)
+    // search = patient name / no / phone, visit no, invoice no, staff name: looks through ALL dates (the date range is ignored)
+    $invQ = trim((string)($_GET['search'] ?? ''));
+    if ($invQ !== '') {
+        $l = '%' . addcslashes($invQ, '%_\\') . '%';
+        $where[] = "(CONCAT(p.first_name,' ',p.last_name) LIKE ? OR CONCAT(p.last_name,' ',p.first_name) LIKE ? OR p.patient_no LIKE ? OR p.phone LIKE ? OR v.visit_no LIKE ? OR i.invoice_no LIKE ?
+                    OR CONCAT(COALESCE(uc.first_name,''),' ',COALESCE(uc.last_name,'')) LIKE ? OR CONCAT(COALESCE(ur.first_name,''),' ',COALESCE(ur.last_name,'')) LIKE ?)";
+        array_push($params, $l, $l, $l, $l, $l, $l, $l, $l);
+        $dateFrom = $dateTo = '';
+    }
     $vr = []; $ir = []; $pr = []; $dp = [];
     if ($dateFrom) { $vr[] = 'v.visit_date >= ?'; $ir[] = 'DATE(i.created_at) >= ?'; $pr[] = 'pr.payment_date >= ?'; $dp[] = $dateFrom; }
     if ($dateTo)   { $vr[] = 'v.visit_date <= ?'; $ir[] = 'DATE(i.created_at) <= ?'; $pr[] = 'pr.payment_date <= ?'; $dp[] = $dateTo; }
@@ -1121,7 +1570,7 @@ if ($method === 'GET' && $action !== 'services') {
     $ws = $where ? 'WHERE '.implode(' AND ',$where) : '';
     $stmt = $pdo->prepare("
         SELECT i.id,i.invoice_no,i.visit_id,
-               IF(EXISTS(SELECT 1 FROM bed_assignments b WHERE b.visit_id=i.visit_id AND COALESCE(b.assigned_at,b.created_at) <= i.created_at),'hosp','opd') AS care,i.patient_id,i.payment_type,i.ins_assigned,i.subtotal,i.total,i.paid_amount,i.balance,i.status,i.created_at,i.insurance_id,
+               IF(EXISTS(SELECT 1 FROM bed_assignments b WHERE b.visit_id=i.visit_id AND COALESCE(b.assigned_at,b.created_at) <= i.created_at),'hosp','opd') AS care,i.patient_id,i.payment_type,i.beri_share,i.ins_assigned,i.rate_due,i.insurer_paid_amount,i.subtotal,i.total,i.paid_amount,i.balance,i.status,i.created_at,i.insurance_id,
                i.payment_method,i.created_by,i.payment_received_by,
                TRIM(CONCAT(COALESCE(uc.first_name,''),' ',COALESCE(uc.last_name,''))) AS created_by_name,
                TRIM(CONCAT(COALESCE(ur.first_name,''),' ',COALESCE(ur.last_name,''))) AS payment_received_by_name,
@@ -1129,7 +1578,7 @@ if ($method === 'GET' && $action !== 'services') {
                v.visit_no,v.visit_date,v.visit_type,v.payment_type AS visit_payment_type,i.department_id,COALESCE(dp.name,vd.name) AS department_name,
                COALESCE(ic.name, ic2.name, ic3.name) AS company_name,
                COALESCE(ip.name, ip2.name, ip3.name) AS package_name,
-               COALESCE(ip.copayment_percentage, ip2.copayment_percentage, ip3.copayment_percentage, (SELECT copayment_percentage FROM insurance_packages WHERE company_id = COALESCE(ic.id, ic2.id, ic3.id) AND status = 'active' ORDER BY id ASC LIMIT 1), 100) AS copayment_percentage,
+               COALESCE(" . rateSql('i.visit_id', 'i.insurance_id', 'i.patient_id') . ", ip.copayment_percentage, ip2.copayment_percentage, ip3.copayment_percentage, (SELECT copayment_percentage FROM insurance_packages WHERE company_id = COALESCE(ic.id, ic2.id, ic3.id) AND status = 'active' ORDER BY id ASC LIMIT 1), 100) AS copayment_percentage,
                COALESCE(pi.member_number, pi2.member_number, pi3.member_number) AS membership_no
         FROM invoices i
         JOIN patients p ON p.id=i.patient_id
@@ -1160,7 +1609,8 @@ if ($method === 'GET' && $action !== 'services') {
         WHERE pr.invoice_id=? ORDER BY pr.id ASC
     ");
     ensurePatientDebtsTable($pdo);
-    $debtStmt = $pdo->prepare("SELECT COALESCE(SUM(amount),0) FROM patient_debts WHERE invoice_id=? AND status='outstanding'");
+    $debtStmt = $pdo->prepare("SELECT COALESCE(SUM(d.amount),0) AS amount, MAX(d.transferred_at) AS at, MAX(d.note) AS note, MAX(TRIM(CONCAT(COALESCE(u.first_name,''),' ',COALESCE(u.last_name,'')))) AS by_name
+        FROM patient_debts d LEFT JOIN users u ON u.id = d.transferred_by WHERE d.invoice_id=? AND d.status='outstanding'");
     foreach ($invoiceRows as &$invRow) {
         $prStmt->execute([(int)$invRow['id']]);
         $records = $prStmt->fetchAll();
@@ -1172,7 +1622,10 @@ if ($method === 'GET' && $action !== 'services') {
             $invRow['items'] = $wiStmt->fetchAll();
         }
         $debtStmt->execute([(int)$invRow['id']]);
-        $invRow['debt_amount'] = round((float)$debtStmt->fetchColumn()); // with Finance as outstanding debt
+        $dr = $debtStmt->fetch(PDO::FETCH_ASSOC);
+        $invRow['debt_amount'] = round((float)$dr['amount']); // bill in Debt: who added it, when and why
+        $invRow['debt_at'] = $dr['at']; $invRow['debt_by'] = $dr['by_name']; $invRow['debt_note'] = $dr['note'];
+        beri_invoice_view($pdo, $invRow);
         $invRow['patient_share'] = invoicePatientShare($pdo, (int)$invRow['id'], in_array($invRow['payment_type'], ['insurance','mixed']) ? (float)$invRow['copayment_percentage'] : 100, (float)$invRow['total']);
         $completedRecords = array_values(array_filter($records, function($r) { return $r['status'] === 'completed'; }));
         if (count($records) > 0) {
@@ -1268,7 +1721,7 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'recalcu
 
     $companyId = (int)($visit['company_id'] ?? 0);
     $patientInsuranceId = $visit['patient_insurance_id'] ?? null;
-    $copayPct = getPatientCopayPercentage($pdo, $patientId, (int)($patientInsuranceId ?: $visit['insurance_id']));
+    $copayPct = visitRate($pdo, $visitId, (int)($patientInsuranceId ?: $visit['insurance_id'])) ?? getPatientCopayPercentage($pdo, $patientId, (int)($patientInsuranceId ?: $visit['insurance_id']));
 
     $isInsurance = ($visit['payment_type'] === 'insurance' || $visit['payment_type'] === 'mixed' || $companyId > 0);
 
@@ -1291,6 +1744,8 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'recalcu
     // Prices come from servicePrice(): insurer price, then Public/Private column; self-pay -> non-insured column
     $tariff = visitTariff($pdo, $visitId, $patientId);
 
+    require_once __DIR__ . '/../../includes/physio_packages.php';   // a package the patient pays in advance keeps its price and stays Self Pay
+
     $updatedInvoices = 0;
     $updatedItems = 0;
     $removedItems = 0;
@@ -1306,6 +1761,7 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'recalcu
                    i.insurance_id, i.total, i.discount, i.tax, i.status, i.department_id, i.created_at
             FROM invoices i
             WHERE i.visit_id = ? AND i.status <> 'cancelled'{$unpaidOnlySql}
+              AND NOT EXISTS (SELECT 1 FROM physio_packages k WHERE k.invoice_id = i.id)
         ");
         $invStmt->execute([$visitId]);
         $invoices = $invStmt->fetchAll();
@@ -1477,8 +1933,11 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'recalcu
             $itemStmt->execute([$invoiceId]);
             $items = $itemStmt->fetchAll();
 
+            // Items the cashier charged as private keep their price and stay with the patient
+            if ($items && !array_filter($items, fn($x) => !(int)$x['is_private'])) { $totalAfter += (float)$inv['total']; $rep['note'] = 'Charged as private: not changed'; $report[] = $rep; continue; }
             $itemsChanged = false;
             foreach ($items as $item) {
+                if ((int)$item['is_private']) continue;
                 $serviceId = (int)($item['service_id'] ?? 0);
                 $description = $item['description'] ?? '';
                 // Consultation lines with a service_id are catalog services (insurer prices apply). Without one, the fee came from consultation_fees; name-matching it would re-price a small fee to a catalog price.
@@ -1521,7 +1980,7 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'recalcu
                         $drugPrice = (float)$dq->fetchColumn();
                         if ($isInsurance && $companyId && $companyId !== FIN_PRIVATE_INSURER && !foreignPriceCol($tariff)) {
                             $ip = insurerItemPrice($pdo, $drugId, $companyId);
-                            if ($ip !== null) $drugPrice = $ip; else $uncovered = true; // insurer doesn't cover it: self-pay price, patient pays in full
+                            if ($ip !== null) $drugPrice = $ip; elseif ($companyId !== beri_insurer_id($pdo)) $uncovered = true; // insurer doesn't cover it: self-pay price, patient pays in full (BERI insurance covers it at that price)
                         }
                     }
                 }
@@ -1619,7 +2078,7 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'recalcu
                 // copayPct=0 means insurance covers 100% → patient owes 0
                 // copayPct=100 means private/self-pay → patient owes full amount
                 if ($isInsurance && $copayPct < 100) {
-                    $patientBalance = round($newInvTotal * $copayPct / 100) - $paidAmount;
+                    $patientBalance = invoicePatientShare($pdo, $invoiceId, $copayPct, $newInvTotal) - $paidAmount;
                 } else {
                     // Self-pay OR private insurance (copay=100) → patient pays full
                     $patientBalance = $newInvTotal - $paidAmount;
@@ -1629,6 +2088,7 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'recalcu
                     $patientBalance = 0;
                 }
                 $newStatus = ($newInvTotal <= 0) ? 'issued' : ($patientBalance <= 0 && ($paidAmount > 0 || $inv['status'] === 'paid') ? 'paid' : ($paidAmount > 0 ? 'partial' : 'issued')); // covered-by-insurance stays Pending until confirmed
+                $newStatus = inv_keep_paid($pdo, $invoiceId, (string)$inv['status'], $patientBalance, $newStatus);   // rate changed on a paid bill: it stays Paid
 
                 $pdo->prepare("UPDATE invoices SET subtotal=?, total=?, balance=?, status=?, payment_type=?, insurance_id=? WHERE id=?")
                     ->execute([round($newSubtotal), $newInvTotal, $patientBalance, $newStatus, $isInsurance ? 'insurance' : $inv['payment_type'], $isInsurance ? $companyId : $inv['insurance_id'], $invoiceId]);
@@ -1685,6 +2145,15 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'record_
     // Don't allow bank_account_id = 0, use default
     $bankAccountId = $bankAccountIdRaw > 0 ? $bankAccountIdRaw : 1003;
 
+    // A patient pays by Cash, POS or Mobile Money only. The money goes to that method's account
+    // (Finance > Account Mapping: cash = Cash on hand, POS = Bank - main account, Mobile Money = MTN Mobile Money).
+    if ($insAmount <= 0) {
+        $paymentMethodRaw = ['pos' => 'card', 'momo' => 'mobile_money', 'mtn_momo' => 'mobile_money'][$paymentMethodRaw] ?? $paymentMethodRaw;
+        if (!in_array($paymentMethodRaw, ['cash', 'card', 'mobile_money'], true)) error('Payment method must be Cash, POS or Mobile Money.', 422);
+        try { $bankAccountId = fin_acct($pdo, ['cash' => 'cash', 'card' => 'bank', 'mobile_money' => 'momo'][$paymentMethodRaw]); }
+        catch (Throwable $e) { $bankAccountId = $bankAccountIdRaw > 0 ? $bankAccountIdRaw : 1003; }
+    }
+
     $totalPay = $patientAmount + $insAmount;
     if (!$invoiceId || $totalPay <= 0) error('invoice_id and amount required', 422);
 
@@ -1692,30 +2161,8 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'record_
     $invoice = $inv->fetch();
     if (!$invoice) error('Invoice not found', 404);
 
-    // "Unpaid" = hand the balance to Finance as an outstanding debt. Nothing is written off here;
-    // only Finance (accountant/admin) can later clear or write it off via action=debt_resolve.
-    if ($paymentMethodRaw === 'unpaid') {
-        ensurePatientDebtsTable($pdo);
-        $open = $pdo->prepare("SELECT COALESCE(SUM(amount),0) FROM patient_debts WHERE invoice_id=? AND status='outstanding'");
-        $open->execute([$invoiceId]);
-        $amount = min($patientAmount, round((float)$invoice['balance'] - (float)$open->fetchColumn()));
-        if ($amount <= 0) error('This balance is already with Finance as an outstanding debt.', 409);
-        // bank_account_id here = loss account chosen at transfer; Finance uses it if the debt is written off
-        $pdo->prepare("INSERT INTO patient_debts (invoice_id, patient_id, amount, loss_account_id, transferred_by, note) VALUES (?,?,?,?,?,?)")
-            ->execute([$invoiceId, (int)$invoice['patient_id'], $amount, $bankAccountIdRaw ?: null, $_SESSION['user_id'] ?? null, $reference ?: null]);
-        $debtId = (int)$pdo->lastInsertId();
-        vrTryCloseForInvoice($pdo, $invoiceId);   // the balance is with Finance now: the visit may close
-        success(['debt_id' => $debtId, 'amount' => $amount], 'Balance transferred to Finance as outstanding debt');
-    }
-
-    // The part of the balance that is with Finance is collected there — taking it here too would count it twice
+    // A bill in Debt is paid here like any other; debtSync() below lowers or clears its debt (write-offs stay with Finance: debt_resolve)
     ensurePatientDebtsTable($pdo);
-    $openDebtStmt = $pdo->prepare("SELECT COALESCE(SUM(amount),0) FROM patient_debts WHERE invoice_id=? AND status='outstanding'");
-    $openDebtStmt->execute([$invoiceId]);
-    $openDebt = round((float)$openDebtStmt->fetchColumn());
-    if ($openDebt > 0 && $patientAmount > round((float)$invoice['balance']) - $openDebt) {
-        error("$openDebt RWF of {$invoice['invoice_no']} is with Finance as an outstanding debt — record that payment in Finance → Outstanding Debts.", 409);
-    }
 
     // Get patient receivable account (linked_client_id = patient_id under parent 7)
     $patientId = (int)$invoice['patient_id'];
@@ -1733,9 +2180,13 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'record_
     $rSeq = 1;
     if ($lastReceipt && preg_match('/(\d+)$/', $lastReceipt, $rm)) $rSeq = (int)$rm[1] + 1;
     $receiptNo = 'RCP-' . date('Ymd') . '-' . str_pad($rSeq, 4, '0', STR_PAD_LEFT);
+    $hasRbu = pr_ensure_receiver($pdo);
 
     $pdo->beginTransaction();
     try {
+        // One payment at a time per invoice: two receptionists (or two tabs) paying the same invoice wait for each other
+        $lk = $pdo->prepare("SELECT status FROM invoices WHERE id = ? FOR UPDATE"); $lk->execute([$invoiceId]);
+        if ($lk->fetchColumn() === 'cancelled') throw new RuntimeException("{$invoice['invoice_no']} is cancelled: no payment can be taken on it.");
         $userId = $_SESSION['user_id'] ?? ($input['received_by'] ?? ($input['created_by'] ?? null));
         $empId = null;
         if ($userId) {
@@ -1759,6 +2210,7 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'record_
                  payment_date, payment_time, reference_number, receipt_number, status, created_by, created_at)
             VALUES (?, ?, ?, ?, CURDATE(), CURTIME(), ?, ?, ?, ?, NOW())
         ")->execute([$invoiceId, $patientId, $totalPay, $paymentMethodEnum, $reference ?: null, $receiptNo, $prStatus, $empId]);
+        if ($hasRbu) $pdo->prepare("UPDATE payment_records SET received_by_user = ? WHERE id = ?")->execute([$userId ?: null, (int)$pdo->lastInsertId()]);
 
         // --- Recalculate invoice totals ---
         // patient_share = what the patient is responsible for (total × copay%)
@@ -1783,6 +2235,7 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'record_
             }
         }
 
+        $copayPctInv = invoiceRate($pdo, $invoiceId) ?? $copayPctInv;   // rate changed for this visit
         $patientShare = invoicePatientShare($pdo, $invoiceId, $insIdInv ? $copayPctInv : 100, $invTotal);
 
         $prSumCompleted = $pdo->prepare("SELECT COALESCE(SUM(amount_paid),0) FROM payment_records WHERE invoice_id=? AND status='completed'");
@@ -1795,16 +2248,28 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'record_
 
         $totalSettled = $totalPaidSoFar + $totalWrittenOff;
 
+        // Never more than the patient still owes: a second payment of the same invoice (already paid by someone else,
+        // or a page that was not reloaded) would count money that was never received
+        if ($insAmount <= 0) {
+            // a self-pay invoice that still carries an insurance: Invoicing asks the full amount, so allow it here too
+            $guardShare = $invoice['payment_type'] === 'self_pay' ? max($patientShare, invoicePatientShare($pdo, $invoiceId, 100, $invTotal)) : $patientShare;
+            $stillDue = max(0, round($guardShare - ($totalSettled - $totalPay)));
+            if ($totalPay > $stillDue + 5) throw new RuntimeException($stillDue > 0
+                ? 'Only ' . number_format($stillDue) . " RWF is still to pay on {$invoice['invoice_no']}. Reload the page: nothing was recorded."
+                : "{$invoice['invoice_no']} is already paid (maybe by someone else just now). Reload the page: nothing was recorded.");
+        }
+
         // Balance = patient share minus what patient paid or had written off
         $newBalance = max(0, round($patientShare - $totalSettled));
         if ($newBalance <= 1.05 && ($totalSettled > 0 || $patientShare == 0)) {
             $newBalance = 0;
         }
         // Paid when patient's share is fully covered/written-off
-        $newStatus  = $newBalance <= 0 ? 'paid' : ($totalSettled > 0 ? 'partial' : 'issued');
+        $newStatus  = inv_keep_paid($pdo, $invoiceId, $invoice['status'], $newBalance, $newBalance <= 0 ? 'paid' : ($totalSettled > 0 ? 'partial' : 'issued'));
 
         $pdo->prepare("UPDATE invoices SET paid_amount=?, balance=?, status=?, payment_method=?, transaction_reference=?, payment_received_by=? WHERE id=?")
             ->execute([$totalPaidSoFar, $newBalance, $newStatus, $paymentMethodRaw, $reference ?: null, $userId, $invoiceId]);
+        debtSync($pdo, $invoiceId);
 
         // --- Generate journal reference ---
         $lastRef = $pdo->query("SELECT reference FROM journal_entries ORDER BY id DESC LIMIT 1")->fetchColumn();
@@ -1881,9 +2346,12 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'record_
     $receiptNo2 = 'RCP-' . date('Ymd') . '-' . str_pad($rSeq2, 4, '0', STR_PAD_LEFT);
 
     $patientId2 = (int)$invoice['patient_id'];
+    $hasRbu2 = pr_ensure_receiver($pdo);
 
     $pdo->beginTransaction();
     try {
+        $lk = $pdo->prepare("SELECT status FROM invoices WHERE id = ? FOR UPDATE"); $lk->execute([$invoiceId]);
+        if ($lk->fetchColumn() === 'cancelled') throw new RuntimeException("{$invoice['invoice_no']} is cancelled: no payment can be taken on it.");
         $userId2 = $_SESSION['user_id'] ?? ($input['received_by'] ?? ($input['created_by'] ?? null));
         $empId2 = null;
         if ($userId2) {
@@ -1906,6 +2374,7 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'record_
                  payment_date, payment_time, reference_number, receipt_number, status, created_by, created_at)
             VALUES (?, ?, ?, ?, CURDATE(), CURTIME(), ?, ?, 'completed', ?, NOW())
         ")->execute([$invoiceId, $patientId2, $amount, $methodEnum, $reference ?: null, $receiptNo2, $empId2]);
+        if ($hasRbu2) $pdo->prepare("UPDATE payment_records SET received_by_user = ? WHERE id = ?")->execute([$userId2 ?: null, (int)$pdo->lastInsertId()]);
 
         // --- Recalculate invoice totals from all payment_records rows ---
         $totalPaid2 = round((float)$pdo->query("SELECT COALESCE(SUM(amount_paid),0) FROM payment_records WHERE invoice_id=$invoiceId AND status='completed'")->fetchColumn());
@@ -1915,16 +2384,23 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'record_
         $patIdInv2 = (int)($invoice['patient_id'] ?? 0);
         $copayPctInv2 = 100.0;
         if ($insIdInv2 && ($invoice['payment_type'] === 'insurance' || $invoice['payment_type'] === 'mixed')) {
-            $copayPctInv2 = getPatientCopayPercentage($pdo, $patIdInv2, $insIdInv2);
+            $copayPctInv2 = invoiceCopay($pdo, $invoiceId);
         }
         $patientShare2 = invoicePatientShare($pdo, $invoiceId, ($insIdInv2 && $copayPctInv2 < 100) ? $copayPctInv2 : 100, $invTotal2); // same share as everywhere else
         $totalSettled2 = $totalPaid2 + $totalWO2;
+        if ($method_pay !== 'insurance') {   // never more than the patient still owes
+            $stillDue2 = max(0, round($patientShare2 - ($totalSettled2 - $amount)));
+            if ($amount > $stillDue2 + 5) throw new RuntimeException($stillDue2 > 0
+                ? 'Only ' . number_format($stillDue2) . " RWF is still to pay on {$invoice['invoice_no']}. Reload the page: nothing was recorded."
+                : "{$invoice['invoice_no']} is already paid. Reload the page: nothing was recorded.");
+        }
         $newBalance = max(0, round($patientShare2 - $totalSettled2));
         if ($newBalance <= 1.05 && ($totalSettled2 > 0 || $patientShare2 == 0)) {
             $newBalance = 0;
         }
-        $newStatus = $newBalance <= 0 ? 'paid' : ($totalSettled2 > 0 ? 'partial' : 'issued');
+        $newStatus = inv_keep_paid($pdo, $invoiceId, $invoice['status'], $newBalance, $newBalance <= 0 ? 'paid' : ($totalSettled2 > 0 ? 'partial' : 'issued'));
         $pdo->prepare("UPDATE invoices SET paid_amount=?, balance=?, status=?, payment_method=?, payment_received_by=? WHERE id=?")->execute([$totalPaid2, $newBalance, $newStatus, $method_pay, $userId2, $invoiceId]);
+        debtSync($pdo, $invoiceId);
 
         // Create journal entry
         $lastRef = $pdo->query("SELECT reference FROM journal_entries ORDER BY id DESC LIMIT 1")->fetchColumn();
@@ -1963,219 +2439,53 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'record_
     }
 }
 
-// ===== POST action=revert_payment — Revert a paid/partial invoice back to pending (admin only) =====
-if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'revert_payment') {
+// ===== POST action=refund_surplus — money given back to a patient who paid more than their share =====
+// (a line removed, a price lowered or an insurance added after payment). Recorded as a negative payment by whoever gave
+// the money back, so it comes off their cash check and the ledger books it as a refund (fin_sync_payment).
+if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'refund_surplus') {
     $input = json_decode(file_get_contents('php://input'), true) ?? [];
     $invoiceId = (int)($input['invoice_id'] ?? 0);
-    $reason = trim($input['reason'] ?? '');
-
-    if (!$invoiceId) {
-        error('invoice_id is required', 422);
-    }
-    if (empty($reason)) {
-        error('A reason / description for reverting this invoice is required.', 422);
-    }
-
-    // Check user admin status
-    $userId = $_SESSION['user_id'] ?? null;
-    if (!invCanEditPaid($pdo)) {
-        error('Unauthorized. Only administrators and receptionists can revert invoice payments.', 403);
-    }
-
-    // Fetch invoice
-    $invStmt = $pdo->prepare("
-        SELECT i.*, 
-               p.first_name, p.last_name, p.patient_no,
-               coa.id AS patient_coa_id
-        FROM invoices i
-        JOIN patients p ON p.id = i.patient_id
-        LEFT JOIN chart_of_accounts coa ON coa.linked_client_id = i.patient_id AND coa.parent_id = 7
-        WHERE i.id = ?
-    ");
-    $invStmt->execute([$invoiceId]);
-    $invoice = $invStmt->fetch(PDO::FETCH_ASSOC);
-
-    if (!$invoice) {
-        error('Invoice not found', 404);
-    }
-
-    // Nothing paid → nothing to revert (re-running would post a second reversal to the ledger)
-    $activeStmt = $pdo->prepare("SELECT COUNT(*) FROM payment_records WHERE invoice_id = ? AND status IN ('completed','written_off','pending')");
-    $activeStmt->execute([$invoiceId]);
-    if ((int)$activeStmt->fetchColumn() === 0 && round((float)$invoice['paid_amount']) <= 0) {
-        error('This invoice has no payment to revert — it is already pending.', 422);
-    }
-
+    $want = round((float)($input['amount'] ?? 0));
+    $pm = (string)($input['payment_method'] ?? '');
+    $pm = ['pos' => 'card', 'momo' => 'mobile_money'][$pm] ?? $pm;
+    if (!$invoiceId) error('invoice_id required', 422);
+    if (!in_array($pm, ['cash', 'card', 'mobile_money'], true)) error('Choose how the money was given back: Cash, POS or Mobile Money.', 422);
+    $hasRbu4 = pr_ensure_receiver($pdo);
+    $uid4 = (int)($_SESSION['user_id'] ?? 0);
     $pdo->beginTransaction();
     try {
-        // 1. Fetch all payment_records for this invoice
-        $prStmt = $pdo->prepare("SELECT * FROM payment_records WHERE invoice_id = ?");
-        $prStmt->execute([$invoiceId]);
-        $payRecords = $prStmt->fetchAll(PDO::FETCH_ASSOC);
+        $q = $pdo->prepare("SELECT * FROM invoices WHERE id = ? FOR UPDATE"); $q->execute([$invoiceId]);
+        $invoice = $q->fetch();
+        if (!$invoice) throw new RuntimeException('Invoice not found');
+        $plan = fin_invoice_plan($pdo, $invoiceId);
+        $share = $invoice['status'] === 'cancelled' ? 0.0 : (float)($plan['patient_due'] ?? 0);
+        $paid = (float)$pdo->query("SELECT COALESCE(SUM(amount_paid),0) FROM payment_records WHERE invoice_id = $invoiceId AND status = 'completed'")->fetchColumn();
+        $wo = (float)$pdo->query("SELECT COALESCE(SUM(amount_paid),0) FROM payment_records WHERE invoice_id = $invoiceId AND status = 'written_off'")->fetchColumn();
+        $surplus = round($paid - $share);
+        if ($surplus < 1) throw new RuntimeException("Nothing to give back on {$invoice['invoice_no']}: the patient did not pay more than their share.");
+        $amt = $want > 0 ? min($want, $surplus) : $surplus;
 
-        // 2. Fetch payment / write-off journal entries posted since the last revert
-        //    (earlier ones were already reversed by that revert)
-        $lastRevStmt = $pdo->prepare("SELECT COALESCE(MAX(id), 0) FROM journal_entries WHERE reference_id = ? AND reference_type = 'payment_reversal'");
-        $lastRevStmt->execute([(string)$invoiceId]);
-        $lastRevId = (int)$lastRevStmt->fetchColumn();
+        $last = $pdo->query("SELECT receipt_number FROM payment_records ORDER BY id DESC LIMIT 1")->fetchColumn();
+        $seq = ($last && preg_match('/(\d+)$/', $last, $rm)) ? (int)$rm[1] + 1 : 1;
+        $receipt = 'RCP-' . date('Ymd') . '-' . str_pad($seq, 4, '0', STR_PAD_LEFT);
+        $pdo->prepare("INSERT INTO payment_records (invoice_id, patient_id, amount_paid, payment_method, payment_date, payment_time, receipt_number, status, notes, created_at)
+                       VALUES (?,?,?,?,CURDATE(),CURTIME(),?,'completed',?,NOW())")
+            ->execute([$invoiceId, (int)$invoice['patient_id'], -$amt, $pm, $receipt, 'Refund to patient: paid more than their share']);
+        $prId = (int)$pdo->lastInsertId();
+        if ($hasRbu4) $pdo->prepare("UPDATE payment_records SET received_by_user = ? WHERE id = ?")->execute([$uid4 ?: null, $prId]);
 
-        $jeStmt = $pdo->prepare("
-            SELECT je.*
-            FROM journal_entries je
-            WHERE je.reference_id = ?
-              AND je.reference_type IN ('payment', 'write_off', 'insurance_payment')
-              AND je.id > ?
-            ORDER BY je.id ASC
-        ");
-        $jeStmt->execute([(string)$invoiceId, $lastRevId]);
-        $paymentJEs = $jeStmt->fetchAll(PDO::FETCH_ASSOC);
-
-        if (empty($paymentJEs) && !empty($invoice['invoice_no'])) {
-            $jeStmt2 = $pdo->prepare("
-                SELECT je.* 
-                FROM journal_entries je 
-                WHERE (je.description LIKE ? OR je.reference LIKE ?)
-                  AND je.reference_type IN ('payment', 'write_off', 'insurance_payment')
-                  AND je.id > ?
-                ORDER BY je.id ASC
-            ");
-            $likeInv = '%' . $invoice['invoice_no'] . '%';
-            $jeStmt2->execute([$likeInv, $likeInv, $lastRevId]);
-            $paymentJEs = $jeStmt2->fetchAll(PDO::FETCH_ASSOC);
-        }
-
-        $createdReversals = [];
-
-        // Helper to generate a REV- journal reference
-        $lastRef = $pdo->query("SELECT reference FROM journal_entries ORDER BY id DESC LIMIT 1")->fetchColumn();
-        $seq = 1; 
-        if ($lastRef && preg_match('/(\d+)$/', $lastRef, $m)) {
-            $seq = (int)$m[1] + 1;
-        }
-
-        if (!empty($paymentJEs)) {
-            // Reverse each payment/write-off journal entry by swapping debits and credits
-            foreach ($paymentJEs as $je) {
-                $revRef = 'REV-' . date('Ymd') . '-' . str_pad($seq++, 4, '0', STR_PAD_LEFT);
-                $revDesc = 'Reversal: ' . $je['description'] . ' | Reason: ' . $reason;
-
-                $insJE = $pdo->prepare("
-                    INSERT INTO journal_entries 
-                        (entry_date, reference, description, reference_type, reference_id, posted, posted_at, created_at)
-                    VALUES (CURDATE(), ?, ?, 'payment_reversal', ?, 1, NOW(), NOW())
-                ");
-                $insJE->execute([$revRef, $revDesc, (string)$invoiceId]);
-                $revJeId = (int)$pdo->lastInsertId();
-
-                // Fetch original lines
-                $linesStmt = $pdo->prepare("SELECT * FROM journal_entry_lines WHERE journal_entry_id = ?");
-                $linesStmt->execute([$je['id']]);
-                $lines = $linesStmt->fetchAll(PDO::FETCH_ASSOC);
-
-                $insLine = $pdo->prepare("
-                    INSERT INTO journal_entry_lines 
-                        (journal_entry_id, account_id, line_description, debit, credit) 
-                    VALUES (?, ?, ?, ?, ?)
-                ");
-                foreach ($lines as $line) {
-                    // SWAP: Debit becomes Credit, Credit becomes Debit
-                    $newDebit = $line['credit'];
-                    $newCredit = $line['debit'];
-                    $lineDesc = 'Reversal: ' . ($line['line_description'] ?: 'Payment Line') . ' (Reason: ' . $reason . ')';
-                    $insLine->execute([$revJeId, $line['account_id'], $lineDesc, $newDebit, $newCredit]);
-                }
-
-                $createdReversals[] = $revRef;
-            }
-        } else {
-            // Fallback: If no journal entry was found but paid_amount > 0, create explicit reversal
-            $paidAmt = round((float)$invoice['paid_amount']);
-            if ($paidAmt > 0) {
-                $revRef = 'REV-' . date('Ymd') . '-' . str_pad($seq++, 4, '0', STR_PAD_LEFT);
-                $revDesc = 'Payment Reversal: ' . $invoice['invoice_no'] . ' | Reason: ' . $reason;
-
-                $pdo->prepare("
-                    INSERT INTO journal_entries 
-                        (entry_date, reference, description, reference_type, reference_id, posted, posted_at, created_at)
-                    VALUES (CURDATE(), ?, ?, 'payment_reversal', ?, 1, NOW(), NOW())
-                ")->execute([$revRef, $revDesc, (string)$invoiceId]);
-                $revJeId = (int)$pdo->lastInsertId();
-
-                $patientAccId = fin_private_ar_acct($pdo);
-                if (!$patientAccId) $patientAccId = 7;
-                $cashAccId = 1003; // Default cash/bank
-
-                // Dr Patient Receivable (reinstate debt)
-                $pdo->prepare("INSERT INTO journal_entry_lines (journal_entry_id, account_id, line_description, debit, credit) VALUES (?, ?, ?, ?, 0)")
-                    ->execute([$revJeId, $patientAccId, 'Reinstated receivable — ' . $invoice['invoice_no'] . ' (Reason: ' . $reason . ')', $paidAmt]);
-                // Cr Cash/Bank (reversal of received cash)
-                $pdo->prepare("INSERT INTO journal_entry_lines (journal_entry_id, account_id, line_description, debit, credit) VALUES (?, ?, ?, 0, ?)")
-                    ->execute([$revJeId, $cashAccId, 'Payment reversal cash — ' . $invoice['invoice_no'], $paidAmt]);
-
-                $createdReversals[] = $revRef;
-            }
-        }
-
-        // 3. Keep payment records for the audit trail — mark them reversed so they no longer count as paid
-        $pdo->prepare("UPDATE payment_records SET status = 'reversed', notes = CONCAT(COALESCE(notes,''), ?) WHERE invoice_id = ? AND status IN ('completed','written_off','pending')")
-            ->execute([' | Reversed: ' . $reason, $invoiceId]);
-
-        // 4. Recalculate original patient share to set the pending balance
-        $invTotal = round((float)$invoice['total']);
-        $insIdInv = (int)($invoice['insurance_id'] ?? 0);
-        $patIdInv = (int)($invoice['patient_id'] ?? 0);
-        $copayPctInv = 100.0;
-        if ($insIdInv && ($invoice['payment_type'] === 'insurance' || $invoice['payment_type'] === 'mixed')) {
-            $copayPctInv = getPatientCopayPercentage($pdo, $patIdInv, $insIdInv);
-        }
-
-        $restoredBalance = invoicePatientShare($pdo, $invoiceId, $copayPctInv, $invTotal);
-
-        // 5. Reset invoice to 'issued' (pending), paid_amount = 0, balance = restoredBalance
-        $resetStmt = $pdo->prepare("
-            UPDATE invoices 
-            SET status = 'issued',
-                paid_amount = 0.00,
-                balance = ?,
-                payment_method = NULL,
-                payment_received_by = NULL,
-                transaction_reference = NULL,
-                updated_at = NOW()
-            WHERE id = ?
-        ");
-        $resetStmt->execute([$restoredBalance, $invoiceId]);
-
-        // 6. Audit log in invoice_edit_logs
-        $userName = $_SESSION['user_name'] ?? ($_SESSION['name'] ?? ($_SESSION['username'] ?? 'Admin'));
-        $pdo->prepare("
-            INSERT INTO invoice_edit_logs 
-                (invoice_id, user_id, user_name, action_type, edit_summary, old_values, new_values, edit_reason, ip_address, created_at)
-            VALUES (?, ?, ?, 'revert_payment', ?, ?, ?, ?, ?, NOW())
-        ")->execute([
-            $invoiceId,
-            $userId,
-            $userName,
-            'Payment reverted back to pending (issued). Reversal JE: ' . implode(', ', $createdReversals),
-            json_encode(['status' => $invoice['status'], 'paid_amount' => $invoice['paid_amount'], 'balance' => $invoice['balance'], 'payment_records' => count($payRecords)]),
-            json_encode(['status' => 'issued', 'paid_amount' => 0, 'balance' => $restoredBalance, 'reversal_refs' => $createdReversals]),
-            $reason,
-            $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1'
-        ]);
-
+        $newPaid = round($paid - $amt);
+        $bal = max(0, round($share - $newPaid - $wo));
+        if ($bal <= 1.05) $bal = 0;
+        $st = $invoice['status'] === 'cancelled' ? 'cancelled' : ($bal <= 0 ? 'paid' : ($newPaid + $wo > 0 ? 'partial' : 'issued'));
+        $pdo->prepare("UPDATE invoices SET paid_amount = ?, balance = ?, status = ? WHERE id = ?")->execute([$newPaid, $bal, $st, $invoiceId]);
+        try { fin_sync_payment($pdo, $prId); } catch (Throwable $e) { error_log('refund_surplus ledger: ' . $e->getMessage()); }   // the safety net posts it otherwise
+        if (function_exists('log_activity')) log_activity($pdo, 'UPDATE', 'payment_records', "Refund of $amt RWF ($pm) on {$invoice['invoice_no']}", $prId, $receipt, ['invoice_id' => $invoiceId, 'amount' => $amt]);
         $pdo->commit();
-
-        success([
-            'invoice_id' => $invoiceId,
-            'invoice_no' => $invoice['invoice_no'],
-            'patient_no' => $invoice['patient_no'],
-            'status' => 'issued',
-            'restored_balance' => $restoredBalance,
-            'reversal_refs' => $createdReversals,
-            'deleted_payments_count' => count($payRecords)
-        ], 'Invoice reverted to pending successfully. ' . count($createdReversals) . ' reversal journal entry(ies) posted.');
-    } catch (Exception $e) {
-        $pdo->rollBack();
-        error('Failed to revert invoice: ' . $e->getMessage(), 500);
+        success(['receipt_no' => $receipt, 'amount' => $amt, 'still_to_refund' => $surplus - $amt], 'Refund of ' . number_format($amt) . ' RWF recorded.');
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        error($e->getMessage(), $e instanceof RuntimeException ? 409 : 500);
     }
 }
 
@@ -2191,21 +2501,20 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'lab_ord
     
     if (!$visitId || !$patientId) error('visit_id and patient_id required', 422);
     if (empty($tests)) error('Select at least one test', 422);
+    require_once __DIR__ . '/../../includes/clinical_guard.php';
+    cg_require_vitals($pdo, $visitId, true); // a nurse records the vital signs of a nursing patient first (reception still bills)
 
     // A nurse (who is not also doctor / admin / reception) may order only lab tests, only on lab-only visits (Laboratory department)
+    // or nursing visits (NURSING department: the patient came for nursing care, no doctor)
     $uRoles = lf_roles($pdo, (int)($_SESSION['user_id'] ?? 0));
     if (in_array('nurse', $uRoles, true) && !array_intersect($uRoles, ['doctor', 'admin', 'administrator', 'receptionist'])) {
         $labDeptId = (int)$pdo->query("SELECT id FROM departments WHERE code = 'LAB' OR name LIKE 'Laboratory%' ORDER BY (code = 'LAB') DESC, id LIMIT 1")->fetchColumn();
         $vdq = $pdo->prepare("SELECT department_id FROM visits WHERE id = ? AND patient_id = ?");
         $vdq->execute([$visitId, $patientId]);
         $vDept = $vdq->fetchColumn();
-        if ($vDept === false || !$labDeptId || (int)$vDept !== $labDeptId) error('Nurses can order lab tests only for lab-only visits (Laboratory department).', 403);
-        $orderType = 'lab';
-        $dupq = $pdo->prepare("SELECT 1 FROM medical_orders WHERE visit_id = ? AND order_type = 'lab' AND service_id = ? AND status <> 'cancelled' LIMIT 1");
-        foreach ($tests as $t) {
-            $dupq->execute([$visitId, (int)($t['service_id'] ?? 0)]);
-            if ((int)($t['service_id'] ?? 0) && $dupq->fetchColumn()) error('"' . ($t['name'] ?? 'This test') . '" is already ordered for this visit.', 409);
-        }
+        $nurDeptId = (int)$pdo->query("SELECT id FROM departments WHERE code = 'NURS' OR name = 'NURSING' ORDER BY (code = 'NURS') DESC, id LIMIT 1")->fetchColumn();
+        if ($vDept === false || !in_array((int)$vDept, array_filter([$labDeptId, $nurDeptId]), true)) error('Nurses can order lab tests only for Laboratory or Nursing visits. For a patient seen by a doctor, the doctor orders the tests.', 403);
+        $orderType = 'lab'; // the same test may be ordered again on the visit (repeat test): no duplicate block
     }
     
     $pdo->beginTransaction();
@@ -2234,7 +2543,7 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'lab_ord
         if (isset($input['copayment_percentage'])) {
             $copayPct = (float)$input['copayment_percentage'];
         } elseif ($insuranceId) {
-            $copayPct = getPatientCopayPercentage($pdo, $patientId, (int)$insuranceId);
+            $copayPct = visitRate($pdo, $visitId, (int)$insuranceId) ?? getPatientCopayPercentage($pdo, $patientId, (int)$insuranceId);
         }
         // Determine payment type based on copayment
         // If input explicitly says insurance, respect it (e.g., Private insurance with 100% copay)
@@ -2245,7 +2554,16 @@ if ($method === 'POST' && isset($_GET['action']) && $_GET['action'] === 'lab_ord
         } elseif ($insuranceId) {
             $paymentType = 'insurance';
         }
-        
+        // Each test at the payer's price (insurer's agreed price, else self-pay), whatever the browser sent
+        if (!visitForeignTariff($pdo, $visitId)) {
+            foreach ($tests as &$t) {
+                if (empty($t['service_id'])) continue;
+                $rp = billRulePrice($pdo, (int)$t['service_id'], $insuranceId ? (int)$insuranceId : 0, $visitId, $patientId);
+                if ($rp !== null) $t['price'] = $rp;
+            }
+            unset($t);
+        }
+
         $subtotal = round(array_sum(array_column($tests, 'price')));
         
         // Calculate patient balance based on insurance
@@ -2296,14 +2614,19 @@ if ($method === 'POST' && (empty($action) || $action === 'create')) {
     $chk->execute([$visitId,$patientId]);
     $visit = $chk->fetch();
     if (!$visit) error('Visit not found for this patient',404);
+    require_once __DIR__ . '/../../includes/clinical_guard.php';
+    cg_require_vitals($pdo, $visitId, true); // a nurse records the vital signs of a nursing patient first (reception still bills)
 
     // ── Backend duplicate guard: block service_ids already invoiced this visit ──
     // Applies to procedure, radiology/imaging, and lab categories (not medications).
     $guardCategories = ['procedure','radiology','imaging','lab','laboratory'];
+    // allow_repeat (sent by consultation, procedures and department pages): the same procedure / lab test given again on purpose, so those skip the block; imaging stays guarded
+    $allowRepeatProc = !empty($input['allow_repeat']);
     $incomingServiceIds = [];
     foreach ($input['items'] as $item) {
         $cat = strtolower($item['category'] ?? '');
         $sid = (int)($item['service_id'] ?? 0);
+        if ($allowRepeatProc && in_array($cat, ['procedure', 'lab', 'laboratory'], true)) continue;
         if ($sid > 0 && in_array($cat, $guardCategories)) {
             $incomingServiceIds[] = $sid;
         }
@@ -2341,7 +2664,7 @@ if ($method === 'POST' && (empty($action) || $action === 'create')) {
     if (isset($input['copayment_percentage'])) {
         $copaymentPct = (float)$input['copayment_percentage'];
     } elseif ($insId) {
-        $copaymentPct = getPatientCopayPercentage($pdo, $patientId, (int)$insId);
+        $copaymentPct = visitRate($pdo, $visitId, (int)$insId) ?? getPatientCopayPercentage($pdo, $patientId, (int)$insId);
     }
     // Determine payment type based on copayment
     // If frontend explicitly passed payment_type=insurance, respect it (e.g., Private insurance with 100% copay still uses insurance prices)
@@ -2352,6 +2675,18 @@ if ($method === 'POST' && (empty($action) || $action === 'create')) {
     } elseif ($insId) {
         $paymentType = 'insurance';
     }
+
+    // A drug line sent with its prescription item (source_type 'rx_item'): linked, so removing / changing that item later
+    // touches exactly this line. Only an item of this visit's prescriptions is accepted.
+    $rxLinks = [];
+    $wantLink = array_filter(array_map(fn($it) => ($it['source_type'] ?? '') === 'rx_item' ? (int)($it['source_id'] ?? 0) : 0, $input['items']));
+    if ($wantLink && inv_link_cols($pdo)) { // before the transaction (may ALTER)
+        $lk = $pdo->prepare("SELECT pi.id FROM pharmacy_prescription_items pi JOIN pharmacy_prescriptions p ON p.id = pi.prescription_id
+                             WHERE p.visit_id = ? AND pi.id IN (" . implode(',', array_fill(0, count($wantLink), '?')) . ")");
+        $lk->execute(array_merge([$visitId], array_values($wantLink)));
+        $rxLinks = array_flip(array_map('intval', $lk->fetchAll(PDO::FETCH_COLUMN)));
+    }
+    $linkStmt = $rxLinks ? $pdo->prepare("UPDATE invoice_items SET source_type = 'rx_item', source_id = ? WHERE id = ?") : null;
 
     // drug lines store the drug id in item_id (service_id has an FK to service_catalog)
     $pdo->beginTransaction();
@@ -2367,9 +2702,16 @@ if ($method === 'POST' && (empty($action) || $action === 'create')) {
     foreach ($input['items'] as $item) {
         $qty           = max(1,(int)($item['quantity']??1));
         $price         = tariffLinePrice($pdo, $visitId, (int)($item['service_id'] ?? 0) ?: null, (float)($item['unit_price']??0), $item['category'] ?? 'consultation');
-        // Self-pay catalog service (not a drug, not insured line): the non-insured price from servicePrice(), whatever the browser sent
-        if (!$foreign && empty($item['apply_insurance']) && !empty($item['service_id']) && !in_array(strtolower($item['category'] ?? ''), DRUG_CATEGORIES, true)
-            && ($rulePrice = servicePrice($pdo, (int)$item['service_id'], null, visitTariff($pdo, $visitId, $patientId))) > 0) $price = $rulePrice;
+        // Catalog service (not a drug): the price of the invoice's payer, whatever the browser sent.
+        // Insurance invoice: the insurer's agreed price (Insurance Prices), unless the line is explicitly marked "patient pays full" (apply_insurance = 0).
+        // Self-pay invoice, or a line the patient pays in full: the self-pay price.
+        if (!$foreign && !empty($item['service_id']) && !in_array(strtolower($item['category'] ?? ''), DRUG_CATEGORIES, true)) {
+            $lineInsured = $paymentType === 'insurance' && $insId && (!array_key_exists('apply_insurance', $item) || !empty($item['apply_insurance']));
+            if ($lineInsured || empty($item['apply_insurance'])) {
+                $rulePrice = billRulePrice($pdo, (int)$item['service_id'], $lineInsured ? (int)$insId : 0, $visitId, $patientId);
+                if ($rulePrice !== null) $price = $rulePrice;
+            }
+        }
         $isDrugLine    = in_array(strtolower($item['category'] ?? ''), DRUG_CATEGORIES, true);
         $itemDisc      = (float)($item['discount']??0);
         $insurancePrice= $foreign ? 0 : (float)($item['insurance_price']??0);
@@ -2384,13 +2726,16 @@ if ($method === 'POST' && (empty($action) || $action === 'create')) {
             $item['category'] ?? 'consultation',
             $qty, $price, $insurancePrice, $patientTopup, $applyIns, $itemDisc, $total
         ]);
+        $srcId = ($item['source_type'] ?? '') === 'rx_item' ? (int)($item['source_id'] ?? 0) : 0;
+        if ($linkStmt && $srcId && isset($rxLinks[$srcId])) $linkStmt->execute([$srcId, (int)$pdo->lastInsertId()]);
     }
 
     // Totals, patient share (copay + top-ups), balance and the single sale journal entry
     recalcInvoice($pdo, $invoiceId);
 
     // Update visit: append invoice reference to notes (do NOT overwrite department_id or doctor_name)
-    $pdo->prepare("UPDATE visits SET status='in_progress', notes=CONCAT(COALESCE(notes,''), ' | Invoice: ', ?) WHERE id=?")
+    // A closed visit keeps its status (late charges are billing, not a reopening of the clinical record)
+    $pdo->prepare("UPDATE visits SET status=IF(closed_at IS NULL, 'in_progress', status), notes=CONCAT(COALESCE(notes,''), ' | Invoice: ', ?) WHERE id=?")
         ->execute([
             $invoiceNo,
             $visitId
@@ -2412,10 +2757,11 @@ if ($method === 'POST' && $action === 'remove_item') {
     $input = json_decode(file_get_contents('php://input'), true) ?? [];
     $itemId = (int)($input['item_id'] ?? 0);
     if (!$itemId) error('item_id required', 422);
-    $q = $pdo->prepare("SELECT ii.description, ii.invoice_id, i.status FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE ii.id = ?");
+    $q = $pdo->prepare("SELECT ii.description, ii.invoice_id, ii.ordered_by, ii.added_by, i.status, i.created_by AS inv_created_by FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE ii.id = ?");
     $q->execute([$itemId]);
     $row = $q->fetch();
     if (!$row) error('Invoice item not found', 404);
+    invRequireLineOwner($pdo, $row);
     if ($row['status'] === 'cancelled') error('This invoice is cancelled', 409);
     $uid = $_SESSION['user_id'] ?? null;
     $uName = trim(($_SESSION['user_data']['first_name'] ?? '') . ' ' . ($_SESSION['user_data']['last_name'] ?? '')) ?: ('User #' . $uid);
@@ -2531,6 +2877,9 @@ if ($method === 'POST' && $action === 'edit_invoice_full') {
             }
             $pdo->prepare("UPDATE invoice_items SET service_id = ?, description = ? WHERE id = ?")->execute([$newSvc, 'Consultation Fee — ' . $svc['procedure_name'], $itemId]);
             $priceSummaryParts[] = "{$orig['description']} → {$svc['procedure_name']}";
+        }
+        if (abs((float)$orig['unit_price'] - $newUnitPrice) > 0.01 || abs((float)$orig['insurance_price'] - $newInsPrice) > 0.01 || ($newSvc && $newSvc !== (int)$orig['service_id'] && $orig['category'] === 'consultation')) {
+            invRequireLineOwner($pdo, $orig + ['inv_created_by' => $oldInvoice['created_by'] ?? null], !($newSvc && $newSvc !== (int)$orig['service_id']) && $newUnitPrice > 0);
         }
         $newTopup = 0; // top-ups removed
         $itemDisc = (float)($orig['discount'] ?? 0);
@@ -2692,6 +3041,7 @@ if ($method === 'PUT') {
         }
         $status  = $balance<=0 ? 'paid' : ($paid>0 ? 'partial' : 'issued');
         $pdo->prepare("UPDATE invoices SET paid_amount=?,balance=?,status=? WHERE id=?")->execute([$paid,$balance,$status,$id]);
+        debtSync($pdo, (int)$id);
         success(null,'Payment updated');
     }
 

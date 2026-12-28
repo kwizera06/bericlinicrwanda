@@ -1,10 +1,10 @@
 <?php
 // includes/dash/pharmacist.php — Pharmacist dashboard. Plain PHP, echoes html. Helpers: includes/dash_ui.php.
-// Pharmacy dispenses and sells from store 1005 (Clinic Store), see handlers/pharmacy/pharmacy.php. Drugs = items.is_medication=1.
+// Stock figures are for the Main Store (no Clinic Store); prescriptions are given from the department stores. Drugs = items.is_medication=1.
 // Minimum per batch (reorder_level, or min_stock_level when reorder_level is 0), compared with positive on-hand of the drug in that store.
 [$from, $to] = dx_range('today');
 $PH = 'pharmacy.php?module=pharmacy';
-$STORE = 1005;
+$STORE = (int)$pdo->query("SELECT id FROM stores WHERE is_active=1 AND type<>'department' ORDER BY (UPPER(code)='MAIN') DESC, id LIMIT 1")->fetchColumn();   // Main Store
 $range = [$from, $to];
 $inRange = fn($col) => "$col >= ? AND $col < DATE_ADD(?, INTERVAL 1 DAY)";
 

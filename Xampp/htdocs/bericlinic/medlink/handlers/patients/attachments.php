@@ -17,10 +17,11 @@ $method = $_SERVER['REQUEST_METHOD'];
 if ($method === 'GET') {
     $pid = (int)($_GET['patient_id'] ?? 0);
     if (!$pid) error('patient_id required', 422);
+    require_once __DIR__ . '/../../includes/dept_scope.php';
     $q = $pdo->prepare("SELECT a.id, a.visit_id, a.type, a.file_path, a.original_name, a.note, a.created_at, v.visit_no,
                                COALESCE(CONCAT(u.first_name,' ',u.last_name), u.username) AS uploaded_by_name
                         FROM patient_attachments a LEFT JOIN visits v ON v.id = a.visit_id LEFT JOIN users u ON u.id = a.uploaded_by
-                        WHERE a.patient_id = ? ORDER BY a.id DESC");
+                        WHERE a.patient_id = ? AND (a.visit_id IS NULL OR " . ds_sql($pdo, 'a.visit_id') . ") ORDER BY a.id DESC");
     $q->execute([$pid]);
     success($q->fetchAll());
 }

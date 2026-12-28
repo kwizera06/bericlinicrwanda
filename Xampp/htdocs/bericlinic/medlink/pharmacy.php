@@ -21,6 +21,14 @@ $subModuleTitles = [
 
 $currentTitle = isset($subModuleTitles[$subModule]) ? $subModuleTitles[$subModule] : 'Pharmacy';
 ?>
+<script>
+// After Edit / Delete Records in a prescription window: close it and read the list again
+window.rxAfterManage = () => {
+  document.querySelectorAll('#rx-dispense-modal, .rx-view-modal').forEach(m => m.remove());
+  if (typeof rxPharmLoad === 'function' && document.getElementById('rx-pharm-tbody')) rxPharmLoad();
+  if (typeof rxDispensedLoad === 'function' && document.getElementById('rx-dispensed-tbody')) rxDispensedLoad();
+};
+</script>
 
 <!-- Page Header -->
 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; flex-wrap: wrap; gap: 16px;">
@@ -35,7 +43,7 @@ $currentTitle = isset($subModuleTitles[$subModule]) ? $subModuleTitles[$subModul
                 'stock' => 'Manage pharmacy inventory and stock levels',
                 'interaction' => 'Check for drug interactions and allergies',
                 'controlled-drugs' => 'Manage controlled substances and narcotics',
-                'stock-request' => 'Request stock items from central store',
+                'stock-request' => 'Request stock items from the main store',
                 'stock-receive' => 'Receive and verify incoming stock deliveries',
                 'stock-movements' => 'Track all pharmacy stock movements in/out'
             ];
@@ -212,7 +220,7 @@ PRESCRIPTIONS
                     <i class="fas fa-search" style="color: var(--primary-color);"></i> Search Prescriptions
                 </label>
                 <div style="position: relative;">
-                    <input type="text" id="rx-filter-search" placeholder="Search by Patient name/No, Rx #, Doctor, Drug, Phone..." 
+                    <input type="text" id="rx-filter-search" placeholder="Search by Patient name/No, Rx #, Doctor, Drug, Phone (all dates)..." 
                            oninput="rxDebounceSearch()" onkeydown="if(event.key==='Enter'){rxCurrentPage=1;rxPharmLoad();}"
                            style="width: 100%; padding: 9px 32px 9px 12px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 13px; background: white;">
                     <button id="rx-search-clear-btn" onclick="rxClearSearch()" style="display:none; position:absolute; right:8px; top:50%; transform:translateY(-50%); border:none; background:none; color:var(--gray-400); cursor:pointer; font-size:14px;">&times;</button>
@@ -459,8 +467,8 @@ async function rxPharmLoad(){
   if(searchVal) url += `&search=${encodeURIComponent(searchVal)}`;
   if(statusVal && statusVal !== 'all') url += `&status=${encodeURIComponent(statusVal)}`;
   if(destVal && destVal !== 'all') url += `&destination=${encodeURIComponent(destVal)}`;
-  if(fromVal) url += `&from=${encodeURIComponent(fromVal)}`;
-  if(toVal) url += `&to=${encodeURIComponent(toVal)}`;
+  if(fromVal && !searchVal) url += `&from=${encodeURIComponent(fromVal)}`; // a search looks through every date
+  if(toVal && !searchVal) url += `&to=${encodeURIComponent(toVal)}`;
 
   try{
     const r = await fetch(url);
@@ -631,6 +639,9 @@ async function rxPharmView(id){
     if(j.success && j.data){
       const rx = j.data;
       const items = rx.items || [];
+      // The store this prescription is given from: the department in charge, or Nursing
+      window._rxStoreName = rx.stock_store_name || 'the department store';
+      const stName = dqEsc(window._rxStoreName);
       const patientName = ((rx.pat_first||'')+' '+(rx.pat_last||'')).trim() || '—';
       const doctorName = ((rx.doc_first||'')+' '+(rx.doc_last||'')).trim() || (rx.doctor_name||'—');
       const isActive = rx.status === 'active';
@@ -653,10 +664,10 @@ async function rxPharmView(id){
 
         const stockBadge = isPending && canDispense && !isOutside
           ? (clinicStock <= 0 
-              ? '<span style="font-size:11px;color:#dc2626;font-weight:700;"><i class="fas fa-exclamation-triangle"></i> Out of stock (0 in Clinic Store)</span>'
+              ? '<span style="font-size:11px;color:#dc2626;font-weight:700;"><i class="fas fa-exclamation-triangle"></i> Out of stock (0 in ' + stName + ')</span>'
               : (hasEnoughStock 
-                  ? `<span style="font-size:11px;color:#16a34a;font-weight:500;">✓ ${clinicStock} avail in Clinic Store</span>`
-                  : `<span style="font-size:11px;color:#d97706;font-weight:600;"><i class="fas fa-exclamation-circle"></i> Low: only ${clinicStock} avail in Clinic Store</span>`))
+                  ? `<span style="font-size:11px;color:#16a34a;font-weight:500;">✓ ${clinicStock} avail in ${stName}</span>`
+                  : `<span style="font-size:11px;color:#d97706;font-weight:600;"><i class="fas fa-exclamation-circle"></i> Low: only ${clinicStock} avail in ${stName}</span>`))
           : '';
 
         let dispInputHtml = '';
@@ -701,7 +712,7 @@ async function rxPharmView(id){
           <td style="padding:12px 10px;text-align:center;">
             ${dispInputHtml}
           </td>
-          <td style="padding:12px 10px;text-align:center;">${statusBadge}</td>
+          <td style="padding:12px 10px;text-align:center;white-space:nowrap;">${statusBadge}${window.RM ? RM.btns('medicine', it.id, 'rxAfterManage') : ''}</td>
         </tr>`;
       }).join('');
 
@@ -764,7 +775,7 @@ async function rxPharmView(id){
 
           ${canDispense ? `
             <div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:12px 16px;font-size:12px;color:#1e40af;">
-              <i class="fas fa-info-circle"></i> <strong>Inventory Notice:</strong> Confirming dispensing will automatically deduct item quantities from <strong>Clinic Store (Store #1005)</strong> using FIFO and post the journal entry (Dr COGS / Cr Clinic Store).
+              <i class="fas fa-info-circle"></i> <strong>Inventory Notice:</strong> Confirming dispensing will automatically deduct item quantities from <strong>${stName}</strong> (the department in charge, or Nursing) using FIFO and post the journal entry (Dr COGS / Cr Clinic Store).
             </div>
           ` : ''}
         </div>
@@ -815,9 +826,9 @@ async function rxDispense(prescriptionId){
 
     if (qty > 0) {
       if (clinicStock <= 0) {
-        errors.push(`"${drugName}" is out of stock in Clinic Store (0 available).`);
+        errors.push(`"${drugName}" is out of stock in ${window._rxStoreName} (0 available).`);
       } else if (qty > clinicStock) {
-        errors.push(`"${drugName}": Dispense quantity (${qty}) exceeds available Clinic Store stock (${clinicStock}).`);
+        errors.push(`"${drugName}": Dispense quantity (${qty}) exceeds available stock in ${window._rxStoreName} (${clinicStock}).`);
       } else {
         items.push({item_id: parseInt(itemId), quantity_dispensed: qty});
       }
@@ -825,14 +836,14 @@ async function rxDispense(prescriptionId){
   });
   
   if (errors.length > 0) {
-    return alert('⚠️ Warning - Cannot Dispense:\n\n' + errors.join('\n') + '\n\nPlease adjust quantities to match available stock in Clinic Store.');
+    return alert('⚠️ Warning - Cannot Dispense:\n\n' + errors.join('\n') + '\n\nPlease adjust quantities to match available stock in ' + window._rxStoreName + '.');
   }
 
   if(!items.length) {
-    return alert('⚠️ Warning: No valid items to dispense. Please make sure quantities are greater than 0 and stock is available in Clinic Store.');
+    return alert('⚠️ Warning: No valid items to dispense. Please make sure quantities are greater than 0 and stock is available in ' + window._rxStoreName + '.');
   }
   
-  if(!confirm('Confirm dispensing ' + items.length + ' item(s)?\n\nStock will be deducted from Clinic Store and a journal entry will be posted.')) return;
+  if(!confirm('Confirm dispensing ' + items.length + ' item(s)?\n\nStock will be deducted from ' + window._rxStoreName + ' and a journal entry will be posted.')) return;
   
   try{
     const r = await fetch(rxAPI+'&action=dispense', {
@@ -988,7 +999,7 @@ DISPENSING
                     <i class="fas fa-search" style="color: var(--primary-color);"></i> Search Dispensed Orders
                 </label>
                 <div style="position: relative;">
-                    <input type="text" id="rx-disp-search" placeholder="Search by Patient name/No, Rx #, Doctor, Drug..." 
+                    <input type="text" id="rx-disp-search" placeholder="Search by Patient name/No, Rx #, Doctor, Drug (all dates)..." 
                            oninput="rxDispDebounceSearch()" onkeydown="if(event.key==='Enter'){rxDispCurrentPage=1;rxDispensedLoad();}"
                            style="width: 100%; padding: 9px 32px 9px 12px; border: 1px solid var(--gray-200); border-radius: 8px; font-size: 13px; background: white;">
                     <button id="rx-disp-clear-btn" onclick="rxDispClearSearch()" style="display:none; position:absolute; right:8px; top:50%; transform:translateY(-50%); border:none; background:none; color:var(--gray-400); cursor:pointer; font-size:14px;">&times;</button>
@@ -1239,8 +1250,8 @@ async function rxDispensedLoad(){
   let url = `${rxDispAPI}&page=${rxDispCurrentPage}&limit=${rxDispCurrentLimit}&status=${encodeURIComponent(statusVal)}`;
   if(searchVal) url += `&search=${encodeURIComponent(searchVal)}`;
   if(destVal && destVal !== 'all') url += `&destination=${encodeURIComponent(destVal)}`;
-  if(fromVal) url += `&from=${encodeURIComponent(fromVal)}`;
-  if(toVal) url += `&to=${encodeURIComponent(toVal)}`;
+  if(fromVal && !searchVal) url += `&from=${encodeURIComponent(fromVal)}`; // a search looks through every date
+  if(toVal && !searchVal) url += `&to=${encodeURIComponent(toVal)}`;
 
   try{
     const r = await fetch(url);
@@ -1403,6 +1414,9 @@ async function rxDispensedView(id){
     if(j.success && j.data){
       const rx = j.data;
       const items = rx.items || [];
+      // The store this prescription is given from: the department in charge, or Nursing
+      window._rxStoreName = rx.stock_store_name || 'the department store';
+      const stName = dqEsc(window._rxStoreName);
       const patientName = ((rx.pat_first||'')+' '+(rx.pat_last||'')).trim() || '—';
       const doctorName = ((rx.doc_first||'')+' '+(rx.doc_last||'')).trim() || (rx.doctor_name||'—');
       
@@ -1414,7 +1428,7 @@ async function rxDispensedView(id){
         const itemTotal = qtyDispensed * unitPrice;
 
         return `<tr style="border-bottom:1px solid var(--gray-100);">
-          <td style="padding:10px 12px;font-weight:600;color:var(--gray-900);">${dqEsc(drugName)}</td>
+          <td style="padding:10px 12px;font-weight:600;color:var(--gray-900);">${dqEsc(drugName)}${window.RM ? RM.btns('medicine', it.id, 'rxAfterManage') : ''}</td>
           <td style="padding:10px 12px;color:var(--gray-700);">${dqEsc(it.dosage||'—')}</td>
           <td style="padding:10px 12px;color:var(--gray-700);">${dqEsc(it.frequency||'—')}</td>
           <td style="padding:10px 12px;color:var(--gray-700);">${dqEsc(it.duration||'—')}</td>
@@ -1428,6 +1442,7 @@ async function rxDispensedView(id){
       const total = items.reduce((sum, it) => sum + (parseFloat(it.quantity_dispensed||0) * parseFloat(it.selling_price || it.unit_price || 0)), 0);
       
       const modal = document.createElement('div');
+      modal.className = 'rx-view-modal';
       modal.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.5);backdrop-filter:blur(2px);display:flex;align-items:center;justify-content:center;';
       modal.innerHTML = `<div style="background:white;border-radius:14px;width:820px;max-width:95vw;max-height:88vh;display:flex;flex-direction:column;box-shadow:0 25px 60px rgba(0,0,0,0.3);overflow:hidden;">
         <!-- Modal Header -->
@@ -2516,7 +2531,7 @@ async function srqCancel(id) {
 }
 
 function srqOpenModal() {
-    if (!confirm('Create new stock request? Use the central store "Transfer Stock" feature to create requests.')) {
+    if (!confirm('Create new stock request? Use the main store "Transfer Stock" feature to create requests.')) {
         window.location.href = 'inventory.php?module=inventory&sub=transfers&action=new';
     }
 }
@@ -2552,7 +2567,7 @@ async function rcvLoad() {
                 ptBody.innerHTML = '<tr><td colspan="6" style="padding:48px;text-align:center;color:var(--gray-400);">No pending transfers</td></tr>';
             } else {
                 ptBody.innerHTML = transfers.map(t => {
-                    const fromName = t.from_store_name || 'Central Store';
+                    const fromName = t.from_store_name || 'Main Store';
                     return `<tr>
                         <td style="padding:12px 16px;font-weight:500;">${t.transfer_number}</td>
                         <td style="padding:12px 16px;">${fromName}</td>

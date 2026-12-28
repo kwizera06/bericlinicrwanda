@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . '/../beri_employee.php';
 // includes/dash/managing_director.php — Managing Director: whole-hospital view. Billed/collected/expenses come from dx_metric (dash_metrics.php).
 [$from, $to] = dx_range('month');
 $days = (int)((strtotime($to) - strtotime($from)) / 86400) + 1;          // length of the period in days
@@ -18,10 +19,18 @@ $visits = (int)dx_val($pdo, "SELECT COUNT(*) FROM visits WHERE status <> 'cancel
 // Patient receivables (all-time) = SUM(invoices.balance) of open invoices.
 $patOwed = (float)dx_val($pdo, "SELECT SUM(balance) FROM invoices WHERE status NOT IN ('cancelled','paid','draft')");
 // Insurer receivables (all-time) = per insurance/mixed invoice: total - balance (patient share) - insurer_paid_amount, never below 0.
-$insRows = dx_rows($pdo, "SELECT COALESCE(c.name,'Unknown insurer') name, COUNT(*) n, SUM(GREATEST(0, i.total - i.balance - i.insurer_paid_amount)) owed
+$insRows = dx_rows($pdo, "SELECT COALESCE(c.name,'Unknown insurer') name, COUNT(*) n, SUM(GREATEST(0, i.total - i.balance - i.insurer_paid_amount - i.beri_share)) owed
     FROM invoices i LEFT JOIN insurance_companies c ON c.id = i.insurance_id
     WHERE i.payment_type IN ('insurance','mixed') AND i.status NOT IN ('cancelled','paid','draft')
     GROUP BY i.insurance_id, c.name HAVING owed > 0 ORDER BY owed DESC");
+// Co-pay of BERI employees who used another insurer: owed by BERI insurance
+$beriRow = dx_rows($pdo, "SELECT COUNT(*) n, SUM(beri_share - beri_paid) owed FROM invoices WHERE beri_share > beri_paid AND status NOT IN ('cancelled','draft')")[0] ?? null;
+if ($beriRow && (float)$beriRow['owed'] > 0) {
+    $bn = beri_insurer_name($pdo); $at = array_search($bn, array_column($insRows, 'name'), true);
+    if ($at === false) $insRows[] = ['name' => $bn, 'n' => (int)$beriRow['n'], 'owed' => (float)$beriRow['owed']];
+    else { $insRows[$at]['n'] += (int)$beriRow['n']; $insRows[$at]['owed'] += (float)$beriRow['owed']; }
+    usort($insRows, fn($a, $b) => $b['owed'] <=> $a['owed']);
+}
 $insOwed = array_sum(array_column($insRows, 'owed'));
 
 // Stock value = sum(quantity * unit_cost) of batches with stock; asset value = current book value of assets still held.

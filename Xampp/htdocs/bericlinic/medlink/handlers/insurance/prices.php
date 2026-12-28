@@ -78,7 +78,7 @@ try {
     $insIds = array_map('intval', array_column($companies, 'id'));
 
     // act vs lab test (service_catalog has no kind column; lab = these specialities)
-    $labIn = "IN ('BIOCHEMISTRY','Bacteriology','Hematology','Immuno-Serology','Parasitology','SEROLOGY')";
+    $labIn = "IN ('BIOCHEMISTRY','Bacteriology','Hematology','Immuno-Serology','Parasitology','SEROLOGY','Laboratory')";
     $kindSql = ['lab' => $labIn, 'act' => 'NOT ' . $labIn][$_GET['kind'] ?? ''] ?? '';
 
     // rows

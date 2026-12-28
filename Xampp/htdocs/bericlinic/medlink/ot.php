@@ -67,7 +67,7 @@ async function otNewSurgery(){
   await otLoadMeds();
   // Load procedures from service_catalog
   let procOpts = '<option value="">Select procedure...</option>';
-  try{ const r=await fetch((typeof _apiBase !== 'undefined' ? _apiBase : 'api.php')+'?endpoint=patients/billing&action=services&category=procedure'); const j=await r.json(); if(j.success) j.data.forEach(s=>{ procOpts+=`<option value="${s.id}" data-price="${s.unit_price}">${oEsc(s.name)} (${parseFloat(s.unit_price).toLocaleString()} RWF)</option>`; }); }catch(e){}
+  try{ const r=await fetch((typeof _apiBase !== 'undefined' ? _apiBase : 'api.php')+'?endpoint=patients/billing&action=services&priced=1&category=procedure'); const j=await r.json(); if(j.success) j.data.forEach(s=>{ procOpts+=`<option value="${s.id}" data-price="${s.unit_price}">${oEsc(s.name)} (${parseFloat(s.unit_price).toLocaleString()} RWF)</option>`; }); }catch(e){}
 
   // Load admitted patients
   let ptOpts = '<option value="">Select patient...</option>';
@@ -167,7 +167,7 @@ async function otSave(){
 let otMedsCache = [];
 async function otLoadMeds(){
   if(otMedsCache.length) return;
-  try{ const r=await fetch((typeof _apiBase !== 'undefined' ? _apiBase : 'api.php')+'?endpoint=pharmacy/items&is_medication=1&limit=200'); const j=await r.json(); if(j.success) otMedsCache=j.data; }catch(e){}
+  try{ const r=await fetch((typeof _apiBase !== 'undefined' ? _apiBase : 'api.php')+'?endpoint=pharmacy/items&priced=1&is_medication=1&limit=200'); const j=await r.json(); if(j.success) otMedsCache=j.data; }catch(e){}
 }
 
 function otAddItem(){

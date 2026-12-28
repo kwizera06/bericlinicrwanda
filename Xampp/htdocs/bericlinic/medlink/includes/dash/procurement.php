@@ -1,52 +1,72 @@
 <?php
 // includes/dash/procurement.php — Procurement Officer dashboard.
-// Live system = purchase_requests / purchase_orders / supplier_invoices (what procurement.php and the inventory handlers write).
-// The pm_* tables are not referenced by any page or handler, so they are not used here.
+// Orders = final 'purchase-order' rows of procurement_documents (what procurement.php writes); bills = supplier_invoices; requests = purchase_requests.
 [$from, $to] = dx_range('month');
-$po = 'procurement.php?module=procurement&sub=purchase-orders';
-$deliv = 'procurement.php?module=procurement&sub=expected-deliveries';
-$inv = 'procurement.php?module=procurement&sub=supplier-invoices';
+$po = 'procurement.php?module=procurement&sub=purchase-order';
+$inv = 'procurement.php?module=procurement&sub=invoice';
 $inbox = 'approval-inbox.php';
 
-// Open PO = issued but not fully received: sent, confirmed, partially_received (draft is not yet with the supplier).
-$open = "po.status IN ('sent','confirmed','partially_received')";
+// Open PO = final order with something still to receive: ordered quantities minus what its final GRNs accepted.
+// A GRN reaches its order through data.src: GRN -> inspection -> delivery note -> purchase order.
+$pdDocs = [];
+foreach (dx_rows($pdo, "SELECT id, doc_type, doc_no, supplier_name, amount, data FROM procurement_documents WHERE status = 'final' AND doc_type IN ('purchase-order','delivery-note','delivery-evaluation','grn')") as $r) {
+    $r['data'] = json_decode((string)$r['data'], true) ?: [];
+    $pdDocs[(int)$r['id']] = $r;
+}
+$got = [];
+foreach ($pdDocs as $d) {
+    if ($d['doc_type'] !== 'grn') continue;
+    $o = $d;
+    for ($k = 0; $k < 3 && $o; $k++) $o = $pdDocs[(int)($o['data']['src'] ?? 0)] ?? null;
+    if ($o && $o['doc_type'] === 'purchase-order') foreach ($d['data']['lines'] ?? [] as $l) $got[(int)$o['id']][(int)($l['item_id'] ?? 0)] = ($got[(int)$o['id']][(int)($l['item_id'] ?? 0)] ?? 0) + (float)($l['accepted'] ?? 0);
+}
+$openPo = [];
+foreach ($pdDocs as $pid => $d) {
+    if ($d['doc_type'] !== 'purchase-order') continue;
+    $want = [];
+    foreach ($d['data']['items'] ?? [] as $l) if (!empty($l['item_id'])) $want[(int)$l['item_id']] = ($want[(int)$l['item_id']] ?? 0) + (float)($l['qty'] ?? 0);
+    foreach ($want as $item => $qty) if (($got[$pid][$item] ?? 0) + 0.001 < $qty) {
+        $due = (string)($d['data']['delivery_date'] ?? '');
+        $openPo[] = ['po_number' => $d['doc_no'], 'company_name' => $d['supplier_name'], 'total_amount' => $d['amount'], 'delivery_date' => $due !== '' ? $due : null,
+                     'late' => $due !== '' ? (int)round((strtotime(date('Y-m-d')) - strtotime($due)) / 86400) : null];
+        break;
+    }
+}
+usort($openPo, fn($a, $b) => ($b['late'] ?? PHP_INT_MIN) <=> ($a['late'] ?? PHP_INT_MIN));   // most overdue first, orders without a date last
 
 // Requests awaiting approval: purchase_requests.status = 'pending' (same rule as the approval inbox).
 $prPending = (int)dx_val($pdo, "SELECT COUNT(*) FROM purchase_requests WHERE status = 'pending'");
-$poOpen = (int)dx_val($pdo, "SELECT COUNT(*) FROM purchase_orders po WHERE $open");
-// Overdue delivery: open PO whose delivery_date is before today.
-$overdue = (int)dx_val($pdo, "SELECT COUNT(*) FROM purchase_orders po WHERE $open AND po.delivery_date < CURDATE()");
+$poOpen = count($openPo);
+// Overdue delivery: open PO whose required delivery date is before today.
+$overdue = count(array_filter($openPo, fn($r) => ($r['late'] ?? 0) > 0));
 // Unpaid supplier invoices: posted or partially_paid; amount owed = amount - paid_amount.
 $unpaid = dx_rows($pdo, "SELECT COUNT(*) n, COALESCE(SUM(amount - paid_amount), 0) owed FROM supplier_invoices WHERE status IN ('posted','partially_paid')")[0] ?? ['n' => 0, 'owed' => 0];
-// Spend this period = total_amount of purchase orders raised (order_date in range) that are not draft or cancelled.
-// There is no received-date column, so order_date is used.
-$spendWhere = "po.status NOT IN ('draft','cancelled') AND po.order_date >= ? AND po.order_date <= ?";
-$spend = (float)dx_val($pdo, "SELECT SUM(po.total_amount) FROM purchase_orders po WHERE $spendWhere", [$from, $to]);
+// Spend this period = value of the purchase orders finalized with an order date in the range.
+$spendWhere = "po.doc_type = 'purchase-order' AND po.status = 'final' AND po.doc_date >= ? AND po.doc_date <= ?";
+$spend = (float)dx_val($pdo, "SELECT SUM(po.amount) FROM procurement_documents po WHERE $spendWhere", [$from, $to]);
 // Items below reorder: items whose active stock (all batches/stores) is at or under their reorder level (level > 0).
 $low = (int)dx_val($pdo, "SELECT COUNT(*) FROM (SELECT item_id FROM stock_batches WHERE is_active = 1 GROUP BY item_id HAVING MAX(reorder_level) > 0 AND SUM(quantity) <= MAX(reorder_level)) x");
 
 echo dx_head('Procurement', "$greeting, $firstName. Purchase requests, orders and supplier invoices.", [$from, $to]);
 
 echo dx_attention([
-    ['deliveries overdue', $deliv, $overdue],
+    ['deliveries overdue', $po, $overdue],
     ['requests awaiting approval', $inbox, $prPending],
     ['supplier invoices unpaid', $inv, $unpaid['n']],
 ]);
 
 echo dx_cards([
     ['Requests awaiting approval', dx_num($prPending), 'fa-file-signature', '#d97706', 'status pending', $inbox],
-    ['Open purchase orders', dx_num($poOpen), 'fa-file-invoice', '#2563eb', 'sent, confirmed or part-received', $po],
-    ['Deliveries overdue', dx_num($overdue), 'fa-truck', '#dc2626', 'expected date passed, not received', $deliv],
+    ['Open purchase orders', dx_num($poOpen), 'fa-file-invoice', '#2563eb', 'issued, not fully received', $po],
+    ['Deliveries overdue', dx_num($overdue), 'fa-truck', '#dc2626', 'expected date passed, not received', $po],
     ['Supplier invoices unpaid', dx_num($unpaid['n']), 'fa-money-bill-wave', '#7c3aed', dx_money($unpaid['owed']) . ' owed', $inv],
-    ['Spend this period', dx_money($spend), 'fa-coins', '#059669', 'purchase orders raised, excl. draft/cancelled', $po],
+    ['Spend this period', dx_money($spend), 'fa-coins', '#059669', 'purchase orders finalized', $po],
     ['Items below reorder level', dx_num($low), 'fa-boxes-stacked', '#ea580c', 'stock at or under minimum', 'inventory.php?module=inventory'],
 ]);
 
 // Table: open POs, most overdue first (POs without an expected date last).
 $rows = [];
-foreach (dx_rows($pdo, "SELECT po.po_number, s.company_name, po.total_amount, po.delivery_date, DATEDIFF(CURDATE(), po.delivery_date) late
-        FROM purchase_orders po LEFT JOIN suppliers s ON s.id = po.supplier_id WHERE $open
-        ORDER BY po.delivery_date IS NULL, po.delivery_date LIMIT 10") as $r) {
+foreach (array_slice($openPo, 0, 10) as $r) {
     $late = $r['delivery_date'] === null ? null : (int)$r['late'];
     $rows[] = [$r['po_number'], $r['company_name'] ?? '-', dx_money($r['total_amount']), $r['delivery_date'] ?? '-',
         ['html' => $late !== null && $late > 0 ? dx_badge($late . ' days', '#dc2626') : dx_badge($late === null ? 'n/a' : 'On time', '#059669')]];
@@ -64,13 +84,13 @@ echo dx_grid([$t1, $t2], 2);
 
 // Graph: spend per supplier in the period, top 10 (same spend definition as the card).
 $items = [];
-foreach (dx_rows($pdo, "SELECT COALESCE(s.company_name, 'Unknown') n, SUM(po.total_amount) v FROM purchase_orders po LEFT JOIN suppliers s ON s.id = po.supplier_id
-        WHERE $spendWhere GROUP BY po.supplier_id, n ORDER BY v DESC LIMIT 10", [$from, $to]) as $r) $items[$r['n']] = (float)$r['v'];
+foreach (dx_rows($pdo, "SELECT COALESCE(NULLIF(po.supplier_name, ''), 'Unknown') n, SUM(po.amount) v FROM procurement_documents po
+        WHERE $spendWhere GROUP BY n ORDER BY v DESC LIMIT 10", [$from, $to]) as $r) $items[$r['n']] = (float)$r['v'];
 // Graph: spend per month, last 6 months (same definition, ignores the date filter).
 [$labels, $keys] = dx_months(6);
 $by = [];
-foreach (dx_rows($pdo, "SELECT DATE_FORMAT(po.order_date, '%Y-%m') m, SUM(po.total_amount) v FROM purchase_orders po
-        WHERE po.status NOT IN ('draft','cancelled') AND po.order_date >= ? GROUP BY m", [$keys[0] . '-01']) as $r) $by[$r['m']] = (float)$r['v'];
+foreach (dx_rows($pdo, "SELECT DATE_FORMAT(po.doc_date, '%Y-%m') m, SUM(po.amount) v FROM procurement_documents po
+        WHERE po.doc_type = 'purchase-order' AND po.status = 'final' AND po.doc_date >= ? GROUP BY m", [$keys[0] . '-01']) as $r) $by[$r['m']] = (float)$r['v'];
 $vals = array_map(fn($k) => $by[$k] ?? 0, $keys);
 echo dx_grid([dx_bars('Spend per supplier (top 10)', $items, 'dx_money', '#2563eb'), dx_cols('Monthly spend, last 6 months', $labels, ['Spend' => $vals], ['fmt' => 'dx_money'])], 2);
 

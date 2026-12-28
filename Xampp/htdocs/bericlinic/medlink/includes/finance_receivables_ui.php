@@ -308,6 +308,7 @@ async function rvSaveLine(id, itemId, btn, reprice){
   btn.disabled = false; rvAfter(id, ok);
 }
 async function rvRemoveLine(id, itemId){
+  if(window.RM && RM.can('invoice','delete')) return RM.del('invoice', +itemId, () => rvAfter(id, true));   // with the test / medicine it bills
   if(!confirm('Remove this line from the invoice?')) return;
   rvAfter(id, await rvBill(id, {action: 'remove_item', item_id: itemId}));
 }

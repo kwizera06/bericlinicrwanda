@@ -1,6 +1,7 @@
 <?php
 // handlers/consultation/queue.php
 require_once __DIR__ . '/../../includes/database.php';
+require_once __DIR__ . '/../../includes/invoice_rate.php';   // rateSql(): insurance rate changed for one visit
 function jsonResponse($d,$s=200){http_response_code($s);echo json_encode($d);exit();}
 function success($d=null,$m='Success',$s=200){jsonResponse(['success'=>true,'message'=>$m,'data'=>$d],$s);}
 function error($m,$s=400){jsonResponse(['success'=>false,'message'=>$m],$s);}
@@ -47,7 +48,7 @@ if ($method === 'GET') {
                v.id AS visit_id, v.visit_no, v.visit_type, v.chief_complaint, v.payment_type, v.insurance_id,
                COALESCE(ic.name, ic2.name, ic3.name) AS company_name,
                COALESCE(ip.name, ip2.name, ip3.name) AS package_name,
-               COALESCE(ip.copayment_percentage, ip2.copayment_percentage, ip3.copayment_percentage, 100) AS copayment_percentage,
+               COALESCE(" . rateSql('v.id', 'v.insurance_id', 'v.patient_id') . ", ip.copayment_percentage, ip2.copayment_percentage, ip3.copayment_percentage, 100) AS copayment_percentage,
                d.name AS department_name,
                c.id AS consultation_id, c.status AS consult_status
         FROM patient_queue pq

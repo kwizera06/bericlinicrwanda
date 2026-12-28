@@ -719,11 +719,19 @@ if ($method === "GET") {
         if ($categoryId) { $sql .= " AND i.category_id=?"; $params[] = $categoryId; }
         if ($activeOnly) { $sql .= " AND i.is_active=1"; }
         if ($medication !== null) { $sql .= " AND i.is_medication=?"; $params[] = $medication ? 1 : 0; }
+        if (($_GET['priced'] ?? '') === '1') {   // doctors' / nurses' lists: nothing without a price
+            require_once __DIR__ . '/../../includes/tariff.php';
+            $sql .= " AND i.is_active = 1 AND " . itemPricedSql('i');
+        }
         $sql .= " ORDER BY i.name";
         $stmt = $pdo->prepare($sql);
         $stmt->execute($params);
         $result = $stmt->fetchAll(PDO::FETCH_ASSOC);
         
+        // Doctors and nurses pick items from this list too: the hospital-wide stock figure is for the stock staff only
+        if (function_exists('canSeeStoreStock') && !canSeeStoreStock($pdo)) foreach ($result as &$r) unset($r['total_stock']);
+        unset($r);
+
         // Add debug info
         $debug_info = [
             'sql_length' => strlen($sql),
@@ -878,6 +886,9 @@ if ($method === "GET") {
 
     // === STOCK MOVEMENTS ===
     if ($action === "movements") {
+        // Once per installation: old department adjustments that lowered stock were written as additions
+        require_once __DIR__ . '/../../includes/stock.php';
+        schema_once('stock_adjust_direction', function () use ($pdo) { stock_fix_adjust_direction($pdo); });
         $itemId = isset($_GET["item_id"]) && $_GET["item_id"] !== '' ? (int)$_GET["item_id"] : null;
         $storeId = isset($_GET["store_id"]) && $_GET["store_id"] !== '' ? (int)$_GET["store_id"] : null;
         $batchId = isset($_GET["batch_id"]) && $_GET["batch_id"] !== '' ? (int)$_GET["batch_id"] : null;
@@ -1389,7 +1400,7 @@ if ($method === "GET") {
 // ============================================
 if ($method === "POST") {
     $input = json_decode(file_get_contents("php://input"), true) ?? [];
-    $userId = !empty($input['user_id']) ? (int)$input['user_id'] : (!empty($input['created_by']) ? (int)$input['created_by'] : $sessionUserId);
+    $userId = $sessionUserId;   // the signed-in user, never what the page sends
 
     // === CREATE STORE WITH COA ACCOUNT ===
     if ($action === "create_store_with_account") {
@@ -1592,21 +1603,62 @@ if ($method === "POST") {
 
     // === CREATE ITEM ===
     if ($action === "create_item") {
-        if (empty($input["name"]) || empty($input["category_id"])) error("Item name and category required", 422);
-        $itemCode = $input["item_code"] ?? ("ITM-" . date("Ymd") . "-" . str_pad(mt_rand(1, 9999), 4, "0", STR_PAD_LEFT));
-        $stmt = $pdo->prepare("INSERT INTO items (name, item_code, generic_name, category_id, uom_id, 
-            is_medication, is_controlled, description, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,NOW())");
-        $stmt->execute([
-            trim($input["name"]), $itemCode,
-            $input["generic_name"] ?? null,
-            (int)$input["category_id"],
-            !empty($input["uom_id"]) ? (int)$input["uom_id"] : null,
-            isset($input["is_medication"]) ? (int)$input["is_medication"] : 0,
-            isset($input["is_controlled"]) ? (int)$input["is_controlled"] : 0,
-            $input["description"] ?? null,
-            $userId
-        ]);
-        success(["id" => (int)$pdo->lastInsertId()], "Item created", 201);
+        $name = trim((string)($input["name"] ?? ""));
+        if ($name === "" || empty($input["category_id"])) error("Item name and category required", 422);
+        $dup = $pdo->prepare("SELECT item_code FROM items WHERE name = ? AND is_active = 1 LIMIT 1");
+        $dup->execute([$name]);
+        if ($dc = $dup->fetchColumn()) error("An item with this name already exists (code $dc). Receive stock on it instead of creating it again.", 409);
+        $qty = max(0, (float)($input["quantity"] ?? 0));
+        // Every new item goes into the Main Store (code MAIN), whatever the request says
+        $storeId = (int)$pdo->query("SELECT id FROM stores WHERE code = 'MAIN' AND is_active = 1 LIMIT 1")->fetchColumn()
+                ?: (int)$pdo->query("SELECT id FROM stores WHERE type = 'central' AND is_active = 1 ORDER BY id LIMIT 1")->fetchColumn();
+        if ($qty > 0 && !$storeId) error("No active Main Store is set up", 500);
+        $expiry = null;
+        if (!empty($input["expiry_date"])) {
+            $d = date_create((string)$input["expiry_date"]);
+            if (!$d) error("Invalid expiry date", 422);
+            $expiry = $d->format("Y-m-d");
+        }
+        $cost = max(0, (float)($input["unit_price"] ?? 0));
+        $sell = max(0, (float)($input["selling_price"] ?? 0));
+        $pdo->beginTransaction();
+        try {
+            // Code given by the system: ITEM-00001, ITEM-00002... the next free number (the form cannot choose it; old items keep their codes)
+            $pdo->query("SELECT id FROM items ORDER BY id DESC LIMIT 1 FOR UPDATE");
+            $n = (int)$pdo->query("SELECT COALESCE(MAX(CAST(SUBSTRING(item_code, 6) AS UNSIGNED)), 0) FROM items WHERE item_code REGEXP '^ITEM-[0-9]{5,}$'")->fetchColumn();
+            $has = $pdo->prepare("SELECT 1 FROM items WHERE item_code = ?");
+            do { $itemCode = "ITEM-" . str_pad((string)++$n, 5, "0", STR_PAD_LEFT); $has->execute([$itemCode]); } while ($has->fetchColumn());
+            $pdo->prepare("INSERT INTO items (name, item_code, generic_name, category_id, uom_id, is_medication, is_controlled, description, unit_price, selling_price, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,NOW())")
+                ->execute([
+                    $name, $itemCode,
+                    trim((string)($input["generic_name"] ?? "")) ?: null,
+                    (int)$input["category_id"],
+                    !empty($input["uom_id"]) ? (int)$input["uom_id"] : null,
+                    (int)($input["is_medication"] ?? 0),
+                    (int)($input["is_controlled"] ?? 0),
+                    trim((string)($input["description"] ?? "")) ?: null,
+                    $cost, $sell, $userId
+                ]);
+            $itemId = (int)$pdo->lastInsertId();
+            // Opening stock: one batch (batch number, expiry, reorder level) in the Main Store, and its stock movement
+            if ($qty > 0) {
+                $pdo->prepare("INSERT INTO stock_batches (item_id, store_id, batch_number, quantity, unit_cost, selling_price, expiry_date, received_date, reorder_level, is_active, created_by, created_at) VALUES (?,?,?,?,?,?,?,CURDATE(),?,1,?,NOW())")
+                    ->execute([$itemId, $storeId, trim((string)($input["batch_number"] ?? "")) ?: null, $qty, $cost, $sell, $expiry, max(0, (float)($input["reorder_level"] ?? 0)), $userId]);
+                $batchId = (int)$pdo->lastInsertId();
+                $pdo->prepare("INSERT INTO stock_movements (item_id, batch_id, to_store_id, movement_type, reference_type, quantity, unit_cost, notes, created_by, created_at) VALUES (?,?,?,'purchase_receipt','opening_balance',?,?,?,?,NOW())")
+                    ->execute([$itemId, $batchId, $storeId, $qty, $cost, 'Opening stock (new item)', $userId]);
+            }
+            // Insurer prices: an insurer left empty does not cover the item
+            $ip = $pdo->prepare("INSERT INTO item_insurance_prices (item_id, insurance_id, price, insurance_pays) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE price = VALUES(price), insurance_pays = VALUES(insurance_pays)");
+            foreach ((array)($input["insurance_prices"] ?? []) as $insId => $p) {
+                if ((int)$insId > 0 && (float)$p > 0) $ip->execute([$itemId, (int)$insId, (float)$p, (float)$p]);
+            }
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if ($pdo->inTransaction()) $pdo->rollBack();
+            error("Could not create the item: " . $e->getMessage(), 500);
+        }
+        success(["id" => $itemId, "item_code" => $itemCode], "Item created ($itemCode)", 201);
     }
 
     // === CREATE ITEM FROM OPENING BALANCE (with stock batch) ===
@@ -1914,7 +1966,8 @@ if ($method === "POST") {
 
         $pdo->beginTransaction();
         try {
-            $batches = $pdo->prepare("SELECT id, quantity, unit_cost, batch_number FROM stock_batches WHERE item_id=? AND store_id=? AND is_active=1 AND quantity > 0 ORDER BY expiry_date ASC, created_at ASC");
+            // Earliest expiry first; batches without an expiry date last (a plain "expiry_date ASC" put them first)
+            $batches = $pdo->prepare("SELECT id, quantity, unit_cost, batch_number FROM stock_batches WHERE item_id=? AND store_id=? AND is_active=1 AND quantity > 0 ORDER BY (expiry_date IS NULL), expiry_date ASC, created_at ASC, id ASC");
             $batches->execute([$itemId, $storeId]);
             $remaining = $quantity;
             $unitCost = 0;
@@ -1926,7 +1979,7 @@ if ($method === "POST") {
                 $pdo->prepare("UPDATE stock_batches SET quantity=? WHERE id=?")->execute([$newQty, $row["id"]]);
                 
                 // Record movement per batch
-                $stmt = $pdo->prepare("INSERT INTO stock_movements (item_id, batch_id, from_store_id, to_store_id, movement_type, quantity, unit_cost, reference_type, reference_id, notes, created_by, created_at) VALUES (?,?,?,NULL,'dispensing',?,?,?,?,?,NOW())");
+                $stmt = $pdo->prepare("INSERT INTO stock_movements (item_id, batch_id, from_store_id, to_store_id, movement_type, quantity, unit_cost, reference_type, reference_id, notes, created_by, created_at) VALUES (?,?,?,NULL,'dispensing',?,?,?,?,?,?,NOW())");
                 $stmt->execute([
                     $itemId, $row["id"], $storeId, $deduct, (float)$row["unit_cost"],
                     $input["reference_type"] ?? "dispensing",
@@ -2464,7 +2517,7 @@ if ($method === "POST") {
                 // Zero out the batch
                 $pdo->prepare("UPDATE stock_batches SET quantity=0, is_active=0 WHERE id=?")->execute([$b['id']]);
                 // Movement record
-                $pdo->prepare("INSERT INTO stock_movements (item_id, batch_id, from_store_id, to_store_id, movement_type, quantity, unit_cost, notes, created_by, created_at) VALUES (?,?,?,NULL,'expiry',?,?,?,NOW())")
+                $pdo->prepare("INSERT INTO stock_movements (item_id, batch_id, from_store_id, to_store_id, movement_type, quantity, unit_cost, notes, created_by, created_at) VALUES (?,?,?,NULL,'expiry',?,?,?,?,NOW())")
                     ->execute([$b['item_id'], $b['id'], $storeId, $b['quantity'], $b['unit_cost'], 'Expired - written off', $userId]);
             }
             // Journal: Dr Drug Expiration Expense (1021), Cr each Store account
@@ -2744,7 +2797,7 @@ if ($method === "POST") {
         $sourceStockId = (int)($input['source_stock_id'] ?? 0);
         $qty = (float)($input['quantity'] ?? 0);
         $reason = trim($input['reason'] ?? 'Stock consolidation');
-        $userId = !empty($input['user_id']) ? (int)$input['user_id'] : (!empty($input['created_by']) ? (int)$input['created_by'] : $sessionUserId);
+        $userId = $sessionUserId;   // the signed-in user, never what the page sends
         
         if (!$sourceItemId || !$destItemId || !$sourceStockId || $qty <= 0) {
             error('source_item_id, dest_item_id, source_stock_id, and quantity required', 422);
@@ -2887,7 +2940,7 @@ if ($method === "POST") {
 // ============================================
 if ($method === "PUT") {
     $input = json_decode(file_get_contents("php://input"), true) ?? [];
-    $userId = !empty($input['user_id']) ? (int)$input['user_id'] : (!empty($input['created_by']) ? (int)$input['created_by'] : $sessionUserId);
+    $userId = $sessionUserId;   // the signed-in user, never what the page sends
 
     // === EDIT PAST STOCK ADJUSTMENT (id = stock_movements.id) ===
     // Editable: quantity_change (signed), reason, notes. Re-applies the delta to the batch and the journal entry.
@@ -3049,7 +3102,23 @@ if ($method === "PUT") {
 
     // === UPDATE STOCK BATCH ===
     if ($action === "update_batch" && $id) {
-        if (!isInventoryAdmin()) error("Permission denied: Only administrators can update stock batches or quantities.", 403);
+        $cur = $pdo->prepare("SELECT item_id, store_id, quantity, unit_cost FROM stock_batches WHERE id=?");
+        $cur->execute([$id]);
+        $curB = $cur->fetch(PDO::FETCH_ASSOC);
+        if (!$curB) error("Stock batch not found", 404);
+        // An empty line never stocked (added to the Main Store with quantity 0) may be filled by the storekeeper;
+        // changing real stock stays with administrators.
+        $mv = $pdo->prepare("SELECT COUNT(*) FROM stock_movements WHERE batch_id=?");
+        $mv->execute([$id]);
+        $isPlaceholder = (float)$curB['quantity'] == 0 && !(int)$mv->fetchColumn();
+        if (!isInventoryAdmin() && !$isPlaceholder) error("Permission denied: Only administrators can update stock batches or quantities.", 403);
+        if ($isPlaceholder && (float)($input['quantity'] ?? 0) > 0) {
+            $isMed = $pdo->prepare("SELECT is_medication FROM items WHERE id=?");
+            $isMed->execute([(int)$curB['item_id']]);
+            $exp = normalizeExpiryDate($input['expiry_date'] ?? null);
+            if ($isMed->fetchColumn() && !$exp) error("Enter the expiry date of this medicine batch", 422);
+            if ($exp && $exp < date('Y-m-d')) error("The expiry date is already past", 422);
+        }
         $allowed = ["quantity","unit_cost","selling_price","reorder_level","min_stock_level","max_stock_level",
             "expiry_date","received_date","batch_number","location_rack","notes","is_active"];
         $sets = []; $params = [];
@@ -3066,6 +3135,17 @@ if ($method === "PUT") {
         if (!$sets) error("No fields to update", 422);
         $params[] = $id;
         $pdo->prepare("UPDATE stock_batches SET " . implode(",", $sets) . " WHERE id=?")->execute($params);
+        // Quantity changed: keep it in the stock history
+        if (array_key_exists('quantity', $input)) {
+            $diff = (float)$input['quantity'] - (float)$curB['quantity'];
+            if (abs($diff) > 0.0001) {
+                $cost = array_key_exists('unit_cost', $input) ? (float)$input['unit_cost'] : (float)$curB['unit_cost'];
+                $pdo->prepare("INSERT INTO stock_movements (item_id, batch_id, to_store_id, from_store_id, movement_type, reference_type, quantity, unit_cost, notes, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,NOW())")
+                    ->execute([(int)$curB['item_id'], $id, $diff > 0 ? (int)$curB['store_id'] : null, $diff < 0 ? (int)$curB['store_id'] : null,
+                        $isPlaceholder ? 'purchase_receipt' : 'adjustment', $isPlaceholder ? 'opening_balance' : 'batch_edit', abs($diff), $cost,
+                        $isPlaceholder ? 'Opening stock entered on Main Store line' : ('Quantity edited ' . (float)$curB['quantity'] . ' → ' . (float)$input['quantity']), $userId ?? null]);
+            }
+        }
         success(null, "Batch updated");
     }
 
@@ -3090,7 +3170,7 @@ if ($method === "PUT") {
         }
         $pdo->prepare("UPDATE purchase_requests SET status=? WHERE id=?")->execute([$input["status"], $prId]);
         if ($input["status"] === "approved") {
-            $approvedBy = !empty($input["approved_by"]) ? (int)$input["approved_by"] : $userId;
+            $approvedBy = $userId;
             $pdo->prepare("UPDATE purchase_requests SET approved_by=?, approved_at=NOW() WHERE id=?")->execute([$approvedBy, $prId]);
         }
         success(null, "Purchase request status updated");
@@ -3176,7 +3256,21 @@ if ($method === "DELETE") {
     }
     if ($action === "delete_batch" && $id) {
         if (!isInventoryAdmin()) error("Permission denied: Only administrators can deactivate or delete stock batches.", 403);
+        // The quantity leaves the store totals, so it is written in the stock history (it used to disappear without a trace;
+        // removing a negative batch silently raised the stock).
+        $b = $pdo->prepare("SELECT * FROM stock_batches WHERE id=? AND is_active=1");
+        $b->execute([$id]);
+        $b = $b->fetch(PDO::FETCH_ASSOC);
+        if (!$b) error("Stock batch not found", 404);
+        $pdo->beginTransaction();
         $pdo->prepare("UPDATE stock_batches SET is_active=0 WHERE id=?")->execute([$id]);
+        $q = (float)$b['quantity'];
+        if (abs($q) > 0.0001) {
+            $pdo->prepare("INSERT INTO stock_movements (item_id, batch_id, from_store_id, to_store_id, movement_type, reference_type, quantity, unit_cost, notes, created_by, created_at) VALUES (?,?,?,?,'adjustment','batch_delete',?,?,?,?,NOW())")
+                ->execute([(int)$b['item_id'], $id, $q > 0 ? (int)$b['store_id'] : null, $q < 0 ? (int)$b['store_id'] : null, abs($q), (float)$b['unit_cost'],
+                    'Batch ' . ($b['batch_number'] ?: '#' . $id) . ' deleted (quantity ' . $q . ' removed from stock)', $userId ?? null]);
+        }
+        $pdo->commit();
         success(null, "Batch deactivated");
     }
     if ($action === "delete_transfer" && $id) {

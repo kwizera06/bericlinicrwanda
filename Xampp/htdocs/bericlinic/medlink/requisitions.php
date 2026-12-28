@@ -3,9 +3,16 @@
 require_once __DIR__ . '/includes/header.php';
 $subModule = isset($_GET['sub']) ? $_GET['sub'] : 'my-requests';
 if ($subModule === 'internal-requisition') $subModule = 'my-requests';
+// "Approvals & Verification" tab: only the people who may approve (administrators and storekeepers, isStockOfficer()),
+// whatever page Roles & Access gives other roles: department staff never approve stock requests.
+require_once __DIR__ . '/includes/auth.php';
+$canVerify = isStockOfficer();
+if (!$canVerify && $subModule === 'verification') $subModule = 'my-requests';
+// "My Department Store" lives under the my-requests tab (same menu grant): what the user's department currently holds
+$view = ($subModule === 'my-requests' && ($_GET['view'] ?? '') === 'store') ? 'store' : 'list';
 $subTitles = [
     'my-requests' => 'My Consumable Requests',
-    'verification' => 'Requisition Approvals & Expense Posting',
+    'verification' => 'Requisition Approvals',
     'approved' => 'Approved Requisitions & Stock Issued'
 ];
 $currentTitle = $subTitles[$subModule] ?? 'Internal Requisitions';
@@ -25,17 +32,56 @@ $currentTitle = $subTitles[$subModule] ?? 'Internal Requisitions';
 
 <!-- Navigation Tabs -->
 <div style="display:flex;gap:6px;margin-bottom:18px;background:white;padding:6px;border-radius:10px;box-shadow:var(--shadow);width:fit-content;flex-wrap:wrap;">
-  <a href="requisitions.php?sub=my-requests" style="text-decoration:none;padding:9px 20px;border-radius:8px;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:6px;<?php echo $subModule=='my-requests'?'background:var(--primary-color);color:white;':'background:transparent;color:var(--gray-600);';?>">
+  <a href="requisitions.php?sub=my-requests" style="text-decoration:none;padding:9px 20px;border-radius:8px;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:6px;<?php echo $subModule=='my-requests'&&$view=='list'?'background:var(--primary-color);color:white;':'background:transparent;color:var(--gray-600);';?>">
     <i class="fas fa-clipboard-list"></i> My Requests
   </a>
+  <a href="requisitions.php?sub=my-requests&view=store" style="text-decoration:none;padding:9px 20px;border-radius:8px;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:6px;<?php echo $view=='store'?'background:var(--primary-color);color:white;':'background:transparent;color:var(--gray-600);';?>">
+    <i class="fas fa-store"></i> My Department Store
+  </a>
+<?php if ($canVerify): ?>
   <a href="requisitions.php?sub=verification" style="text-decoration:none;padding:9px 20px;border-radius:8px;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:6px;<?php echo $subModule=='verification'?'background:var(--primary-color);color:white;':'background:transparent;color:var(--gray-600);';?>">
     <i class="fas fa-check-double"></i> Approvals & Verification
   </a>
+<?php endif; ?>
   <a href="requisitions.php?sub=approved" style="text-decoration:none;padding:9px 20px;border-radius:8px;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:6px;<?php echo $subModule=='approved'?'background:var(--primary-color);color:white;':'background:transparent;color:var(--gray-600);';?>">
     <i class="fas fa-history"></i> Approved & Stock Issued
   </a>
 </div>
 
+<?php if($view=='store'): ?>
+<!-- My Department Store -->
+<div id="req-store-box" style="background:white;border-radius:var(--radius);box-shadow:var(--shadow);">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:16px 18px;border-bottom:1px solid var(--gray-100);">
+    <div>
+      <h3 id="req-store-title" style="font-size:16px;font-weight:700;color:var(--gray-900);margin:0;">Loading...</h3>
+      <div id="req-store-sum" style="font-size:12px;color:var(--gray-500);margin-top:2px;"></div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <select id="req-store-dept" onchange="reqStoreDept=this.value;reqStoreLoad();" style="display:none;padding:8px 10px;border:1px solid var(--gray-300);border-radius:6px;font-size:13px;background:white;min-width:200px;">
+        <option value="">-- Select department --</option>
+      </select>
+      <input type="text" placeholder="Search item..." oninput="reqStoreSearchDebounce(this.value)" style="padding:8px 12px;border:1px solid var(--gray-300);border-radius:6px;font-size:13px;min-width:200px;">
+    </div>
+  </div>
+  <div style="overflow-x:auto;">
+    <table style="width:100%;border-collapse:collapse;font-size:13px;">
+      <thead>
+        <tr style="background:var(--gray-50);border-bottom:2px solid var(--gray-200);">
+          <th style="padding:12px 14px;text-align:left;font-weight:600;">Code</th>
+          <th style="padding:12px 14px;text-align:left;font-weight:600;">Item</th>
+          <th style="padding:12px 14px;text-align:left;font-weight:600;">Category</th>
+          <th style="padding:12px 14px;text-align:right;font-weight:600;">In Store</th>
+          <th style="padding:12px 14px;text-align:left;font-weight:600;">Next Expiry</th>
+          <th style="padding:12px 14px;text-align:right;font-weight:600;">Value</th>
+        </tr>
+      </thead>
+      <tbody id="req-store-tbody">
+        <tr><td colspan="6" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-spinner fa-spin"></i> Loading...</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+<?php else: ?>
 <!-- Stats Overview -->
 <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:14px;margin-bottom:18px;">
   <div style="padding:14px;background:white;border-radius:10px;box-shadow:var(--shadow);text-align:center;border-left:4px solid var(--primary-color);">
@@ -61,7 +107,7 @@ $currentTitle = $subTitles[$subModule] ?? 'Internal Requisitions';
 <div style="background:#fffbeb;border:1px solid #fde68a;border-radius:10px;padding:12px 16px;margin-bottom:16px;font-size:13px;color:#92400e;display:flex;align-items:center;gap:10px;">
   <i class="fas fa-info-circle" style="font-size:18px;"></i>
   <div>
-    <strong>Approvals Workflow:</strong> Review submitted requisitions. When approved, stock is automatically reduced from the selected store batches and a balanced Journal Entry (Debit: Expense, Credit: Inventory) is created in Accounting.
+    <strong>Approvals Workflow:</strong> Review submitted requisitions. When approved, the items move from the Main Store into the requesting department's store (the Nursing store for departments without one). This is a stock movement only, not an expense: the cost is charged when the items are given to the patient.
   </div>
 </div>
 <?php elseif($subModule=='approved'): ?>
@@ -69,7 +115,7 @@ $currentTitle = $subTitles[$subModule] ?? 'Internal Requisitions';
 <div style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;padding:12px 16px;margin-bottom:16px;font-size:13px;color:#166534;display:flex;align-items:center;gap:10px;">
   <i class="fas fa-check-circle" style="font-size:18px;"></i>
   <div>
-    <strong>Historical Log:</strong> All completed requisitions with associated batch stock deductions and Journal Entry accounting references.
+    <strong>Historical Log:</strong> All completed requisitions and the stock moved to each department store.
   </div>
 </div>
 <?php endif; ?>
@@ -127,10 +173,13 @@ $currentTitle = $subTitles[$subModule] ?? 'Internal Requisitions';
   </table>
   <div id="req-pagination" style="display:flex;justify-content:flex-end;gap:6px;padding:12px 16px;border-top:1px solid var(--gray-100);"></div>
 </div>
+<?php endif; ?>
 
 <script>
 const _apiBase = window.location.origin + '<?php echo rtrim(dirname($_SERVER["SCRIPT_NAME"]), "/"); ?>/api.php';
 const REQ_SUB = '<?php echo $subModule; ?>';
+const REQ_VIEW = '<?php echo $view; ?>';
+const REQ_SEE_STOCK = <?php echo canSeeStoreStock($pdo) ? 'true' : 'false'; ?>; // Main Store quantities: stock staff only
 </script>
 <script src="assets/js/requisitions.js?v=<?= @filemtime(__DIR__ . '/assets/js/requisitions.js') ?>"></script>
 

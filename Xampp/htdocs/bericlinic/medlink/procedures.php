@@ -1,5 +1,6 @@
 <?php
 require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/includes/beri_employee.php';
 // Prices are hidden, and removals need admin approval, for everyone except admins and cashiers/finance
 $isNurseOnly = false;
 if (isset($_SESSION['user_id'])) {
@@ -77,7 +78,8 @@ if (isset($_SESSION['user_id'])) {
       <input id="proc-date-from" type="date" onchange="procPage=1;procLoad()" style="padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;color:var(--gray-700);">
       <span style="font-size:12px;color:var(--gray-400);">to</span>
       <input id="proc-date-to" type="date" onchange="procPage=1;procLoad()" style="padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;color:var(--gray-700);">
-      <input id="proc-search" type="text" placeholder="Search patient..." oninput="procSearchDebounce()" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;width:200px;">
+      <select id="proc-status" onchange="procPage=1;procLoad()" title="Which visits to list" style="padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;background:white;"><option value="active">Active visits</option><option value="completed">Completed / closed</option><option value="all">All visits</option></select>
+      <input id="proc-search" type="text" placeholder="Search patient (all dates)..." oninput="procSearchDebounce()" style="padding:8px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;width:200px;">
       <button onclick="procLoad()" style="padding:8px 14px;background:var(--gray-50);border:1px solid var(--gray-200);border-radius:6px;cursor:pointer;font-size:12px;" title="Refresh"><i class="fas fa-sync-alt"></i></button>
     </div>
   </div>
@@ -187,9 +189,12 @@ if (isset($_SESSION['user_id'])) {
   </div>
 </div>
 
-<script src="js/dup-warn.js"></script>
+<script src="js/dup-warn.js?v=<?= filemtime(__DIR__ . '/js/dup-warn.js') ?>"></script>
 <script>
 const _procBase = (typeof window.appBasePath !== 'undefined' && window.appBasePath !== null) ? window.appBasePath : (window.location.pathname.substring(0, window.location.pathname.lastIndexOf('/')) || '');
+// Records can only be changed by their author: edit / delete buttons only on the signed-in user's own records (the server enforces it too)
+const _procUid = <?php echo (int)($_SESSION['user_id'] ?? 0); ?>;
+function procIsAuthor(a){ return parseInt(a||0,10)===_procUid; }
 const procVisitAPI = window.location.origin + _procBase + '/api.php?endpoint=patients/visits';
 const procBillAPI = window.location.origin + _procBase + '/api.php?endpoint=patients/billing';
 const procIsNurse = <?php echo $isNurseOnly ? 'true' : 'false'; ?>;
@@ -203,20 +208,16 @@ let procPage=1;
 // ── Duplicate order guard ─────────────────────────────────────────────────
 const _procSubmittedItems = new Set();
 function _procDupKey(desc){ return String(desc||'').toLowerCase().trim(); }
-function _procCheckDups(descs){
-  const dupes = descs.filter(d => _procSubmittedItems.has(_procDupKey(d)));
-  if(dupes.length){
-    alert('⚠️ Duplicate item(s) already submitted this session:\n\n• ' + dupes.join('\n• ') + '\n\nRemove or deselect them before submitting.');
-    return false;
-  }
-  return true;
-}
+function _procCheckDups(descs){ return true; } // never block: a nurse may give the same medicine / procedure again on the same visit
 function _procMarkSubmitted(descs){ descs.forEach(d => _procSubmittedItems.add(_procDupKey(d))); }
 // ── End duplicate guard ───────────────────────────────────────────────────
 
 // Initialize date filters to last month
 dfRange('proc-date-from','proc-date-to');
 
+// Small "1st, 2nd…" badge: who has waited longest since the doctor wrote the medication / procedure (list stays newest first)
+function procOrdinal(n){ const s=['th','st','nd','rd'], m=n%100; return n+(s[(m-20)%10]||s[m]||s[0]); }
+function procTurnBadge(n){ return `<span title="Order of service: ${procOrdinal(n)} to be served (orders written earliest come first)" style="display:inline-block;min-width:30px;margin-right:6px;padding:1px 6px;border-radius:10px;font-size:11px;font-weight:700;text-align:center;background:${n===1?'#dc2626':n<=3?'#ea580c':'#1d4ed8'};color:#fff;vertical-align:middle;">${procOrdinal(n)}</span>`; }
 function procSearchDebounce(){clearTimeout(procTimer);procTimer=setTimeout(()=>{procPage=1;procLoad();},350);}
 
 async function procLoad(silent){
@@ -229,9 +230,12 @@ async function procLoad(silent){
     document.getElementById('proc-pagination').innerHTML='';
   }
   try{
-    const params=new URLSearchParams({search,status:'open,in_progress',paid_last:1,limit:pgSize('proc',25),page:procPage});
-    if(dateFrom) params.set('date_from', dateFrom);
-    if(dateTo) params.set('date_to', dateTo);
+    // Status filter: active (default; billed ones listed last), completed / closed (to read their records), or all
+    const which=(document.getElementById('proc-status')||{}).value||'active';
+    const params=new URLSearchParams({search,status:which==='completed'?'completed':which==='all'?'open,in_progress,completed':'open,in_progress',limit:pgSize('proc',25),page:procPage});
+    if(which==='active') params.set('paid_last',1);
+    if(dateFrom && !search) params.set('date_from', dateFrom); // a search looks through every date
+    if(dateTo && !search) params.set('date_to', dateTo);
     const r=await fetch(procVisitAPI+'&'+params);
     const j=await r.json();
     if(!j.success){tbody.innerHTML='<tr><td colspan="7" style="padding:30px;text-align:center;color:#dc2626;">'+j.message+'</td></tr>';return;}
@@ -239,7 +243,7 @@ async function procLoad(silent){
     const esc=s=>String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
     const pagination=j.data.pagination||null;
     if(!visits.length){
-      tbody.innerHTML='<tr><td colspan="7" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-clipboard-check" style="font-size:24px;display:block;margin-bottom:8px;"></i>No active visits found.</td></tr>';
+      tbody.innerHTML='<tr><td colspan="7" style="padding:40px;text-align:center;color:var(--gray-400);"><i class="fas fa-clipboard-check" style="font-size:24px;display:block;margin-bottom:8px;"></i>'+(which==='completed'?'No completed visits found.':which==='all'?'No visits found.':'No active visits found.')+'</td></tr>';
       return;
     }
     tbody.innerHTML=visits.map(v=>{
@@ -248,8 +252,10 @@ async function procLoad(silent){
       const isMixed=v.payment_type==='mixed';
       return `<tr style="border-bottom:1px solid var(--gray-100);cursor:pointer;" onclick="procShowFullPage(${v.id},${v.patient_id},'${name.replace(/'/g,"\\'")}')" onmouseover="this.style.background='#f8fafc'" onmouseout="this.style.background=''">
         <td style="padding:12px 14px;">
-          <div style="font-weight:600;font-size:14px;">${name}</div>
+          <div style="font-weight:600;font-size:14px;">${v.turn?procTurnBadge(v.turn):''}${name}</div>
           <div style="font-size:11px;color:var(--gray-500);margin-top:2px;">${v.patient_no||''}</div>
+          ${+v.needs_vitals?'<span class="proc-badge" style="background:#fef2f2;color:#b91c1c;margin-top:4px;display:inline-block;"><i class="fas fa-heartbeat" style="margin-right:3px;"></i>Vital signs first</span>':''}
+          ${v.status==='completed'?`<span class="proc-badge" style="background:#e5e7eb;color:#374151;margin-top:4px;display:inline-block;" title="Visit finished: its records can be read"><i class="fas fa-lock" style="margin-right:3px;"></i>${v.closed_at?'Closed':'Completed'}</span>`:''}
         </td>
         <td style="padding:12px 14px;font-family:monospace;font-size:12px;color:var(--primary-color);">${v.visit_no||''}</td>
         <td style="padding:12px 14px;font-size:12px;color:var(--gray-600);">${v.visit_date||''}</td>
@@ -375,7 +381,7 @@ async function procViewHistory(visitId, patientName){
         const ij=await ir.json();
         if(ij.success && ij.data && ij.data.items){
           ij.data.items.filter(it=>it.category==='procedure').forEach(it=>{
-            procedures.push({...it, invoice_no:inv.invoice_no, date:inv.created_at, status:inv.status, created_by_name:inv.created_by_name||''});
+            procedures.push({...it, author:it.ordered_by||it.added_by||inv.created_by, invoice_no:inv.invoice_no, date:inv.created_at, status:inv.status, created_by_name:inv.created_by_name||''});
           });
         }
       }catch(e){}
@@ -397,7 +403,7 @@ async function procViewHistory(visitId, patientName){
         <td class="px" style="padding:8px 10px;text-align:right;font-weight:600;">${amt.toLocaleString()} RWF</td>
         ${procIsNurse?'':'<td style="padding:8px 10px;font-size:11px;font-family:monospace;">'+(p.invoice_no||'—')+'</td>'}
         <td style="padding:8px 10px;text-align:center;"><span style="padding:2px 6px;border-radius:8px;font-size:10px;font-weight:600;background:${p.status==='paid'?'#d1fae5':'#fef3c7'};color:${p.status==='paid'?'#065f46':'#92400e'};">${p.status||'issued'}</span></td>
-        <td style="padding:8px 10px;text-align:center;">${p.status==='paid'?'':`<button onclick="procEditQty('procedure',${p.id},'${(p.description||p.service_name||'Procedure').replace(/'/g,"\\'")}',${p.quantity||1},${visitId})" style="padding:3px 8px;background:#dbeafe;color:#1d4ed8;border:1px solid #bfdbfe;border-radius:4px;font-size:10px;cursor:pointer;margin-right:4px;" title="Edit quantity"><i class="fas fa-pen"></i></button>`}<button onclick="procDeleteDirect('procedure',${p.id},'${(p.description||p.service_name||'Procedure').replace(/'/g,"\\'")}',${visitId})" style="padding:3px 8px;background:#fee2e2;color:#dc2626;border:1px solid #fecaca;border-radius:4px;font-size:10px;cursor:pointer;" title="Delete Procedure"><i class="fas fa-trash"></i></button></td>
+        <td style="padding:8px 10px;text-align:center;">${!procIsAuthor(p.author)?'<span style="color:var(--gray-400);font-size:11px;" title="Only the person who entered it can change it">—</span>':`${p.status==='paid'?'':`<button onclick="procEditQty('procedure',${p.id},'${(p.description||p.service_name||'Procedure').replace(/'/g,"\\'")}',${p.quantity||1},${visitId})" style="padding:3px 8px;background:#dbeafe;color:#1d4ed8;border:1px solid #bfdbfe;border-radius:4px;font-size:10px;cursor:pointer;margin-right:4px;" title="Edit quantity"><i class="fas fa-pen"></i></button>`}<button onclick="procDeleteDirect('procedure',${p.id},'${(p.description||p.service_name||'Procedure').replace(/'/g,"\\'")}',${visitId})" style="padding:3px 8px;background:#fee2e2;color:#dc2626;border:1px solid #fecaca;border-radius:4px;font-size:10px;cursor:pointer;" title="Delete Procedure"><i class="fas fa-trash"></i></button>`}</td>
       </tr>`;
     }).join('');
     
@@ -441,7 +447,7 @@ async function procSearchServices(){
   }
 
   try{
-    const r=await fetch(window.location.origin + _procBase + '/api.php?endpoint=service-catalog&category=procedure&visit_id='+procData.visitId+'&search='+encodeURIComponent(q));
+    const r=await fetch(window.location.origin + _procBase + '/api.php?endpoint=service-catalog&priced=1&category=procedure&visit_id='+procData.visitId+'&search='+encodeURIComponent(q));
     const j=await r.json();
     const services=(j.data||[]).filter(s => {
       const spec = (s.speciality||'').toLowerCase();
@@ -483,6 +489,19 @@ async function procAddService(id,name,basePrice){
       if(j.success && j.data) insPrice=j.data;
     }catch(e){}
   }
+
+  // The server's price for this visit (insurer's agreed price, else self-pay): what the invoice will really be billed at
+  try{
+    const insCo = window._procInsCompanyId || window._procCompanyId || '';
+    const rr=await fetch(procBillAPI+`&action=rule_price&visit_id=${procData.visitId}&service_id=${id}`+(insCo?`&insurance_id=${insCo}`:''));
+    const rj=await rr.json();
+    if(rj.success && rj.data && parseFloat(rj.data.price)>0){
+      const rp=parseFloat(rj.data.price);
+      if(rj.data.insured && rj.data.agreed) insPrice={price:rp};
+      else if(!rj.data.insured) basePrice=rp;
+      else if(!insPrice) basePrice=rp;
+    }
+  }catch(e){}
 
   // Effective price: use insurance agreed price if available, else base price
   const effectivePrice = insPrice ? parseFloat(insPrice.price)||basePrice : basePrice;
@@ -630,7 +649,8 @@ async function procSubmit(){
       }),
       payment_type:hasAnyInsured&&isIns?'insurance':'self_pay',
       insurance_id:hasAnyInsured&&isIns?(window._procInsCompanyId||procData.insuranceId):null,
-      copayment_percentage:hasAnyInsured&&isIns?procCopay:100
+      copayment_percentage:hasAnyInsured&&isIns?procCopay:100,
+      allow_repeat:true // the same procedure again on purpose: billing.php skips its duplicate-procedure block
     };
     const r=await fetch(procBillAPI,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const j=await r.json();
@@ -653,6 +673,7 @@ async function procSubmit(){
 }
 
 async function procShowFullPage(visitId, patientId, patientName){
+  window._procCur={visitId, patientId, patientName};
   window._procCurrentVisitId = visitId;
   window._procCurrentPatientId = patientId;
   window._procCurrentPatientName = patientName;
@@ -672,7 +693,11 @@ async function procShowFullPage(visitId, patientId, patientName){
   </div>`;
 
   // Action Buttons
-  html+=`<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:24px;">
+  html+=`<div id="proc-acts" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:24px;">
+    <button onclick="procEditVitals(${visitId},${patientId})" title="Also for patients who only come to have their vital signs taken" style="padding:16px;background:#fef2f2;border:2px solid #fecaca;border-radius:12px;cursor:pointer;text-align:center;">
+      <i class="fas fa-heartbeat" style="font-size:24px;color:#dc2626;display:block;margin-bottom:6px;"></i>
+      <div style="font-size:13px;font-weight:600;color:#991b1b;">Vital Signs</div>
+    </button>
     <button onclick="procOpenModal(${visitId})" style="padding:16px;background:#f0f9ff;border:2px solid #bae6fd;border-radius:12px;cursor:pointer;text-align:center;">
       <i class="fas fa-syringe" style="font-size:24px;color:var(--primary-color);display:block;margin-bottom:6px;"></i>
       <div style="font-size:13px;font-weight:600;color:var(--primary-color);">Add Procedure</div>
@@ -685,6 +710,10 @@ async function procShowFullPage(visitId, patientId, patientName){
       <i class="fas fa-box-open" style="font-size:24px;color:#b45309;display:block;margin-bottom:6px;"></i>
       <div style="font-size:13px;font-weight:600;color:#92400e;">Consumables</div>
     </button>
+    <button onclick="procOpenLab(${visitId},${patientId})" style="padding:16px;background:#eef2ff;border:2px solid #c7d2fe;border-radius:12px;cursor:pointer;text-align:center;">
+      <i class="fas fa-flask" style="font-size:24px;color:#4f46e5;display:block;margin-bottom:6px;"></i>
+      <div style="font-size:13px;font-weight:600;color:#3730a3;">Lab Test</div>
+    </button>
   </div>`;
 
   // Load visit details
@@ -693,6 +722,10 @@ async function procShowFullPage(visitId, patientId, patientName){
     if(vj.success){
       const v=vj.data;
       const isIns=v.payment_type==='insurance'||v.payment_type==='mixed';
+      // Nursing patient without vital signs: they come first, the work buttons appear once saved (also enforced by the server)
+      if(+v.needs_vitals) html=html.replace('<div id="proc-acts" style="display:grid;',`<div style="background:#fef2f2;border:1px solid #fecaca;border-radius:12px;padding:16px 18px;margin-bottom:24px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+        <div style="font-size:14px;color:#991b1b;"><strong>Vital signs first.</strong> Record them before any procedure, medication, consumable or lab test.</div>
+        <button onclick="procEditVitals(${visitId},${patientId})" style="padding:10px 18px;background:var(--success-color);color:white;border:none;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;"><i class="fas fa-heartbeat"></i> Record Vital Signs</button></div><div id="proc-acts" style="display:none;`);
       // Store globally for Rx/Lab modals
       procInsId=v.insurance_id||null;        // patient_insurance.id — used for billing
       procPaymentType=v.payment_type||'self_pay';
@@ -776,7 +809,7 @@ async function procShowFullPage(visitId, patientId, patientName){
             <div style="display:flex;align-items:center;gap:12px;">
               <span style="font-size:11px;color:var(--gray-500);"><i class="fas fa-calendar-alt" style="margin-right:3px;"></i>${rx.prescription_date||''}</span>
               <span style="font-size:11px;color:#065f46;font-weight:500;"><i class="fas fa-user-nurse" style="margin-right:3px;opacity:.7;"></i>${esc(performer)}</span>
-              <button onclick="procDeleteDirect('prescription',${rx.id},'${esc(rx.prescription_no||'Prescription').replace(/'/g,"\\'")}',${visitId})" style="padding:3px 8px;background:#fee2e2;color:#dc2626;border:1px solid #fecaca;border-radius:4px;font-size:10px;cursor:pointer;" title="Delete Prescription"><i class="fas fa-trash"></i></button>
+              ${procIsAuthor(rx.created_by||rx.doctor_id)?`<button onclick="procDeleteDirect('prescription',${rx.id},'${esc(rx.prescription_no||'Prescription').replace(/'/g,"\\'")}',${visitId})" style="padding:3px 8px;background:#fee2e2;color:#dc2626;border:1px solid #fecaca;border-radius:4px;font-size:10px;cursor:pointer;" title="Delete Prescription"><i class="fas fa-trash"></i></button>`:''}
             </div>
           </div>`;
         if(rx.items&&rx.items.length){
@@ -794,7 +827,7 @@ async function procShowFullPage(visitId, patientId, patientName){
               <td style="padding:7px 10px;text-align:center;">${esc(it.dosage||'—')}</td>
               <td style="padding:7px 10px;text-align:center;">${esc(it.frequency||'—')}</td>
               <td style="padding:7px 10px;text-align:center;">${esc(it.duration||'—')}</td>
-              <td style="padding:7px 10px;text-align:center;font-weight:600;">${it.quantity||0} <button onclick="procEditQty('prescription_item',${it.id},'${esc(it.item_name||'Item').replace(/'/g,"\\'")}',${it.quantity||1},${visitId})" style="padding:3px 8px;background:#dbeafe;color:#1d4ed8;border:1px solid #bfdbfe;border-radius:4px;font-size:10px;cursor:pointer;margin-left:4px;" title="Edit quantity"><i class="fas fa-pen"></i></button></td>
+              <td style="padding:7px 10px;text-align:center;font-weight:600;">${it.quantity||0} ${procIsAuthor(rx.created_by||rx.doctor_id)?`<button onclick="procEditQty('prescription_item',${it.id},'${esc(it.item_name||'Item').replace(/'/g,"\\'")}',${it.quantity||1},${visitId})" style="padding:3px 8px;background:#dbeafe;color:#1d4ed8;border:1px solid #bfdbfe;border-radius:4px;font-size:10px;cursor:pointer;margin-left:4px;" title="Edit quantity"><i class="fas fa-pen"></i></button>`:''}</td>
             </tr>`;
           });
           html+=`</tbody></table>`;
@@ -818,7 +851,7 @@ async function procShowFullPage(visitId, patientId, patientName){
             <strong style="font-size:13px;">${esc(t.test_name||t.service_name||'Test')}</strong>
             <div style="display:flex;align-items:center;gap:8px;">
               <span style="padding:2px 8px;border-radius:10px;font-size:10px;font-weight:600;color:${stColor};">${t.status||'ordered'}</span>
-              <button onclick="procEditQty('lab',${t.id},'${esc(t.test_name||t.service_name||'Lab Order').replace(/'/g,"\\'")}',1,${visitId})" style="padding:3px 8px;background:#dbeafe;color:#1d4ed8;border:1px solid #bfdbfe;border-radius:4px;font-size:10px;cursor:pointer;margin-right:4px;" title="Edit quantity"><i class="fas fa-pen"></i></button>${procIsNurse?'':`<button onclick="procDeleteDirect('lab',${t.id},'${esc(t.test_name||t.service_name||'Lab Order').replace(/'/g,"\\'")}',${visitId})" style="padding:3px 8px;background:#fee2e2;color:#dc2626;border:1px solid #fecaca;border-radius:4px;font-size:10px;cursor:pointer;" title="Delete Lab Order"><i class="fas fa-trash"></i></button>`}
+              ${(()=>{if(!procIsAuthor(t.ordered_by))return '';const nm=esc(t.test_name||t.service_name||'Lab Order').replace(/'/g,"\\'");return `<button onclick="procEditQty('lab',${t.id},'${nm}',1,${visitId})" style="padding:3px 8px;background:#dbeafe;color:#1d4ed8;border:1px solid #bfdbfe;border-radius:4px;font-size:10px;cursor:pointer;margin-right:4px;" title="Edit quantity"><i class="fas fa-pen"></i></button><button onclick="procDeleteDirect('lab',${t.id},'${nm}',${visitId})" style="padding:3px 8px;background:#fee2e2;color:#dc2626;border:1px solid #fecaca;border-radius:4px;font-size:10px;cursor:pointer;" title="Delete lab order"><i class="fas fa-trash"></i></button>`;})()}
             </div>
           </div>`;
         if(t.result){
@@ -863,16 +896,8 @@ async function procShowFullPage(visitId, patientId, patientName){
     }
   }catch(e){}
 
-  // Doctor's consultation notes + everything billed on the visit (all categories)
+  // Everything billed on the visit (all categories). Doctor's consultation notes and final diagnosis are not shown here
   try{
-    const cj=await (await fetch(window.location.origin + _procBase + '/api.php?endpoint=consultation/consult&action=consultation&visit_id='+visitId)).json();
-    const fld=[['chief_complaint','Complaint'],['history','History'],['examination','Examination'],['diagnosis','Diagnosis'],['treatment_plan','Treatment plan'],['notes','Notes']];
-    let ch='';
-    (cj.data||[]).forEach(c=>{
-      const rows=fld.filter(f=>c[f[0]]).map(f=>`<div style="margin-bottom:4px;"><strong>${f[1]}:</strong> ${esc(c[f[0]])}</div>`).join('');
-      if(rows) ch+=`<div style="background:white;border:1px solid var(--gray-200);border-radius:10px;padding:12px 14px;margin-bottom:8px;font-size:13px;"><div style="font-size:11px;color:var(--gray-500);margin-bottom:6px;"><i class="fas fa-user-md"></i> ${esc(c.doctor_name||c.created_by_name||'—')}${c.department_name?' · '+esc(c.department_name):''} · ${esc(c.created_at||'')}</div>${rows}</div>`;
-    });
-    if(ch) html+=`<div style="margin-bottom:20px;"><h4 style="font-size:14px;font-weight:600;margin-bottom:8px;"><i class="fas fa-user-md" style="color:#7c3aed;"></i> Doctor's Consultation</h4>${ch}</div>`;
     const bj=await (await fetch(procBillAPI+'&with_items=1&visit_id='+visitId)).json();
     let bi='';
     ((bj.success&&bj.data)||[]).forEach(inv=>(inv.items||[]).forEach(it=>{
@@ -892,7 +917,7 @@ async function procShowFullPage(visitId, patientId, patientName){
           const ij=await ir.json();
           if(ij.success&&ij.data&&ij.data.items){
             ij.data.items.filter(it=>it.category==='procedure').forEach(it=>{
-              procedures.push({...it, invoice_no:inv.invoice_no, date:inv.created_at, inv_status:inv.status, created_by_name:inv.created_by_name||''});
+              procedures.push({...it, author:it.ordered_by||it.added_by||inv.created_by, invoice_no:inv.invoice_no, date:inv.created_at, inv_status:inv.status, created_by_name:inv.created_by_name||''});
             });
           }
         }catch(e){}
@@ -921,7 +946,7 @@ async function procShowFullPage(visitId, patientId, patientName){
             <td class="px" style="padding:8px 10px;text-align:right;font-weight:600;">${amt.toLocaleString()} RWF</td>
             <td class="hide-for-nurse" style="padding:8px 10px;font-size:11px;font-family:monospace;">${esc(p.invoice_no||'—')}</td>
             <td style="padding:8px 10px;text-align:center;"><span style="padding:2px 6px;border-radius:8px;font-size:10px;font-weight:600;background:${p.inv_status==='paid'?'#d1fae5':'#fef3c7'};color:${p.inv_status==='paid'?'#065f46':'#92400e'};">${p.inv_status||'issued'}</span></td>
-            <td style="padding:8px 10px;text-align:center;">${p.inv_status==='paid'?'':`<button onclick="procEditQty('procedure',${p.id},'${esc(p.description||p.service_name||'Procedure').replace(/'/g,"\\'")}',${p.quantity||1},${visitId})" style="padding:3px 8px;background:#dbeafe;color:#1d4ed8;border:1px solid #bfdbfe;border-radius:4px;font-size:10px;cursor:pointer;margin-right:4px;" title="Edit quantity"><i class="fas fa-pen"></i></button>`}<button onclick="procDeleteDirect('procedure',${p.id},'${esc(p.description||p.service_name||'Procedure').replace(/'/g,"\\'")}',${visitId})" style="padding:3px 8px;background:#fee2e2;color:#dc2626;border:1px solid #fecaca;border-radius:4px;font-size:10px;cursor:pointer;" title="Delete Procedure"><i class="fas fa-trash"></i></button></td>
+            <td style="padding:8px 10px;text-align:center;">${!procIsAuthor(p.author)?'<span style="color:var(--gray-400);font-size:11px;" title="Only the person who entered it can change it">—</span>':`${p.inv_status==='paid'?'':`<button onclick="procEditQty('procedure',${p.id},'${esc(p.description||p.service_name||'Procedure').replace(/'/g,"\\'")}',${p.quantity||1},${visitId})" style="padding:3px 8px;background:#dbeafe;color:#1d4ed8;border:1px solid #bfdbfe;border-radius:4px;font-size:10px;cursor:pointer;margin-right:4px;" title="Edit quantity"><i class="fas fa-pen"></i></button>`}<button onclick="procDeleteDirect('procedure',${p.id},'${esc(p.description||p.service_name||'Procedure').replace(/'/g,"\\'")}',${visitId})" style="padding:3px 8px;background:#fee2e2;color:#dc2626;border:1px solid #fecaca;border-radius:4px;font-size:10px;cursor:pointer;" title="Delete Procedure"><i class="fas fa-trash"></i></button>`}</td>
           </tr>`;
         });
         html+=`</tbody><tfoot><tr style="background:var(--gray-50);border-top:2px solid var(--gray-200);">
@@ -939,7 +964,7 @@ async function procShowFullPage(visitId, patientId, patientName){
     const j=await r.json();
     const cons=[];
     (j.success&&j.data?j.data.filter(procMine):[]).forEach(inv=>(inv.items||[]).filter(it=>String(it.description||'').startsWith(pfx))
-      .forEach(it=>cons.push({...it, invoice_no:inv.invoice_no, date:inv.created_at, inv_status:inv.status, created_by_name:inv.created_by_name||''})));
+      .forEach(it=>cons.push({...it, author:it.ordered_by||it.added_by||inv.created_by, invoice_no:inv.invoice_no, date:inv.created_at, inv_status:inv.status, created_by_name:inv.created_by_name||''})));
     if(cons.length){
       let total=0;
       const rows=cons.map((c,i)=>{
@@ -953,7 +978,7 @@ async function procShowFullPage(visitId, patientId, patientName){
           <td class="hide-for-nurse" style="padding:8px 10px;text-align:right;font-weight:600;">${amt.toLocaleString()} RWF</td>
           <td class="hide-for-nurse" style="padding:8px 10px;font-size:11px;font-family:monospace;">${esc(c.invoice_no||'—')}</td>
           <td style="padding:8px 10px;text-align:center;"><span style="padding:2px 6px;border-radius:8px;font-size:10px;font-weight:600;background:${c.inv_status==='paid'?'#d1fae5':'#fef3c7'};color:${c.inv_status==='paid'?'#065f46':'#92400e'};">${c.inv_status||'issued'}</span></td>
-          <td style="padding:8px 10px;text-align:center;">${c.inv_status==='paid'?'':`<button onclick="procEditQty('procedure',${c.id},'${esc(nm).replace(/'/g,"\\'")}',${c.quantity||1},${visitId})" style="padding:3px 8px;background:#dbeafe;color:#1d4ed8;border:1px solid #bfdbfe;border-radius:4px;font-size:10px;cursor:pointer;margin-right:4px;" title="Edit quantity"><i class="fas fa-pen"></i></button>`}<button onclick="procDeleteDirect('procedure',${c.id},'${esc(nm).replace(/'/g,"\\'")}',${visitId})" style="padding:3px 8px;background:#fee2e2;color:#dc2626;border:1px solid #fecaca;border-radius:4px;font-size:10px;cursor:pointer;" title="Delete"><i class="fas fa-trash"></i></button></td>
+          <td style="padding:8px 10px;text-align:center;">${!procIsAuthor(c.author)?'<span style="color:var(--gray-400);font-size:11px;" title="Only the person who entered it can change it">—</span>':`${c.inv_status==='paid'?'':`<button onclick="procEditQty('procedure',${c.id},'${esc(nm).replace(/'/g,"\\'")}',${c.quantity||1},${visitId})" style="padding:3px 8px;background:#dbeafe;color:#1d4ed8;border:1px solid #bfdbfe;border-radius:4px;font-size:10px;cursor:pointer;margin-right:4px;" title="Edit quantity"><i class="fas fa-pen"></i></button>`}<button onclick="procDeleteDirect('procedure',${c.id},'${esc(nm).replace(/'/g,"\\'")}',${visitId})" style="padding:3px 8px;background:#fee2e2;color:#dc2626;border:1px solid #fecaca;border-radius:4px;font-size:10px;cursor:pointer;" title="Delete"><i class="fas fa-trash"></i></button>`}</td>
         </tr>`;}).join('');
       html+=`<div style="margin-bottom:20px;"><h4 style="font-size:14px;font-weight:600;margin-bottom:8px;"><i class="fas ${icon}" style="color:${color};"></i> ${title}</h4>
         <div style="border:1px solid var(--gray-200);border-radius:8px;overflow:hidden;">
@@ -1042,6 +1067,7 @@ async function procShowDetails(visitId, patientId, patientName){
             ${c.chief_complaint?'<div style="padding:5px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:var(--gray-600);">Chief Complaint:</span> '+esc(c.chief_complaint)+'</div>':''}
             ${c.history?'<div style="padding:5px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:var(--gray-600);">History:</span> '+esc(c.history)+'</div>':''}
             ${c.examination?'<div style="padding:5px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:var(--gray-600);">Examination:</span> '+esc(c.examination)+'</div>':''}
+            ${c.echographic?'<div style="padding:5px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:var(--gray-600);">Echographic:</span> '+esc(c.echographic)+'</div>':''}
             ${c.diagnosis?'<div style="padding:5px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:#7c3aed;">Diagnosis:</span> '+esc(c.diagnosis)+'</div>':''}
             ${c.differential_diagnosis?'<div style="padding:5px 0;border-bottom:1px solid var(--gray-100);"><span style="font-weight:600;color:#d97706;">Differential Diagnosis:</span> '+esc(c.differential_diagnosis)+'</div>':''}
             ${c.treatment_plan?'<div style="padding:5px 0;"><span style="font-weight:600;color:var(--gray-600);">Treatment Plan:</span> '+esc(c.treatment_plan)+'</div>':''}
@@ -1127,7 +1153,7 @@ async function procLoadMeds(){
   if(procItems) return;
   procItems = {};
   try{
-    const r=await fetch(window.location.origin + _procBase + '/api.php?endpoint=inventory/inventory-management&action=items&active=1&limit=500');
+    const r=await fetch(window.location.origin + _procBase + '/api.php?endpoint=inventory/inventory-management&action=items&active=1&priced=1&limit=500');
     const j=await r.json();
     (j.success ? j.data||[] : []).forEach(i=>{
       const cat=String(i.category_name||'').toLowerCase();
@@ -1153,6 +1179,63 @@ function procRxRowHtml(kind, first){
     <div>${lbl('Qty')}<input type="number" class="proc-rx-qty" min="1" value="1" style="${inp}"></div>
     <button onclick="this.closest('.proc-rx-row').remove()" style="padding:8px;background:#fee2e2;border:1px solid #fecaca;border-radius:6px;cursor:pointer;color:#dc2626;"><i class="fas fa-times"></i></button>
   </div>`;
+}
+
+// ========== LAB TEST (sent to the laboratory: lab request + invoice, like a doctor's lab order) ==========
+let procLabServices=[], procLabPicked=[], procLabIns={id:null,copay:100};
+async function procOpenLab(visitId, patientId){
+  document.getElementById('proc-lab-modal')?.remove();
+  procLabPicked=[]; procLabServices=[]; procLabIns={id:null,copay:100};
+  const m=document.createElement('div'); m.id='proc-lab-modal';
+  m.style.cssText='position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.5);display:flex;align-items:flex-start;justify-content:center;overflow-y:auto;padding:16px;';
+  m.innerHTML=`<div style="background:white;border-radius:12px;width:620px;max-width:96vw;margin:30px auto;overflow:hidden;">
+    <div style="background:#4f46e5;color:white;padding:14px 18px;display:flex;justify-content:space-between;align-items:center;">
+      <div><div style="font-size:16px;font-weight:700;"><i class="fas fa-flask"></i> Lab Test</div><div style="font-size:12px;opacity:.85;">Sent to the laboratory and billed on the patient's invoice</div></div>
+      <button onclick="document.getElementById('proc-lab-modal').remove()" style="background:none;border:none;color:white;font-size:22px;cursor:pointer;">&times;</button></div>
+    <div style="padding:16px 18px;">
+      <input id="proc-lab-search" type="text" placeholder="Search a test (e.g. malaria, CRP, glycemia)..." oninput="procLabRender()" autocomplete="off" style="width:100%;padding:9px 12px;border:1px solid var(--gray-200);border-radius:8px;font-size:13px;box-sizing:border-box;">
+      <div id="proc-lab-list" style="max-height:230px;overflow-y:auto;border:1px solid var(--gray-100);border-radius:8px;margin-top:8px;"><div style="padding:12px;color:var(--gray-400);">Loading tests...</div></div>
+      <div style="font-size:12px;font-weight:700;margin:12px 0 4px;">Selected tests</div>
+      <div id="proc-lab-picked" style="display:flex;flex-wrap:wrap;gap:6px;min-height:30px;"></div>
+      <textarea id="proc-lab-notes" rows="2" placeholder="Note for the lab (optional)" style="width:100%;margin-top:10px;padding:8px 10px;border:1px solid var(--gray-200);border-radius:8px;font-size:13px;box-sizing:border-box;"></textarea>
+      <div id="proc-lab-msg" style="display:none;margin-top:8px;padding:8px 10px;border-radius:8px;font-size:13px;background:#fef2f2;color:#991b1b;"></div>
+      <button id="proc-lab-btn" onclick="procLabSubmit(${visitId},${patientId})" style="width:100%;margin-top:12px;padding:11px;background:#4f46e5;color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;"><i class="fas fa-paper-plane"></i> Send to the laboratory</button>
+    </div></div>`;
+  document.body.appendChild(m);
+  try{
+    const v=(await (await fetch(procVisitAPI+'&id='+visitId)).json()).data||{};
+    if((v.company_id||v.insurance_id)&&(v.payment_type==='insurance'||v.payment_type==='mixed')&&(parseFloat(v.copayment_percentage)||100)<100) procLabIns={id:v.company_id||v.insurance_id,copay:parseFloat(v.copayment_percentage)||100};
+    const j=await (await fetch(procBillAPI+'&action=services&priced=1&category=lab&visit_id='+visitId+(procLabIns.id?'&insurance_id='+procLabIns.id:''))).json();
+    procLabServices=j.success?(j.data||[]):[];
+  }catch(e){}
+  procLabRender();
+}
+function procLabEsc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function procLabRender(){
+  const box=document.getElementById('proc-lab-list'); if(!box) return;
+  const q=(document.getElementById('proc-lab-search').value||'').trim().toLowerCase();
+  const list=procLabServices.filter(s=>!procLabPicked.some(x=>+x.id===+s.id)&&(!q||String(s.name||'').toLowerCase().includes(q)||String(s.code||'').toLowerCase().includes(q))).slice(0,60);
+  box.innerHTML=list.length?list.map(s=>`<div onclick="procLabPick(${+s.id})" style="padding:8px 12px;cursor:pointer;border-bottom:1px solid var(--gray-100);font-size:13px;display:flex;justify-content:space-between;" onmouseover="this.style.background='var(--gray-50)'" onmouseout="this.style.background=''"><span>${procLabEsc(s.name)}</span>${procIsNurse?'':`<span style="color:var(--gray-500);font-size:12px;">${(parseFloat(s.unit_price)||0).toLocaleString()} RWF</span>`}</div>`).join('')
+    :`<div style="padding:12px;color:var(--gray-400);">${procLabServices.length?'No test found':'No tests available'}</div>`;
+  document.getElementById('proc-lab-picked').innerHTML=procLabPicked.length?procLabPicked.map(s=>`<span style="background:#e0e7ff;color:#3730a3;border-radius:14px;padding:4px 10px;font-size:12px;">${procLabEsc(s.name)} <a onclick="procLabUnpick(${+s.id})" style="cursor:pointer;margin-left:4px;">&times;</a></span>`).join(''):'<span style="color:var(--gray-400);font-size:12px;">No test selected</span>';
+}
+function procLabPick(id){const s=procLabServices.find(x=>+x.id===id); if(s){procLabPicked.push(s); procLabRender();}}
+function procLabUnpick(id){procLabPicked=procLabPicked.filter(x=>+x.id!==id); procLabRender();}
+async function procLabSubmit(visitId, patientId){
+  const msg=document.getElementById('proc-lab-msg'), btn=document.getElementById('proc-lab-btn');
+  msg.style.display='none';
+  if(!procLabPicked.length){msg.textContent='Select at least one test.'; msg.style.display='block'; return;}
+  btn.disabled=true;
+  try{
+    const j=await (await fetch(procBillAPI+'&action=lab_order',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      visit_id:visitId, patient_id:patientId, order_type:'lab', notes:document.getElementById('proc-lab-notes').value.trim(),
+      tests:procLabPicked.map(s=>({service_id:+s.id, name:s.name, price:parseFloat(s.unit_price)||0})),
+      insurance_id:procLabIns.id, copayment_percentage:procLabIns.copay})})).json();
+    if(!j.success) throw new Error(j.message||'Could not send the request');
+    document.getElementById('proc-lab-modal').remove();
+    alert('✓ Sent to the laboratory. The patient pays at reception before the test.');
+    const c=window._procCur||{}; if(c.visitId===visitId) procShowFullPage(visitId, patientId, c.patientName);
+  }catch(e){ msg.textContent=e.message; msg.style.display='block'; btn.disabled=false; }
 }
 
 async function procOpenRx(visitId, patientId, kind='medication'){
@@ -1205,13 +1288,15 @@ document.addEventListener('click',e=>{ if(!e.target.closest('.proc-rx-search')) 
 // is_exceptional=1: patient pays = price * copay% + patient_topup, insurance pays = price * coverage%
 // is_exceptional=0: patient pays = price * copay%, insurance pays = price * coverage%
 // selling_price is NEVER used — only item_insurance_prices.price matters
+const procIsBeri=()=>(window._procInsCompanyId||procInsId)==<?= beri_insurer_id($pdo) ?>;
 function procGetDrugPrice(itemId){
   const sellingPrice=procItems?.[itemId]?.price||0;
 
-  if(!procInsId||!procDrugInsPrices.length||!(procPaymentType==='insurance'||procPaymentType==='mixed')){
+  const beri=procIsBeri();
+  if(!procInsId||(!procDrugInsPrices.length&&!beri)||!(procPaymentType==='insurance'||procPaymentType==='mixed')){
     return {total:sellingPrice,patientPays:sellingPrice,insurancePays:0,topup:0,insPrice:0,isExceptional:false,note:'Self-pay'};
   }
-  const insRow=procDrugInsPrices.find(p=>p.item_id==itemId);
+  const insRow=procDrugInsPrices.find(p=>p.item_id==itemId)||(beri?{price:sellingPrice}:null);   // BERI insurance covers every drug
   if(!insRow) return {total:sellingPrice,patientPays:sellingPrice,insurancePays:0,topup:0,insPrice:0,isExceptional:false,note:'Not in formulary — patient pays full price'};
 
   const price        = parseFloat(insRow.price)||0;
@@ -1310,9 +1395,10 @@ async function procSubmitRx(visitId, patientId){
   procRxBusy(true);
   try{
     // 1. Create prescription
-    await fetch(window.location.origin + _procBase + '/api.php?endpoint=consultation/consult',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'pharmacy_order',visit_id:visitId,patient_id:patientId,department_id:0,items:items,notes:document.getElementById('proc-rx-notes').value,created_by:procUserId})});
+    const rxJ=await fetch(window.location.origin + _procBase + '/api.php?endpoint=consultation/consult',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'pharmacy_order',visit_id:visitId,patient_id:patientId,department_id:0,items:items,notes:document.getElementById('proc-rx-notes').value,created_by:procUserId})}).then(x=>x.json()).catch(()=>({}));
+    const rxIds=(rxJ.data&&rxJ.data.item_ids)||[]; // link each invoice line to its prescription item
     // 2. Generate invoice with insurance split
-    const invRes=await fetch(procBillAPI,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({visit_id:visitId,patient_id:patientId,payment_type:applyIns?procPaymentType:'self_pay',insurance_id:applyIns?(window._procInsCompanyId||procInsId):null,copayment_percentage:applyIns?procCopay:100,notes:'Emergency Prescription',created_by:procUserId,items:invoiceItems})});
+    const invRes=await fetch(procBillAPI,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({visit_id:visitId,patient_id:patientId,payment_type:applyIns?procPaymentType:'self_pay',insurance_id:applyIns?(window._procInsCompanyId||procInsId):null,copayment_percentage:applyIns?procCopay:100,notes:'Emergency Prescription',created_by:procUserId,items:invoiceItems.map((it,k)=>rxIds[k]?Object.assign({},it,{source_type:'rx_item',source_id:rxIds[k]}):it)})});
     const invJson=await invRes.json();
     if(invJson.success){ _procMarkSubmitted(rxDescs); await procLinkDoctor('prescription',visitId,patientId,rxDoctorId,procRxSummary()); alert('✓ Prescription sent & Invoice '+(invJson.data.invoice_no||'')+' generated!'); }
     else alert('Prescription sent but invoice failed: '+(invJson.message||''));
@@ -1337,7 +1423,7 @@ async function procNurseUse(visitId,patientId,doctorId,kind){
       body:JSON.stringify({visit_id:visitId,patient_id:patientId,items,doctor_id:doctorId||null,kind:kind==='consumable'?'consumable':'prescription',summary:procRxSummary(),notes:document.getElementById('proc-rx-notes')?.value.trim()||''})});
     const j=await r.json();
     if(!j.success) return alert('Error: '+(j.message||''));
-    alert('✓ Recorded. Stock deducted, invoice '+(j.data.invoice_no||'')+' generated.');
+    alert('✓ Recorded. Stock deducted, invoice '+(j.data.invoice_no||'')+' generated.'+((j.data.warnings||[]).length?'\n\n⚠ Not enough stock (recorded as owed):\n'+j.data.warnings.join('\n'):''));
     document.getElementById('proc-rx-modal').remove();
     procShowFullPage(visitId, patientId, window._procCurrentPatientName || '');
   }catch(e){alert('Error: '+e.message);}
@@ -1386,7 +1472,7 @@ async function procLinkDoctor(kind,visitId,patientId,doctorId,summary){
 }
 
 // ========== SAMPLE (replaces Lab Test order; nurse records a collected sample for a doctor) ==========
-const procLabSpecialties = ['bacteriology','biochemistry','hematology','immuno-serology','parasitology','molecular','anatomical pathology','blood transfusion'];
+const procLabSpecialties = ['bacteriology','biochemistry','hematology','immuno-serology','parasitology','molecular','anatomical pathology','blood transfusion','laboratory'];
 
 async function procOpenSample(visitId, patientId){
   await procLoadDoctors();
@@ -1608,6 +1694,13 @@ async function procNurseRequestDelete(entityType, entityId, entityName, visitId)
 }
 
 // ===== DIRECT DELETION (WITHOUT PERMISSION / APPROVAL) =====
+// Reads an API answer; a server error page (not JSON) becomes a readable message instead of "Unexpected token"
+async function procApiJson(res){
+  const txt = await res.text();
+  try { return JSON.parse(txt); }
+  catch(e){ return {success:false, message:'The server could not do it (error ' + res.status + '). ' + txt.replace(/<[^>]*>/g,' ').replace(/\s+/g,' ').trim().slice(0,300)}; }
+}
+
 async function procDeleteDirect(entityType, entityId, entityName, visitId){
   const row = (window.event && window.event.target && window.event.target.closest) ? window.event.target.closest('tr') : null;
   if(!confirm(`Are you sure you want to delete "${entityName}"?\n\nThis will immediately remove the item and synchronize/recalculate all related invoices and accounting journal entries.`)){
@@ -1623,9 +1716,10 @@ async function procDeleteDirect(entityType, entityId, entityName, visitId){
         visit_id: visitId
       })
     });
-    const j = await res.json();
+    const j = await procApiJson(res);
     if(j.success){
       if(row) row.remove();
+      procToast('✓ "' + entityName + '" deleted', true);
       if(visitId) {
         const fullPage = document.getElementById('proc-full-page');
         if(fullPage && fullPage.style.display !== 'none'){
@@ -1638,10 +1732,10 @@ async function procDeleteDirect(entityType, entityId, entityName, visitId){
       }
       procLoad();
     } else {
-      alert('Error deleting item: ' + (j.message || 'Unknown error'));
+      procToast('Not deleted: ' + (j.message || 'Unknown error'), false);
     }
   } catch(e) {
-    alert('Failed to delete item: ' + e.message);
+    procToast('Not deleted: ' + e.message, false);
   }
 }
 
@@ -1652,13 +1746,26 @@ async function procEditQty(entityType, entityId, name, curQty, visitId){
   const q = parseInt(v, 10);
   if(!(q >= 1)){ alert('Quantity must be a whole number, minimum 1'); return; }
   try{
-    const j = await (await fetch(window.location.origin + _procBase + '/api.php?endpoint=procedures/procedures&action=update_qty', {
+    const j = await procApiJson(await fetch(window.location.origin + _procBase + '/api.php?endpoint=procedures/procedures&action=update_qty', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({entity_type:entityType, entity_id:entityId, quantity:q})
-    })).json();
-    if(!j.success){ alert('Error: ' + (j.message || 'Unknown error')); return; }
+    }));
+    if(!j.success){ procToast('Not changed: ' + (j.message || 'Unknown error'), false); return; }
+    procToast('✓ Quantity of "' + name + '" changed to ' + q, true);
     procRefreshVisit(visitId);
-  }catch(e){ alert('Failed to update quantity: ' + e.message); }
+  }catch(e){ procToast('Not changed: ' + e.message, false); }
+}
+
+// Notification at the top of the screen: green when done, red with the reason when refused (stays until closed)
+function procToast(msg, ok){
+  let t = document.getElementById('proc-toast');
+  if(!t){ t = document.createElement('div'); t.id = 'proc-toast'; document.body.appendChild(t); }
+  t.style.cssText = 'position:fixed;top:20px;left:50%;transform:translateX(-50%);z-index:20000;max-width:560px;padding:14px 44px 14px 18px;border-radius:10px;font-size:14px;font-weight:500;box-shadow:0 10px 30px rgba(0,0,0,.2);'
+    + (ok ? 'background:#ecfdf5;color:#065f46;border:1px solid #a7f3d0;' : 'background:#fef2f2;color:#991b1b;border:1px solid #fecaca;');
+  t.innerHTML = '<i class="fas ' + (ok ? 'fa-check-circle' : 'fa-exclamation-circle') + '" style="margin-right:8px;"></i>' + String(msg).replace(/&/g,'&amp;').replace(/</g,'&lt;')
+    + '<button onclick="this.parentNode.remove()" style="position:absolute;top:8px;right:10px;border:none;background:none;font-size:20px;cursor:pointer;color:inherit;">&times;</button>';
+  clearTimeout(window._procToastT);
+  if(ok) window._procToastT = setTimeout(() => { const x = document.getElementById('proc-toast'); if(x) x.remove(); }, 4000);
 }
 
 function procRefreshVisit(visitId){
@@ -1677,7 +1784,13 @@ async function procEditVitals(visitId, patientId){
   if(!m){ m = document.createElement('div'); m.id = 'proc-vitals-modal'; document.body.appendChild(m); }
   m.style.cssText = 'display:flex;position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:9500;align-items:flex-start;justify-content:center;overflow-y:auto;';
   m.innerHTML = '<div style="background:white;border-radius:16px;width:100%;max-width:900px;margin:40px auto;padding:24px;text-align:center;color:var(--gray-400);"><i class="fas fa-spinner fa-spin"></i> Loading...</div>';
-  let settings = [], recs = [];
+  let settings = [], recs = [], svc = null;
+  try{
+    // The billable service named "Vital Signs" (Service Catalog), for patients who come only for that
+    const sj = await (await fetch(window.location.origin + _procBase + '/api.php?endpoint=service-catalog&priced=1&category=procedure&visit_id=' + visitId + '&search=' + encodeURIComponent('vital sign'))).json();
+    svc = (sj.data || []).find(x => /^\s*vital signs?\b/i.test(x.procedure_name || '')) || null;
+  }catch(err){}
+  window._pvService = svc;
   try{
     settings = (await (await fetch(api)).json()).data || [];
     recs = (await (await fetch(api + '&action=records&visit_id=' + visitId)).json()).data || [];
@@ -1687,19 +1800,24 @@ async function procEditVitals(visitId, patientId){
     const n = vs.name.toLowerCase(), isBMI = n.includes('bmi');
     const rec = recs.find(r => r.vital_sign_id == vs.id);
     const val = e(rec ? rec.value : '');
+    const lock = !!(rec && String(rec.value||'').trim() !== '' && !procIsAuthor(rec.recorded_by)); // someone else's reading: only they can change it
     const ctl = (vs.slug === 'disease_type' || /disease\s*type|desease\s*type/i.test(vs.name))
-      ? `<select class="pv-input" data-id="${vs.id}" data-name="${e(vs.name)}" style="${inStyle}background:white;"><option value="">Select...</option>${['Natural disease','Occupation disease','Other','Road traffic accident','Work related accident'].map(o => `<option value="${o}"${rec && rec.value === o ? ' selected' : ''}>${o}</option>`).join('')}</select>`
-      : `<input type="text" class="pv-input" data-id="${vs.id}" data-name="${e(vs.name)}" value="${val}" placeholder="${e(vs.name)}" ${(n.includes('weight') && !isBMI) || n.includes('height') ? 'oninput="procCalcBMI()"' : ''} ${isBMI ? 'readonly' : ''} style="${inStyle}${isBMI ? 'background:var(--gray-50);font-weight:600;' : ''}">`;
+      ? `<select class="pv-input" data-id="${vs.id}" data-name="${e(vs.name)}" ${lock ? 'disabled title="Recorded by ' + e(rec.recorded_by_name || 'someone else') + '"' : ''} style="${inStyle}background:white;"><option value="">Select...</option>${['Natural disease','Occupation disease','Other','Road traffic accident','Work related accident'].map(o => `<option value="${o}"${rec && rec.value === o ? ' selected' : ''}>${o}</option>`).join('')}</select>`
+      : `<input type="text" class="pv-input" data-id="${vs.id}" data-name="${e(vs.name)}" value="${val}" placeholder="${e(vs.name)}" ${(n.includes('weight') && !isBMI) || n.includes('height') ? 'oninput="procCalcBMI()"' : ''} ${isBMI || lock ? 'readonly' : ''} ${lock ? 'title="Recorded by ' + e(rec.recorded_by_name || 'someone else') + '"' : ''} style="${inStyle}${isBMI || lock ? 'background:var(--gray-50);font-weight:600;' : ''}">`;
     return `<div><label style="display:block;font-size:13px;font-weight:500;color:var(--gray-700);margin-bottom:4px;">${e(vs.name)} ${vs.unit ? '<span style="color:var(--gray-400);font-weight:400;">(' + e(vs.unit) + ')</span>' : ''}${isBMI ? '<span style="color:var(--primary-color);font-size:10px;"> (auto-calculated)</span>' : ''}</label>${ctl}</div>`;
   }).join('');
   m.innerHTML = `<div style="background:white;border-radius:16px;width:100%;max-width:900px;margin:40px auto;box-shadow:0 25px 60px rgba(0,0,0,.25);overflow:hidden;">
     <div style="background:var(--success-color);padding:20px 24px;display:flex;align-items:center;justify-content:space-between;">
-      <h3 style="color:white;font-size:17px;font-weight:700;"><i class="fas fa-heartbeat" style="margin-right:8px;"></i>Edit Vital Signs</h3>
+      <h3 style="color:white;font-size:17px;font-weight:700;"><i class="fas fa-heartbeat" style="margin-right:8px;"></i>${recs.length ? 'Edit' : 'Record'} Vital Signs</h3>
       <button onclick="document.getElementById('proc-vitals-modal').style.display='none'" style="background:rgba(255,255,255,.2);border:none;color:white;width:32px;height:32px;border-radius:8px;cursor:pointer;font-size:16px;">×</button>
     </div>
     <div style="padding:24px;">
       <div id="pv-alert" style="display:none;margin-bottom:16px;padding:12px 16px;border-radius:8px;font-size:13px;background:#fef2f2;color:#991b1b;border:1px solid #fecaca;"></div>
       <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:14px;">${fields || '<p style="grid-column:1/-1;text-align:center;color:var(--gray-400);">No vital signs configured.</p>'}</div>
+      <label style="display:flex;align-items:center;gap:10px;margin-top:18px;padding:12px 14px;background:var(--gray-50);border:1px solid var(--gray-200);border-radius:8px;font-size:13px;cursor:${svc ? 'pointer' : 'not-allowed'};">
+        <input type="checkbox" id="pv-charge" ${svc ? '' : 'disabled'} style="width:18px;height:18px;">
+        <span><strong>Patient came only for vital signs: charge for it</strong><br><span style="color:var(--gray-500);font-size:12px;">${svc ? 'After saving, the invoice opens with this service already added.' : 'Not available yet: a service named "Vital Signs" with a price must be added in the Service Catalog.'}</span></span>
+      </label>
       <div style="display:flex;gap:10px;margin-top:20px;padding-top:16px;border-top:1px solid var(--gray-200);">
         <button onclick="document.getElementById('proc-vitals-modal').style.display='none'" style="flex:1;padding:11px;background:var(--gray-100);color:var(--gray-700);border:none;border-radius:8px;font-weight:500;cursor:pointer;">Cancel</button>
         <button id="pv-save" onclick="procSaveVitals(${visitId},${patientId})" style="flex:2;padding:11px;background:var(--success-color);color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;"><i class="fas fa-check"></i> Save Vital Signs</button>
@@ -1723,6 +1841,7 @@ async function procSaveVitals(visitId, patientId){
   const readings = [];
   document.querySelectorAll('.pv-input').forEach(i => { const v = i.value.trim(); if(v) readings.push({vital_sign_id: parseInt(i.dataset.id), value: v}); });
   if(!readings.length){ al.textContent = 'Please record at least one vital sign'; al.style.display = 'block'; return; }
+  const charge = document.getElementById('pv-charge')?.checked ? window._pvService : null;
   btn.disabled = true;
   try{
     const j = await (await fetch(window.location.origin + _procBase + '/api.php?endpoint=settings/vital-signs&action=record', {
@@ -1731,8 +1850,19 @@ async function procSaveVitals(visitId, patientId){
     })).json();
     if(!j.success){ al.textContent = j.message || 'Failed to save'; al.style.display = 'block'; btn.disabled = false; return; }
     document.getElementById('proc-vitals-modal').style.display = 'none';
+    procToast('Vital signs saved', true);
     procRefreshVisit(visitId);
+    if(charge) await procChargeVitals(visitId, charge);
   }catch(err){ al.textContent = 'Failed: ' + err.message; al.style.display = 'block'; btn.disabled = false; }
+}
+
+// Vital-signs-only patient: the usual procedure invoice, with the service already picked (same prices, insurance and repeat warning)
+async function procChargeVitals(visitId, svc){
+  document.getElementById('proc-modal').style.display = 'none';
+  await procOpenModal(visitId);
+  if(document.getElementById('proc-modal').style.display !== 'flex' || +procData.visitId !== +visitId){ procToast('Vital signs saved, but the invoice could not be opened. Use Add Procedure to charge them.', false); return; }
+  const cat = window._procFacilityCategory || 'primary';
+  await procAddService(+svc.id, svc.procedure_name, parseFloat(svc[cat + '_health_facility']) || 0);
 }
 
 // Fallback alias for backward compatibility

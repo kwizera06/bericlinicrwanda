@@ -11,3 +11,5 @@ echo dx_styles() . '<div class="dx"><div class="dx-head"><h2 class="dx-title" st
         dx_cols('Revenue vs expenses', $labels, ['Revenue' => $rev, 'Expenses' => $exp], ['type' => 'line']),
         dx_bars('Visits per department', $v),
     ], 2) . dx_end();
+
+// The "Turnover by department and doctor" table moved to Reports > Personalised Detail (report.php?sub=personalised).

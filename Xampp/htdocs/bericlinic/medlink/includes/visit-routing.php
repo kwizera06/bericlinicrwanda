@@ -103,7 +103,7 @@ function vrSync(PDO $pdo, int $visitId): bool {
     $doctor = trim($primary['doctor_name']) ?: ($sameDept ? $v['doctor_name'] : null);
     $cs = in_array($v['consultation_status'], ['waiting', 'in_consultation', 'now_serving'], true) ? $v['consultation_status'] : 'waiting';
 
-    $pdo->prepare("UPDATE visits SET department_id = ?, doctor_name = ?, consultation_status = ?, status = 'in_progress' WHERE id = ? AND status <> 'cancelled'")
+    $pdo->prepare("UPDATE visits SET department_id = ?, doctor_name = ?, consultation_status = ?, status = 'in_progress' WHERE id = ? AND status <> 'cancelled' AND closed_at IS NULL")
         ->execute([$primary['department_id'], $doctor, $cs, $visitId]);
     return true;
 }
@@ -138,7 +138,7 @@ function vrTakeOver(PDO $pdo, int $visitId, int $deptId): void {
 function vrStart(PDO $pdo, int $visitId, int $deptId): void {
     $pdo->prepare("UPDATE visit_department_history SET status = 'in_progress' WHERE visit_id = ? AND department_id = ? AND status = 'pending'")
         ->execute([$visitId, $deptId]);
-    $pdo->prepare("UPDATE visits SET consultation_status = 'in_consultation', status = 'in_progress' WHERE id = ?")
+    $pdo->prepare("UPDATE visits SET consultation_status = 'in_consultation', status = 'in_progress' WHERE id = ? AND closed_at IS NULL")
         ->execute([$visitId]);
 }
 
@@ -171,14 +171,14 @@ function vrCloseVisit(PDO $pdo, int $visitId, ?string $outcome): void {
         $adm->execute([$visitId]);
         $outcome = $adm->fetchColumn() ? 'admitted' : 'treated';
     }
-    $pdo->prepare("UPDATE visits SET status = 'in_progress', consultation_status = 'done' WHERE id = ? AND status <> 'cancelled'")
+    $pdo->prepare("UPDATE visits SET status = 'in_progress', consultation_status = 'done' WHERE id = ? AND status <> 'cancelled' AND closed_at IS NULL")
         ->execute([$visitId]);
     // admitted / referred out / deceased: the ward or staff close it, not this rule
     if (in_array($outcome, ['discharged', 'treated', 'follow_up'], true)) vrTryClose($pdo, $visitId);
 }
 
 // What still keeps a visit open once the doctors are done: lab / imaging results not completed,
-// money the patient still owes the clinic (deferred "unpaid" amounts and debts moved to Finance don't count),
+// money the patient still owes the clinic, bills in Debt included (only old deferred "unpaid" records don't count),
 // or an admission.
 function vrCloseBlockers(PDO $pdo, int $visitId): array {
     $q = function (string $sql) use ($pdo, $visitId) { $s = $pdo->prepare($sql); $s->execute(array_fill(0, substr_count($sql, '?'), $visitId)); return $s->fetchColumn(); };
@@ -187,8 +187,7 @@ function vrCloseBlockers(PDO $pdo, int $visitId): array {
     if ($q("SELECT COUNT(*) FROM medical_orders WHERE visit_id = ? AND order_type IN ('lab','radiology') AND status IN ('ordered','in_progress')") > 0) $why[] = 'results';
     $owed = (float)$q("
         SELECT COALESCE(SUM(GREATEST(0, i.balance
-            - COALESCE((SELECT SUM(pr.amount_paid) FROM payment_records pr WHERE pr.invoice_id = i.id AND pr.status = 'pending'), 0)
-            - COALESCE((SELECT SUM(d.amount) FROM patient_debts d WHERE d.invoice_id = i.id AND d.status = 'outstanding'), 0))), 0)
+            - COALESCE((SELECT SUM(pr.amount_paid) FROM payment_records pr WHERE pr.invoice_id = i.id AND pr.status = 'pending'), 0))), 0)
         FROM invoices i WHERE i.visit_id = ? AND i.status IN ('issued','partial')");
     if ($owed > 1.05) $why[] = 'payment';
     if ($q("SELECT (SELECT COUNT(*) FROM admission_requests WHERE visit_id = ? AND status IN ('pending','assigned'))
@@ -204,7 +203,8 @@ function vrTryClose(PDO $pdo, ?int $visitId): bool {
     $v->execute([$visitId]);
     $v = $v->fetch(PDO::FETCH_ASSOC);
     if (!$v || $v['status'] !== 'in_progress' || $v['consultation_status'] !== 'done' || vrCloseBlockers($pdo, $visitId)) return false;
-    $pdo->prepare("UPDATE visits SET status = 'completed', closed_at = NOW() WHERE id = ? AND status = 'in_progress'")->execute([$visitId]);
+    // Finished, not closed: closed_at (which locks the records) is set only by the Visit closure tab or a completed consultation
+    $pdo->prepare("UPDATE visits SET status = 'completed' WHERE id = ? AND status = 'in_progress'")->execute([$visitId]);
     return true;
 }
 function vrTryCloseForInvoice(PDO $pdo, int $invoiceId): bool {

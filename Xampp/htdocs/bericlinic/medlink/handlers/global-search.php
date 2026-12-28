@@ -460,7 +460,7 @@ if ($category === 'all' || $category === 'visits' || $category === 'consultation
             FROM visits v
             LEFT JOIN patients p ON p.id = v.patient_id
             LEFT JOIN departments d ON d.id = v.department_id
-            LEFT JOIN consultations c ON c.visit_id = v.id
+            LEFT JOIN consultations c ON c.id = (SELECT MAX(c2.id) FROM consultations c2 WHERE c2.visit_id = v.id)
             WHERE 
                 v.visit_no LIKE ? OR 
                 v.chief_complaint LIKE ? OR 
@@ -473,7 +473,7 @@ if ($category === 'all' || $category === 'visits' || $category === 'consultation
                 v.doctor_name LIKE ?
             ORDER BY 
                 CASE WHEN v.visit_no = ? THEN 1 ELSE 2 END,
-                v.id DESC
+                v.visit_date DESC, v.visit_time DESC, v.id DESC
             LIMIT ?
         ");
         $stmt->bindValue(1, $searchLike, PDO::PARAM_STR);
@@ -486,7 +486,8 @@ if ($category === 'all' || $category === 'visits' || $category === 'consultation
         $stmt->bindValue(8, $searchLike, PDO::PARAM_STR);
         $stmt->bindValue(9, $searchLike, PDO::PARAM_STR);
         $stmt->bindValue(10, $query, PDO::PARAM_STR);
-        $stmt->bindValue(11, $limit, PDO::PARAM_INT);
+        // every visit of the patient, one line each (newest first), even in the "all" view
+        $stmt->bindValue(11, $category === 'all' ? max($limit, 30) : max($limit, 100), PDO::PARAM_INT);
         $stmt->execute();
 
         $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -499,7 +500,7 @@ if ($category === 'all' || $category === 'visits' || $category === 'consultation
                 'id' => (int)$row['id'],
                 'type' => 'visit',
                 'title' => 'Visit #' . ($row['visit_no'] ?: $row['id']) . ' — ' . $patientName,
-                'subtitle' => ($row['department_name'] ? $row['department_name'] . ' | ' : '') . 'Doctor: ' . $docName . ' | Reason/Dx: ' . $diagnosis . ' | Date: ' . ($row['visit_date'] ?: 'N/A'),
+                'subtitle' => ($row['department_name'] ? $row['department_name'] . ' | ' : '') . 'Doctor: ' . $docName . ' | Reason/Dx: ' . $diagnosis . ' | Date: ' . ($row['visit_date'] ?: 'N/A') . ($row['visit_time'] ? ' ' . substr($row['visit_time'], 0, 5) : ''),
                 'badge' => ucfirst($row['consultation_status'] ?: $row['status'] ?: 'Active'),
                 'badge_class' => ($row['consultation_status'] === 'completed' ? 'badge-success' : 'badge-info'),
                 'url' => 'patients.php?module=nurse&sub=patients-visit&search=' . urlencode($row['visit_no'] ?: $patientName),
@@ -569,7 +570,7 @@ if ($category === 'all' || $category === 'documents' || $category === 'medical_d
         $stmt = $pdo->prepare("
             SELECT id, title, document_type, file_name, file_extension, status, created_at
             FROM documents
-            WHERE title LIKE ? OR file_name LIKE ? OR document_type LIKE ? OR tags LIKE ?
+            WHERE direction IS NULL AND (title LIKE ? OR file_name LIKE ? OR document_type LIKE ? OR tags LIKE ?)
             LIMIT ?
         ");
         $stmt->bindValue(1, $searchLike, PDO::PARAM_STR);

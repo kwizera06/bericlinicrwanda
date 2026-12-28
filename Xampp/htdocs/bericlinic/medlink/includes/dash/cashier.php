@@ -60,5 +60,5 @@ echo dx_grid([
     dx_cols('My collections per day', $lbl, ['Collected' => $vals], ['fmt' => 'dx_money']),
 ], 2);
 require_once __DIR__ . '/cash_check.php';
-echo cc_render($pdo);
+if (canUsePage($pdo, 'dashboard.php?cash_check')) echo cc_render($pdo);   // Roles & Access: Finance Management > Daily Cash Check
 echo dx_end();

@@ -60,6 +60,14 @@ function checkUpload($uploadDir) {
     if (!is_dir($uploadDir) || !is_writable($uploadDir)) err('Upload folder uploads/documents is missing or not writable on the server.');
 }
 
+// Digital Archive records have their own confidentiality rules: they are opened and changed only through documents/archive
+$archId = $id ?: (int)($_POST['document_id'] ?? (json_decode((string)file_get_contents('php://input'), true)['document_id'] ?? 0));
+if ($archId) {
+    $isArch = $pdo->prepare("SELECT 1 FROM documents WHERE id = ? AND direction IS NOT NULL");
+    $isArch->execute([$archId]);
+    if ($isArch->fetchColumn()) err('This document is kept in the Digital Archive.', 403);
+}
+
 // ===== GET =====
 if ($method === 'GET') {
 
@@ -203,7 +211,7 @@ if ($method === 'GET') {
     $limit = min(100, max(1, (int)($_GET['limit'] ?? 25)));
     $offset = ($page - 1) * $limit;
 
-    $where = [];
+    $where = ['d.direction IS NULL'];
     $params = [];
     if ($status) {
         if (!in_array($status, ['active', 'archived'], true)) $status = 'active'; // 'deleted' is never listed
@@ -240,15 +248,15 @@ if ($method === 'GET') {
     $docs = $stmt->fetchAll();
 
     // Stats
-    $statsStmt = $pdo->query("SELECT document_type, COUNT(*) as cnt FROM documents WHERE status='active' GROUP BY document_type");
+    $statsStmt = $pdo->query("SELECT document_type, COUNT(*) as cnt FROM documents WHERE status='active' AND direction IS NULL GROUP BY document_type");
     $statsRaw = $statsStmt->fetchAll();
     $stats = ['total' => 0];
     foreach ($statsRaw as $s) { $stats[$s['document_type']] = (int)$s['cnt']; $stats['total'] += (int)$s['cnt']; }
     // Clinical archive counters (category keys never clash with the document_type keys above)
-    foreach ($pdo->query("SELECT category, COUNT(*) AS cnt FROM documents WHERE status='active' GROUP BY category")->fetchAll() as $r) $stats[$r['category']] = (int)$r['cnt'];
+    foreach ($pdo->query("SELECT category, COUNT(*) AS cnt FROM documents WHERE status='active' AND direction IS NULL GROUP BY category")->fetchAll() as $r) $stats[$r['category']] = (int)$r['cnt'];
     $stats['patient'] = (int)$pdo->query("SELECT COUNT(*) FROM documents WHERE status='active' AND patient_id IS NOT NULL")->fetchColumn();
-    $stats['archived'] = (int)$pdo->query("SELECT COUNT(*) FROM documents WHERE status='archived'")->fetchColumn();
-    $stats['retention_due'] = (int)$pdo->query("SELECT COUNT(*) FROM documents WHERE status<>'deleted' AND retention_until IS NOT NULL AND retention_until <= CURDATE()")->fetchColumn();
+    $stats['archived'] = (int)$pdo->query("SELECT COUNT(*) FROM documents WHERE status='archived' AND direction IS NULL")->fetchColumn();
+    $stats['retention_due'] = (int)$pdo->query("SELECT COUNT(*) FROM documents WHERE status<>'deleted' AND direction IS NULL AND retention_until IS NOT NULL AND retention_until <= CURDATE()")->fetchColumn();
 
     ok([
         'documents' => $docs,
@@ -267,7 +275,7 @@ if ($method === 'POST') {
         $parentId = !empty($input['parent_id']) ? (int)$input['parent_id'] : null;
         $description = trim($input['description'] ?? '');
         $color = trim($input['color'] ?? '#6b7280');
-        $createdBy = (int)($input['created_by'] ?? $userId);
+        $createdBy = $userId;   // the signed-in user
         if (!$name) err('Folder name is required');
         $stmt = $pdo->prepare("INSERT INTO document_folders (name, parent_id, description, color, created_by) VALUES (?,?,?,?,?)");
         $stmt->execute([$name, $parentId, $description, $color, $createdBy]);

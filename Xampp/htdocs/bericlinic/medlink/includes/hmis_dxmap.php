@@ -16,40 +16,48 @@ const HMIS_PRIORITY_LABELS = [
     22 => 'Gynecological problems', 23 => 'Bone diseases with deformities',
 ];
 // First matching row wins; the specific rows (scabies, tungiasis, bone deformities) are tried before the broad ones.
-const HMIS_PRIORITY_ORDER = [1,2,3,4,5,6,7,8,9,11,12,10,13,14,15,16,23,17,18,19,20,21,22];
+const HMIS_PRIORITY_ORDER = [1,2,3,4,5,6,7,8,9,11,12,10,13,14,15,16,23,18,17,19,20,21,22];
 
 function hmis_priority_rules(): array {
+    // Words as doctors write them in the diagnosis list (English and French). "!x" excludes, "~x" is a regular expression.
     return [
-  1 =>['diarrhea','diarrh','A00','A01','A02','A03','A04','A05','A06','A07','A08','A09'],
-  2 =>['parasit','intestinal worm','B65','B66','B67','B68','B69','B70','B71','B72','B73','B74','B75','B76','B77','B78','B79','B80','B81','B82','B83'],
-  3 =>['snake','T63'],
-  4 =>['pneumon','J09','J10','J11','J12','J13','J14','J15','J16','J17','J18'],
-  5 =>['bronchit','bronchiolit','J20','J21','J22','J40','J41','J42'],
-  6 =>['respiratory','respirat','urti','upper respiratory','rhinit','pharyngit','nasopharyng','tonsillit','angine','laryngit','sinusit','common cold','syndrome grippal','grippe','adenoidit','J00','J01','J02','J03','J04','J05','J06'],
-  7 =>['acute malnutrit','malnutrition aigue','malnutrit','E40','E41','E42','E43','E44','E45','E46'],
-  8 =>['hiv','opportun','B20','B21','B22','B23','B24'],
+  1 =>['diarrh','gastroenter','gastro-enter','gastro enter','dysenter','cholera','shigell','A00','A01','A02','A03','A04','A05','A06','A07','A08','A09'],
+  2 =>['parasit','intestinal worm','amib','amoeb','entamoeba','ascari','ankylostom','hookworm','giardi','oxyur','enterobius','taenia','helminth','vermin','trichur','strongyl','lombric','schistosom','bilharz',
+       'B65','B66','B67','B68','B69','B70','B71','B72','B73','B74','B75','B76','B77','B78','B79','B80','B81','B82','B83'],
+  3 =>['snake','serpent','T63'],
+  4 =>['pneumon','pneumopath','J09','J10','J11','J12','J13','J14','J15','J16','J17','J18'],
+  5 =>['bronchit','bronchiolit','bronchite','J20','J21','J22','J40','J41','J42'],
+  6 =>['respiratory','respirat','~\burti\b','upper respiratory','rhinit','pharyngit','nasopharyng','tonsillit','angine','laryngit','laryngite','sinusit','common cold','syndrome grippal','grippe','influenza','adenoidit','J00','J01','J02','J03','J04','J05','J06'],
+  7 =>['acute malnutrit','malnutrition aigue','malnutrit','kwashiorkor','marasm','E40','E41','E42','E43','E44','E45','E46'],
+  8 =>['!negati','!négati','~\bhiv\b','~\bvih\b','~\bsida\b','~\baids\b','opportun','B20','B21','B22','B23','B24'],
   9 =>['gastrit','duodenit','K29'],
-  10=>['skin','dermat','L00','L01','L02','L03','L04','L05'],
-  11=>['scabies','B86'],
+  10=>['skin','dermat','eczema','eczéma','impetig','teigne','tinea','mycos','furonc','cellulit','pyoderm','urticai','urticaria','prurit','~\bacne\b','folliculit','pityriasis','psoriasis','~\bpeau\b','L00','L01','L02','L03','L04','L05',
+       '!~(of|on)\s*[1-8][1-8]\b'],
+  11=>['scabies','~\bgale\b','B86'],
   12=>['tungiasis','jigger','B88'],
-  13=>['abscess','abcès','K12','L02','J36'],
-  14=>['anemia','anémie','D50','D51','D52','D53','D64'],
-  15=>['hepatitis','hépatite','B15','B16','B17','B18','B19'],
-  16=>['urinary','urinaire','~\buti\b','cystit','N30','N39','N10','N11','N12'],
-  17=>['bone','joint','articulat','M00','M05','M06','M15','M16','M17','M19'],
-  18=>['fracture','!tooth','!teeth','!dental','!filling','S02','S12','S22','S32','S42','S52','S62','S72','S82','S92'],
-  19=>['trauma','traumat','T07','T14'],
-  20=>['sepsis','septicé','A40','A41'],
+  13=>['abscess','abcès','abces','K12','L02','J36','!dental','!dentaire','!pulpit','!apical','!gingival','!~\b[1-8][1-8]\b'],
+  14=>['anemia','anaemia','anémie','anemie','D50','D51','D52','D53','D64'],
+  15=>['hepatitis','hépatite','hepatite','B15','B16','B17','B18','B19'],
+  16=>['urinary','urinaire','~\buti\b','cystit','pyelonephrit','pyélonéphrit','N30','N39','N10','N11','N12'],
+  17=>['bone','joint','articulat','arthrit','arthros','arthrose','gonarthr','coxarthr','spondyl','lumbago','lombalg','back pain','osteomyel','osteopor','rhumat','rheumat','tendinit','synovit','bursit','~\bgout(te)?\b','M00','M05','M06','M15','M16','M17','M19'],
+  18=>['fracture','dislocat','!other than fracture','luxation','sprain','entorse','!tooth','!teeth','!dental','!dentin','!enamel','!ellis','!crown','!root','!~class\s*(one|two|three|four|i|ii|iii|iv|[1-4])\b','!~(of|on)?\s*\b[1-8][1-8]\b',
+       'S02','S12','S22','S32','S42','S52','S62','S72','S82','S92'],
+  19=>['trauma','traumat','injur','wound','plaie','blessure','contusion','~\bbite\b','morsure','gun shot','burn','brûlure','brulure','T07','T14',
+       '!atraumat','!post operative','!post-operative','!postoperative','!dehiscence','!diabetic','!chronic wound','!abscess wound','!post burn','!contracture'],
+  20=>['sepsis','septicé','septicemi','A40','A41'],
   21=>['goitre','goiter','E01','E04'],
-  22=>['gynecol','gynécol','N70','N71','N72','N73','N74','N75','N76'],
+  22=>['gynecol','gynécol','vaginit','vaginos','vaginose','vulvovagin','vulvo vagin','vulvo-vagin','cervicit','salpingit','endometri','pelvic inflammatory','pelvic infection','~\bpid\b','dysmenor','amenor','menorrag','metrorrag','fibrom','myom','ovarian cyst','ovaryan cyst','kyste ovar','leucorr','infertil','N70','N71','N72','N73','N74','N75','N76'],
   23=>['bone.*deformit','déformit','M40','M41','M42','M43'],
 ];
 }
-
 if (!function_exists('matchAny')) {
     function matchAny($hay, array $kws){
         $hay = strtolower((string)$hay);
-        foreach ($kws as $k) { if ($k !== '' && $k[0] === '!' && stripos($hay, substr($k, 1)) !== false) return false; }
+        foreach ($kws as $k) {
+            if ($k === '' || $k[0] !== '!') continue;
+            $x = substr($k, 1);
+            if ($x !== '' && $x[0] === '~' ? preg_match('~' . substr($x, 1) . '~iu', $hay) : stripos($hay, $x) !== false) return false;
+        }
         foreach ($kws as $k) {
             if ($k === '' || $k[0] === '!') continue;
             if ($k[0] === '~') { if (preg_match('~' . substr($k, 1) . '~iu', $hay)) return true; continue; } // explicit regex, same convention as kwSql()

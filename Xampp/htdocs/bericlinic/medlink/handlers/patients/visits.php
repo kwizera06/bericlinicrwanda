@@ -8,11 +8,62 @@ require_once __DIR__ . '/../../includes/insurance_limits.php';
 require_once __DIR__ . '/../../includes/billing-calc.php';
 require_once __DIR__ . '/../../includes/duty_status.php';
 require_once __DIR__ . '/../../includes/record_lock.php';
+require_once __DIR__ . '/../../includes/dept_scope.php';
+require_once __DIR__ . '/../../includes/clinical_guard.php'; // a closed visit cannot be sent / routed again
 if (!$pdo->inTransaction()) record_lock_schema($pdo);
 
 function jsonResponse($data, $status = 200) { http_response_code($status); echo json_encode($data); exit(); }
 function success($data = null, $msg = 'Success', $status = 200) { jsonResponse(['success'=>true,'message'=>$msg,'data'=>$data], $status); }
 function error($msg, $status = 400) { jsonResponse(['success'=>false,'message'=>$msg], $status); }
+
+/** Completed consultations, one row per visit x department: (visit_id, department_id, patient_id, done_at, done_date).
+ *  A consultation counts once a doctor completed it, whatever the visit became afterwards; a visit marked done without a
+ *  completed consultation record (older data) counts on its own department. Cancelled visits never count. */
+function dq_done_rows_sql(): string {
+    return "SELECT c.visit_id, c.department_id, v.patient_id, COALESCE(c.completed_at, c.updated_at, v.visit_date) AS done_at,
+                   DATE(COALESCE(c.completed_at, c.updated_at, v.visit_date)) AS done_date
+              FROM consultations c JOIN visits v ON v.id = c.visit_id
+             WHERE c.status = 'completed' AND v.status <> 'cancelled'
+            UNION ALL
+            SELECT v.id, v.department_id, v.patient_id, COALESCE(v.completed_at, v.updated_at, v.visit_date), DATE(COALESCE(v.completed_at, v.updated_at, v.visit_date))
+              FROM visits v
+             WHERE v.consultation_status = 'done' AND v.status <> 'cancelled'
+               AND NOT EXISTS (SELECT 1 FROM consultations c2 WHERE c2.visit_id = v.id AND c2.department_id = v.department_id AND c2.status = 'completed')";
+}
+/** Row details for the Completed tab, keyed "visit_id|department_id" (department = where the consultation was done). */
+function dq_done_details(PDO $pdo, array $pairs): array {
+    if (!$pairs) return [];
+    $vids = implode(',', array_unique(array_map(fn($p) => (int)$p['visit_id'], $pairs)));
+    $want = []; foreach ($pairs as $p) $want[$p['visit_id'] . '|' . $p['department_id']] = $p;
+    $q = $pdo->query("
+        SELECT v.id, v.id AS visit_id, v.visit_no, v.queue_no, v.consultation_status, v.patient_id, v.visit_date, v.created_at,
+               d.department_id, v.payment_type, v.insurance_id, v.tariff_category, v.chief_complaint, v.closed_at,
+               CONCAT(p.first_name, ' ', p.last_name) AS patient_name, p.patient_no, p.phone AS patient_phone,
+               c.diagnosis, COALESCE(c.doctor_name, v.doctor_name) AS doctor_name, c.doctor_id, c.id AS consultation_id, c.completed_at AS done_at,
+               dd.name AS department_name,
+               (SELECT COUNT(*) FROM invoices bi WHERE bi.visit_id = v.id AND bi.status NOT IN ('cancelled','void')) AS invoice_count,
+               (SELECT COUNT(*) FROM invoices bi WHERE bi.visit_id = v.id AND bi.status NOT IN ('paid','cancelled','void')) AS unpaid_count,
+               (SELECT GROUP_CONCAT(bi.invoice_no ORDER BY bi.id SEPARATOR ', ') FROM invoices bi WHERE bi.visit_id = v.id AND bi.status = 'paid') AS paid_invoice_nos,
+               COALESCE(ic.id, v.insurance_id) AS company_id, COALESCE(ic.name, '') AS company_name,
+               COALESCE(ip.name, '') AS package_name, COALESCE(" . rateSql('v.id', 'v.insurance_id', 'v.patient_id') . ", ip.copayment_percentage, 100) AS copayment_percentage
+          FROM visits v
+          JOIN (SELECT DISTINCT visit_id, department_id FROM consultations WHERE visit_id IN ($vids)
+                UNION SELECT id, department_id FROM visits WHERE id IN ($vids)) d ON d.visit_id = v.id
+          JOIN patients p ON p.id = v.patient_id
+          LEFT JOIN departments dd ON dd.id = d.department_id
+          LEFT JOIN consultations c ON c.id = (SELECT c3.id FROM consultations c3 WHERE c3.visit_id = v.id AND c3.department_id = d.department_id ORDER BY (c3.status = 'completed') DESC, c3.id DESC LIMIT 1)
+          LEFT JOIN patient_insurance pi ON pi.id = (SELECT x.id FROM patient_insurance x WHERE x.patient_id = v.patient_id AND (x.id = v.insurance_id OR x.company_id = v.insurance_id) ORDER BY x.id DESC LIMIT 1)
+          LEFT JOIN patient_insurance pi_fallback ON pi_fallback.id = (SELECT y.id FROM patient_insurance y WHERE y.patient_id = v.patient_id AND y.is_primary = 1 ORDER BY y.id DESC LIMIT 1) AND pi.id IS NULL
+          LEFT JOIN insurance_companies ic ON ic.id = COALESCE(pi.company_id, pi_fallback.company_id, v.insurance_id)
+          LEFT JOIN insurance_packages ip ON ip.id = COALESCE(pi.package_id, pi_fallback.package_id)
+         WHERE v.id IN ($vids)");
+    $out = [];
+    foreach ($q->fetchAll(PDO::FETCH_ASSOC) as $r) {
+        $k = $r['visit_id'] . '|' . $r['department_id'];
+        if (isset($want[$k]) && !isset($out[$k])) $out[$k] = $r;
+    }
+    return $out;
+}
 
 // Generate unique visit number: VIS-YYYYMMDD-XXXX
 function generateVisitNo(PDO $pdo): string {
@@ -71,7 +122,7 @@ function saveVisitExtras(PDO $pdo, int $visitId, int $pid, int $primaryCompany, 
     $link = $pdo->prepare("INSERT IGNORE INTO visit_insurances (visit_id, patient_insurance_id) VALUES (?, ?)");
     $link->execute([$visitId, $primaryPi]);
     foreach ($extras as $x) {
-        $link->execute([$visitId, saveVisitInsurance($pdo, $pid, (int)$x['insurance_id'], ['insurance_plan_id' => $x['insurance_plan_id'] ?? null, 'member_number' => $x['member_number'] ?? ''], false)]);
+        $link->execute([$visitId, saveVisitInsurance($pdo, $pid, (int)$x['insurance_id'], ['insurance_plan_id' => $x['insurance_plan_id'] ?? null, 'coverage_percent' => $x['coverage_percent'] ?? null, 'member_number' => $x['member_number'] ?? ''], false)]);
     }
 }
 
@@ -252,6 +303,9 @@ if ($method === 'GET') {
         // department_id=all (admin view) = every department; $deptId 0 disables the filter below
         $allDepts = ($_GET['department_id'] ?? '') === 'all';
         $deptId = $allDepts ? 0 : (isset($_GET['department_id']) ? (int)$_GET['department_id'] : 0);
+        if (ds_dept($pdo) !== null) { $allDepts = false; $deptId = ds_dept($pdo); }   // a doctor: their own department only
+        if (!$deptId && ds_dept($pdo) === 0) error('You have no department yet. Ask an administrator to assign one.', 403);
+        $given = ds_dept($pdo) !== null ? ds_given($pdo) : '0';   // patients an administrator gave to this doctor are listed too
         if (!$deptId && !$allDepts) error('department_id is required', 422);
         
         // Date range support (defaults to today if not provided)
@@ -259,22 +313,32 @@ if ($method === 'GET') {
         $dateTo = isset($_GET['date_to']) && $_GET['date_to'] ? $_GET['date_to'] : date('Y-m-d');
         
         ensure_referral_schema($pdo);
+        // Nurse Portal (nurse=1), also listed until their vital signs are recorded:
+        //  - a nursing patient, even if another department already finished;
+        //  - a patient of today who already went through (consultation done / visit completed) without vital signs, when the
+        //    department uses the nurse's vital signs. A closed visit is locked, so it cannot come back.
+        $nurseExtra = ($allDepts && !empty($_GET['nurse'])) ? 'OR ' . cg_needs_vitals_sql('v') . "
+                   OR (v.closed_at IS NULL AND v.status <> 'cancelled' AND d.id IS NOT NULL
+                       AND (v.visit_date = CURDATE() OR DATE(v.queued_at) = CURDATE())
+                       AND d.name NOT REGEXP 'minor *surg|dental|dentist|physio|laborator|reception|radiolog|imaging|pharmac'
+                       AND NOT EXISTS (SELECT 1 FROM vital_signs_records tv WHERE tv.visit_id = v.id)
+                       AND NOT EXISTS (SELECT 1 FROM inpatient_vitals ti WHERE ti.visit_id = v.id))" : '';
         // Waiting list — patients in queue assigned to this dept (all active, no date limit)
         $waiting = $pdo->prepare("
             SELECT v.id, v.visit_no, v.queue_no, v.queued_at, v.created_at, v.consultation_status,
                    v.patient_id, v.department_id, v.visit_date, v.payment_type, v.insurance_id, v.tariff_category,
-                   v.doctor_id, v.doctor_name,
+                   v.doctor_id, v.doctor_name, v.chief_complaint,
                    (SELECT h.priority FROM visit_department_history h WHERE h.visit_id = v.id AND h.department_id = v.department_id ORDER BY h.id DESC LIMIT 1) AS referral_priority,
                    v.updated_at AS consultation_started_at,
                    d.name AS department_name,
                    CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
                    p.patient_no, p.gender, p.date_of_birth, p.phone, p.allergies,
                    v.status AS visit_status,
-                   (SELECT COUNT(*) FROM vital_signs_records vr WHERE vr.visit_id = v.id) AS vitals_count,
+                   (SELECT COUNT(*) FROM vital_signs_records vr WHERE vr.visit_id = v.id) + (SELECT COUNT(*) FROM inpatient_vitals iv WHERE iv.visit_id = v.id) AS vitals_count,
                    COALESCE(ic.id, v.insurance_id) AS company_id,
                    COALESCE(ic.name, '') AS company_name,
                    COALESCE(ip.name, '') AS package_name,
-                   COALESCE(ip.copayment_percentage, 100) AS copayment_percentage
+                   COALESCE(" . rateSql('v.id', 'v.insurance_id', 'v.patient_id') . ", ip.copayment_percentage, 100) AS copayment_percentage
             FROM visits v
             JOIN patients p ON p.id = v.patient_id
             LEFT JOIN departments d ON d.id = v.department_id
@@ -282,12 +346,13 @@ if ($method === 'GET') {
             LEFT JOIN patient_insurance pi_fallback ON pi_fallback.patient_id = v.patient_id AND pi_fallback.is_primary = 1 AND pi.id IS NULL
             LEFT JOIN insurance_companies ic ON ic.id = COALESCE(pi.company_id, pi_fallback.company_id, v.insurance_id)
             LEFT JOIN insurance_packages ip ON ip.id = COALESCE(pi.package_id, pi_fallback.package_id)
-            WHERE (? = 0 OR v.department_id = ? OR EXISTS (SELECT 1 FROM visit_department_history x WHERE x.visit_id = v.id AND x.department_id = ? AND x.status IN ('pending','in_progress')))
+            WHERE (? = 0 OR v.department_id = ? OR v.id IN ($given) OR EXISTS (SELECT 1 FROM visit_department_history x WHERE x.visit_id = v.id AND x.department_id = ? AND x.status IN ('pending','in_progress')))
               AND ((v.status IN ('open', 'in_progress')
                    OR (v.status = 'completed' AND v.consultation_status IN ('waiting', 'in_consultation', 'now_serving')))
                    AND (v.consultation_status IS NULL OR v.consultation_status IN ('', 'waiting', 'in_consultation', 'now_serving'))
                    -- another service of the same visit still pending for this department, even if the main one is done
-                   OR (? <> 0 AND v.status <> 'cancelled' AND EXISTS (SELECT 1 FROM visit_department_history y WHERE y.visit_id = v.id AND y.department_id = ? AND y.status IN ('pending','in_progress'))))
+                   OR (? <> 0 AND v.status <> 'cancelled' AND EXISTS (SELECT 1 FROM visit_department_history y WHERE y.visit_id = v.id AND y.department_id = ? AND y.status IN ('pending','in_progress')))
+                   $nurseExtra)
             ORDER BY v.queue_no ASC, v.queued_at ASC, v.created_at ASC
         ");
         $waiting->execute([$deptId, $deptId, $deptId, $deptId, $deptId]);
@@ -302,11 +367,17 @@ if ($method === 'GET') {
             foreach ($hq->fetchAll() as $h) $pendDepts[$h['visit_id']][] = $h;
         }
         foreach ($baseList as $v) {
-            if (!$deptId || (int)$v['department_id'] === $deptId) $waitingList[] = $v;
+            if (!$deptId || (int)$v['department_id'] === $deptId || in_array((string)$v['id'], explode(',', $given), true)) $waitingList[] = $v;
             foreach ($pendDepts[$v['id']] ?? [] as $h) {
                 if ((int)$h['department_id'] === (int)$v['department_id'] || ($deptId && (int)$h['department_id'] !== $deptId)) continue;
                 $waitingList[] = array_merge($v, ['department_id' => (int)$h['department_id'], 'department_name' => $h['name'], 'consultation_status' => $h['status'] === 'in_progress' ? 'in_consultation' : 'waiting', 'doctor_name' => $h['doctor']]);
             }
+        }
+
+        // Consultation & Diagnosis (department.php sends consult_queue=1): Minor Surgery and Nursing patients are served by the nurses
+        // (Nurse Portal / Procedures), not in the doctors' waiting queue. Other pages using this list are not filtered.
+        if (!empty($_GET['consult_queue'])) {
+            $waitingList = array_values(array_filter($waitingList, fn($r) => !preg_match('/minor\s*surg|\bnursing\b/i', (string)($r['department_name'] ?? ''))));
         }
 
         // Separate waiting vs in_consultation vs now_serving
@@ -324,90 +395,73 @@ if ($method === 'GET') {
             }
         }
 
-        // Completed in date range — JOIN consultations for diagnosis and doctor_name
-        // done_per>0 = real paging (done_page, 1-based); otherwise newest 300 as before
-        // done_per=all = every row in the range
+        // Completed: every consultation a doctor completed (one per visit x department), whatever happened to the visit
+        // afterwards (lab results, transfer, payment...). Grouped by PATIENT: one row each, on their latest completed visit,
+        // with visits_count; the patient's file (action=patient_completed) lists all their visits.
+        // done_per>0 = paging over patients (done_page, 1-based); done_per=all = every patient; none = newest 300.
+        // done_q = search (name, patient no, phone, visit no, diagnosis, doctor): searches ALL dates, so a returning patient is found.
+        // done_dept = department id.
         $doneAll = ($_GET['done_per'] ?? '') === 'all';
         $donePer = max(0, min(200, (int)($_GET['done_per'] ?? 0)));
         $doneLimit = $doneAll ? '1000000' : ($donePer ? (max(1, (int)($_GET['done_page'] ?? 1)) - 1) * $donePer . ',' . $donePer : '300');
-        // done_q = search text, done_dept = department id; both apply to the WHOLE range, not just the page
-        $doneExtra = ''; $doneArgs = [$deptId, $deptId, $dateFrom, $dateTo];
         $q = trim((string)($_GET['done_q'] ?? ''));
+        $dn = (int)trim((string)($_GET['done_dept'] ?? ''));
+        $where = ["(? = 0 OR r.department_id = ? OR r.visit_id IN ($given))"]; $args = [$deptId, $deptId];
+        if ($dn) { $where[] = 'r.department_id = ?'; $args[] = $dn; }
         if ($q !== '') {
             $like = '%' . addcslashes($q, '%_\\') . '%';
-            $doneExtra .= " AND (visit_no LIKE ? OR chief_complaint LIKE ?
-                OR EXISTS (SELECT 1 FROM patients sp WHERE sp.id = visits.patient_id AND (CONCAT(sp.first_name,' ',sp.last_name) LIKE ? OR sp.patient_no LIKE ?))
-                OR EXISTS (SELECT 1 FROM consultations sc WHERE sc.visit_id = visits.id AND (sc.diagnosis LIKE ? OR sc.doctor_name LIKE ?)))";
-            array_push($doneArgs, $like, $like, $like, $like, $like, $like);
+            $where[] = "(EXISTS (SELECT 1 FROM patients sp WHERE sp.id = r.patient_id AND (CONCAT(sp.first_name,' ',sp.last_name) LIKE ? OR sp.patient_no LIKE ? OR sp.phone LIKE ?))
+                OR EXISTS (SELECT 1 FROM visits sv WHERE sv.id = r.visit_id AND (sv.visit_no LIKE ? OR sv.chief_complaint LIKE ?))
+                OR EXISTS (SELECT 1 FROM consultations sc WHERE sc.visit_id = r.visit_id AND sc.department_id = r.department_id AND (sc.diagnosis LIKE ? OR sc.doctor_name LIKE ?)))";
+            array_push($args, $like, $like, $like, $like, $like, $like, $like);
+        } else {
+            $where[] = 'r.done_date >= ? AND r.done_date <= ?'; array_push($args, $dateFrom, $dateTo);
         }
-        $dn = trim((string)($_GET['done_dept'] ?? ''));
-        if ($dn !== '') { $doneExtra .= " AND department_id = ?"; $doneArgs[] = (int)$dn; }
-        $done = $pdo->prepare("
-            SELECT v.id, v.visit_no, v.queue_no, v.consultation_status, v.patient_id, v.visit_date,
-                   v.department_id, v.payment_type, v.insurance_id, v.tariff_category,
-                   v.chief_complaint,
-                   CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
-                   p.patient_no,
-                   c.diagnosis,
-                   c.doctor_name,
-                   c.doctor_id,
-                   c.id AS consultation_id,
-                   dd.name AS department_name,
-                   (SELECT COUNT(*) FROM invoices bi WHERE bi.visit_id = v.id AND bi.status NOT IN ('cancelled','void')) AS invoice_count,
-                   (SELECT COUNT(*) FROM invoices bi WHERE bi.visit_id = v.id AND bi.status NOT IN ('paid','cancelled','void')) AS unpaid_count,
-                   (SELECT GROUP_CONCAT(bi.invoice_no ORDER BY bi.id SEPARATOR ', ') FROM invoices bi WHERE bi.visit_id = v.id AND bi.status = 'paid') AS paid_invoice_nos,
-                   pq.done_at,
-                   COALESCE(ic.id, v.insurance_id) AS company_id,
-                   COALESCE(ic.name, '') AS company_name,
-                   COALESCE(ip.name, '') AS package_name,
-                   COALESCE(ip.copayment_percentage, 100) AS copayment_percentage
-            FROM (SELECT * FROM visits WHERE (? = 0 OR department_id = ?) AND consultation_status = 'done'
-                  AND visit_date >= ? AND visit_date < DATE_ADD(?, INTERVAL 1 DAY)$doneExtra ORDER BY visit_date DESC, id DESC LIMIT $doneLimit) v
-            JOIN patients p ON p.id = v.patient_id
-            LEFT JOIN departments dd ON dd.id = v.department_id
-            LEFT JOIN consultations c ON c.visit_id = v.id AND c.department_id = v.department_id
-            LEFT JOIN patient_queue pq ON pq.visit_id = v.id AND pq.department_id = v.department_id
-            LEFT JOIN patient_insurance pi ON pi.patient_id = v.patient_id AND (pi.id = v.insurance_id OR pi.company_id = v.insurance_id)
-            LEFT JOIN patient_insurance pi_fallback ON pi_fallback.patient_id = v.patient_id AND pi_fallback.is_primary = 1 AND pi.id IS NULL
-            LEFT JOIN insurance_companies ic ON ic.id = COALESCE(pi.company_id, pi_fallback.company_id, v.insurance_id)
-            LEFT JOIN insurance_packages ip ON ip.id = COALESCE(pi.package_id, pi_fallback.package_id)
-            ORDER BY v.visit_date DESC, COALESCE(pq.done_at, v.updated_at) DESC
-        ");   /* a 5-year range holds 60k+ visits: send the newest 300 (the tile count below stays exact) */
-        $done->execute($doneArgs);
-        $doneList = $done->fetchAll();
-
-        // One row per visit (the consultation/queue joins can repeat a visit); the tile counts the same list the tab shows
-        $seen = [];
-        $doneList = array_values(array_filter($doneList, function ($r) use (&$seen) { return !isset($seen[$r['id']]) && ($seen[$r['id']] = true); }));
-        $todayDone = $pdo->prepare("SELECT COUNT(*) FROM visits WHERE (? = 0 OR department_id = ?) AND consultation_status = 'done' AND visit_date >= ? AND visit_date < DATE_ADD(?, INTERVAL 1 DAY)$doneExtra");
-        $todayDone->execute($doneArgs);
-        // Consultations finished by a department the visit was referred TO (not the visit's main one): one extra row each, so that department counts them too
-        $extra = $pdo->prepare("
-            SELECT v.id, v.visit_no, v.queue_no, v.consultation_status, v.patient_id, v.visit_date,
-                   c.department_id, v.payment_type, v.insurance_id, v.tariff_category, v.chief_complaint,
-                   CONCAT(p.first_name, ' ', p.last_name) AS patient_name, p.patient_no,
-                   c.diagnosis, c.doctor_name, c.doctor_id, c.id AS consultation_id, dd.name AS department_name,
-                   (SELECT COUNT(*) FROM invoices bi WHERE bi.visit_id = v.id AND bi.status NOT IN ('cancelled','void')) AS invoice_count,
-                   (SELECT COUNT(*) FROM invoices bi WHERE bi.visit_id = v.id AND bi.status NOT IN ('paid','cancelled','void')) AS unpaid_count,
-                   (SELECT GROUP_CONCAT(bi.invoice_no ORDER BY bi.id SEPARATOR ', ') FROM invoices bi WHERE bi.visit_id = v.id AND bi.status = 'paid') AS paid_invoice_nos,
-                   c.completed_at AS done_at,
-                   COALESCE(ic.id, v.insurance_id) AS company_id, COALESCE(ic.name, '') AS company_name,
-                   COALESCE(ip.name, '') AS package_name, COALESCE(ip.copayment_percentage, 100) AS copayment_percentage
-            FROM consultations c
-            JOIN visits v ON v.id = c.visit_id
-            JOIN patients p ON p.id = v.patient_id
-            LEFT JOIN departments dd ON dd.id = c.department_id
-            LEFT JOIN patient_insurance pi ON pi.patient_id = v.patient_id AND (pi.id = v.insurance_id OR pi.company_id = v.insurance_id)
-            LEFT JOIN patient_insurance pi_fallback ON pi_fallback.patient_id = v.patient_id AND pi_fallback.is_primary = 1 AND pi.id IS NULL
-            LEFT JOIN insurance_companies ic ON ic.id = COALESCE(pi.company_id, pi_fallback.company_id, v.insurance_id)
-            LEFT JOIN insurance_packages ip ON ip.id = COALESCE(pi.package_id, pi_fallback.package_id)
-            WHERE c.status = 'completed' AND c.department_id <> v.department_id AND v.status <> 'cancelled'
-              AND (? = 0 OR c.department_id = ?)
-              AND c.completed_at >= ? AND c.completed_at < DATE_ADD(?, INTERVAL 1 DAY)
-            ORDER BY c.completed_at DESC
-        ");
-        $extra->execute([$deptId, $deptId, $dateFrom, $dateTo]);
-        $doneList = array_merge($doneList, $extra->fetchAll());
+        $rowsSql = 'SELECT r.* FROM (' . dq_done_rows_sql() . ') r WHERE ' . implode(' AND ', $where);
+        // tile / tab count = completed consultations; pager = patients
+        $cnt = $pdo->prepare("SELECT COUNT(*) AS n, COUNT(DISTINCT r.patient_id) AS p FROM ($rowsSql) r");
+        $cnt->execute($args);
+        $counts = $cnt->fetch(PDO::FETCH_ASSOC) ?: ['n' => 0, 'p' => 0];
+        $doneList = [];
+        // done_flat=1 (Patient Board): every completed consultation is its own row too, newest first, even without a search
+        if ($q !== '' || !empty($_GET['done_flat'])) {
+            // a search (or done_flat) shows every time the patient came: one row per completed consultation, newest first
+            $counts['p'] = $counts['n'];
+            $sq = $pdo->prepare("SELECT r.visit_id, r.department_id, r.patient_id, r.done_at FROM ($rowsSql) r ORDER BY r.done_at DESC, r.visit_id DESC LIMIT $doneLimit");
+            $sq->execute($args);
+            $hits = $sq->fetchAll(PDO::FETCH_ASSOC);
+            $det = $hits ? dq_done_details($pdo, $hits) : [];
+            foreach ($hits as $h) {
+                $row = $det[$h['visit_id'] . '|' . $h['department_id']] ?? null;
+                if ($row) $doneList[] = array_merge($row, ['visits_count' => 1, 'records_count' => 1]);
+            }
+            $patients = [];
+        } else {
+            $pg = $pdo->prepare("SELECT r.patient_id, MAX(r.done_at) AS last_done, COUNT(*) AS n FROM ($rowsSql) r GROUP BY r.patient_id ORDER BY last_done DESC LIMIT $doneLimit");
+            $pg->execute($args);
+            $patients = $pg->fetchAll(PDO::FETCH_ASSOC);
+        }
+        if ($patients) {
+            // the latest completed consultation of each patient on this page (same filters)
+            $pids = implode(',', array_map(fn($p) => (int)$p['patient_id'], $patients));
+            $lq = $pdo->prepare("SELECT r.visit_id, r.department_id, r.patient_id, r.done_at FROM ($rowsSql) r WHERE r.patient_id IN ($pids) ORDER BY r.done_at DESC, r.visit_id DESC");
+            $lq->execute($args);
+            $latest = [];
+            foreach ($lq->fetchAll(PDO::FETCH_ASSOC) as $r) $latest[(int)$r['patient_id']] ??= $r;
+            // all completed visits of these patients (any date, same department scope), for the "N visits" badge
+            $aq = $pdo->prepare("SELECT r.patient_id, COUNT(DISTINCT r.visit_id) AS v, COUNT(*) AS n FROM (" . dq_done_rows_sql() . ") r WHERE (? = 0 OR r.department_id = ?) AND r.patient_id IN ($pids) GROUP BY r.patient_id");
+            $aq->execute([$deptId, $deptId]);
+            $allCount = []; foreach ($aq->fetchAll(PDO::FETCH_ASSOC) as $a) $allCount[(int)$a['patient_id']] = $a;
+            $det = dq_done_details($pdo, array_values($latest));
+            foreach ($patients as $p) {
+                $l = $latest[(int)$p['patient_id']] ?? null;
+                $row = $l ? ($det[$l['visit_id'] . '|' . $l['department_id']] ?? null) : null;
+                if (!$row) continue;
+                $row['visits_count'] = (int)($allCount[(int)$p['patient_id']]['v'] ?? 1);    // different visits
+                $row['records_count'] = (int)($allCount[(int)$p['patient_id']]['n'] ?? 1);   // completed consultations (a visit seen by 2 departments = 2)
+                $doneList[] = $row;
+            }
+        }
 
         success([
             'waiting' => $waitingPatients,
@@ -417,9 +471,29 @@ if ($method === 'GET') {
             'stats' => [
                 'waiting' => count($waitingPatients),
                 'in_consultation' => count($inConsultationPatients),
-                'done_today' => count($doneList)
+                'done_today' => (int)$counts['n'],      // completed consultations in the range / search
+                'done_patients' => (int)$counts['p']    // patients (one row each in the Completed tab)
             ]
         ]);
+    }
+
+    // GET ?action=patient_completed&patient_id=X&department_id=Y|all — the patient's file: every completed consultation, newest first
+    if (isset($_GET['action']) && $_GET['action'] === 'patient_completed') {
+        $pid = (int)($_GET['patient_id'] ?? 0);
+        if (!$pid) error('patient_id required', 422);
+        $dep = ($_GET['department_id'] ?? '') === 'all' ? 0 : (int)($_GET['department_id'] ?? 0);
+        if (ds_dept($pdo) !== null) $dep = ds_dept($pdo) ?: -1;   // a doctor: their own department only
+        $q = $pdo->prepare("SELECT r.visit_id, r.department_id, r.patient_id, r.done_at FROM (" . dq_done_rows_sql() . ") r
+                            WHERE r.patient_id = ? AND (? = 0 OR r.department_id = ?) ORDER BY r.done_at DESC, r.visit_id DESC");
+        $q->execute([$pid, $dep, $dep]);
+        $rows = $q->fetchAll(PDO::FETCH_ASSOC);
+        $det = dq_done_details($pdo, $rows);
+        $out = [];
+        foreach ($rows as $r) {
+            $k = $r['visit_id'] . '|' . $r['department_id'];
+            if (isset($det[$k])) $out[] = array_merge($det[$k], ['done_at' => $r['done_at']]);   // date shown = date the consultation was completed
+        }
+        success($out);
     }
 
     // GET /visits?action=lab_pending&department_id=X|all — visits with lab orders still ordered/in progress (any date)
@@ -438,6 +512,7 @@ if ($method === 'GET') {
             $ownDept = (int)$o->fetchColumn();
         }
         if (!$isAdm && $ownDept) { $allDepts = false; $deptId = $ownDept; }
+        if (ds_dept($pdo) !== null) { $allDepts = false; $deptId = ds_dept($pdo); }   // a doctor: their own department only
         if (!$deptId && !$allDepts) error('department_id is required', 422);
         $q = $pdo->prepare("
             SELECT v.id, v.visit_no, v.visit_date, v.patient_id, v.doctor_name,
@@ -474,9 +549,10 @@ if ($method === 'GET') {
             $ownDept = (int)$o->fetchColumn();
         }
         if (!$isAdm && $ownDept) $deptId = $ownDept;
+        if (ds_dept($pdo) !== null) $deptId = ds_dept($pdo) ?: -1;   // a doctor: their own department only
         $closed = ($_GET['state'] ?? 'open') === 'closed';
         $q = $pdo->prepare("
-            SELECT v.id, v.visit_no, v.patient_id,
+            SELECT v.id, v.visit_no, v.visit_date, v.patient_id,
                    CONCAT(p.first_name, ' ', p.last_name) AS patient_name, p.patient_no,
                    d.name AS department_name,
                    (SELECT c.diagnosis FROM consultations c WHERE c.visit_id = v.id AND c.diagnosis <> '' ORDER BY c.id DESC LIMIT 1) AS diagnosis,
@@ -546,7 +622,7 @@ if ($method === 'GET') {
         $stmt = $pdo->prepare("
             SELECT id, visit_no, visit_date, visit_type, status
             FROM visits
-            WHERE patient_id = ?
+            WHERE patient_id = ? AND " . ds_sql($pdo, 'id') . "
             ORDER BY visit_date DESC, id DESC
             LIMIT 200
         ");
@@ -560,7 +636,7 @@ if ($method === 'GET') {
         if (!$pid) error('patient_id required', 422);
         $vs = $pdo->prepare("SELECT v.id, v.visit_no, v.visit_date, v.visit_type, v.status, d.name AS department_name
             FROM visits v LEFT JOIN departments d ON d.id = v.department_id
-            WHERE v.patient_id = ? ORDER BY v.visit_date DESC, v.id DESC LIMIT 200");
+            WHERE v.patient_id = ? AND " . ds_sql($pdo, 'v.id') . " ORDER BY v.visit_date DESC, v.id DESC LIMIT 200");
         $vs->execute([$pid]);
         $visits = $vs->fetchAll();
         $ids = array_column($visits, 'id');
@@ -698,7 +774,7 @@ if ($method === 'GET') {
                     'dosage' => $epi['dosage'] ?? '',
                     'frequency' => $epi['frequency'] ?? '',
                     'duration' => $epi['duration'] ?? '',
-                    'quantity' => $epi['quantity'] ?? ''
+                    'quantity' => (float)$epi['quantity'] // 10, not 10.00, on the printed paper
                 ];
             }
         }
@@ -724,13 +800,13 @@ if ($method === 'GET') {
     // GET /visits?id=X — single visit
     if ($id) {
         $stmt = $pdo->prepare("
-            SELECT v.*,
+            SELECT v.*, " . cg_needs_vitals_sql('v') . " AS needs_vitals,
                    p.first_name, p.last_name, p.patient_no, p.phone, p.gender, p.date_of_birth,
                    d.name AS department_name,
                    COALESCE(ic.id, v.insurance_id) AS company_id,
                    COALESCE(ic.name, '') AS company_name,
-                   COALESCE(ip.name, '') AS package_name,
-                   COALESCE(ip.copayment_percentage, 100) AS copayment_percentage,
+                   COALESCE(ip.name, '') AS package_name, ip.id AS package_id,
+                   COALESCE(" . rateSql('v.id', 'v.insurance_id', 'v.patient_id') . ", ip.copayment_percentage, 100) AS copayment_percentage,
                    COALESCE(pi.member_number, pi_fallback.member_number, (SELECT pi3.member_number FROM patient_insurance pi3 WHERE pi3.patient_id = v.patient_id ORDER BY pi3.is_primary DESC, pi3.id DESC LIMIT 1), '') AS member_number,
                    COALESCE((
                        SELECT 1 FROM consultations c 
@@ -772,7 +848,7 @@ if ($method === 'GET') {
     $limit       = min(100, max(1, (int)($_GET['limit'] ?? 20)));
     $offset      = ($page - 1) * $limit;
 
-    $where = []; $params = [];
+    $where = ds_dept($pdo) === null ? [] : [ds_sql($pdo, 'v.id')]; $params = [];   // a doctor: visits of their own department
     if ($search !== '') {
         $like = "%$search%";
         $where[] = "(v.visit_no LIKE ? OR CONCAT(p.last_name,' ',p.first_name) LIKE ? OR CONCAT(p.first_name,' ',p.last_name) LIKE ? OR p.patient_no LIKE ? OR pi.member_number LIKE ? OR pi_fallback.member_number LIKE ? OR ic.name LIKE ?)";
@@ -790,7 +866,7 @@ if ($method === 'GET') {
             $stSql = "($stSql OR (1=1";
             if ($dateFrom !== '') { $stSql .= " AND v.visit_date >= ?"; $params[] = $dateFrom; }
             if ($dateTo !== '')   { $stSql .= " AND v.visit_date <= ?"; $params[] = $dateTo; }
-            $stSql .= " AND $billedSql))";
+            $stSql .= " AND v.status <> 'cancelled' AND $billedSql))";
             $orderBy = "$billedSql ASC, $orderBy";
             $billedCol = ", ($billedSql) AS billed";
         }
@@ -815,8 +891,9 @@ if ($method === 'GET') {
     $total = (int)$cnt->fetchColumn();
 
     $stmt = $pdo->prepare("
-        SELECT v.id, v.visit_no, v.visit_date, v.visit_time, v.payment_type, v.tariff_category$billedCol,
-               v.insurance_status, v.visit_type, v.status, v.chief_complaint,
+        SELECT v.id, " . cg_needs_vitals_sql('v') . " AS needs_vitals, v.visit_no, v.visit_date, v.visit_time, v.payment_type, v.tariff_category$billedCol, v.beri_employee,
+               (SELECT COALESCE(SUM(bi.beri_share), 0) FROM invoices bi WHERE bi.visit_id = v.id AND bi.status <> 'cancelled') AS beri_share,
+               v.insurance_status, v.visit_type, v.status, v.closed_at, v.chief_complaint,
                v.department_id, v.doctor_id, v.doctor_name, v.insurance_id, v.opened_by, v.cancelled_by, v.completed_by,
                v.created_at, v.cancelled_at, v.completed_at,
                COALESCE(CONCAT(ob.first_name,' ',ob.last_name), ob.username) AS opened_by_name,
@@ -826,7 +903,7 @@ if ($method === 'GET') {
                d.name AS department_name,
                COALESCE(ic.id, v.insurance_id) AS company_id,
                COALESCE(ic.name, '') AS company_name,
-               COALESCE(ip.copayment_percentage, 100) AS copayment_percentage,
+               COALESCE(" . rateSql('v.id', 'v.insurance_id', 'v.patient_id') . ", ip.copayment_percentage, 100) AS copayment_percentage,
                COALESCE(ip.name, '') AS package_name,
                COALESCE(pi.member_number, pi_fallback.member_number, (SELECT pi3.member_number FROM patient_insurance pi3 WHERE pi3.patient_id = v.patient_id ORDER BY pi3.is_primary DESC, pi3.id DESC LIMIT 1), '') AS member_number,
                COALESCE((SELECT SUM(inv.balance) FROM invoices inv WHERE inv.visit_id = v.id AND inv.status IN ('issued','partial')), 0) AS pending_amount,
@@ -892,9 +969,21 @@ if ($method === 'GET') {
             ) x JOIN departments d ON d.id = x.department_id ORDER BY x.ord, d.name");
         foreach ($dq->fetchAll() as $r) $deptsByVisit[$r['visit_id']][$r['name']] = true;
     }
+    // paid_last=1 (nurse procedures): turn = who to serve first (1 = 1st). Visits still waiting (not billed) with medication or a
+    // procedure ordered, ranked by when the first of them was written, whatever page or search is shown.
+    $turn = [];
+    if (!empty($_GET['paid_last']) && $visits) {
+        $tq = $pdo->query("SELECT v.id FROM visits v
+                JOIN invoices iv ON iv.visit_id = v.id AND iv.status <> 'cancelled'
+                JOIN invoice_items ii ON ii.invoice_id = iv.id AND ii.category IN ('pharmacy','procedure')
+            WHERE v.status IN ('open','in_progress') AND NOT $billedSql
+            GROUP BY v.id ORDER BY MIN(COALESCE(ii.created_at, ii.added_at, iv.created_at)) ASC, v.id ASC LIMIT 2000");
+        foreach ($tq->fetchAll(PDO::FETCH_COLUMN) as $i => $vid) $turn[(int)$vid] = $i + 1;
+    }
     foreach ($visits as &$v) {
         $v['patient_name'] = $v['first_name'] . ' ' . $v['last_name'];
         $v['departments'] = array_keys($deptsByVisit[$v['id']] ?? []);
+        if ($turn) $v['turn'] = $turn[(int)$v['id']] ?? null;
     }
 
     $stats = $pdo->query("
@@ -930,6 +1019,7 @@ if ($method === 'POST') {
     // POST /visits?action=call_next&department_id=X — call next waiting patient
     if (isset($_GET['action']) && $_GET['action'] === 'call_next') {
         $deptId = isset($_GET['department_id']) ? (int)$_GET['department_id'] : 0;
+        if (ds_dept($pdo) !== null) $deptId = ds_dept($pdo);   // a doctor: their own department only
         if (!$deptId) error('department_id is required', 422);
 
         // Find the next waiting patient (oldest queued first)
@@ -952,7 +1042,7 @@ if ($method === 'POST') {
         if (!$next) error('No waiting patients', 404);
 
         // Mark as in_consultation and set status
-        $pdo->prepare("UPDATE visits SET consultation_status = 'in_consultation', status = 'in_progress' WHERE id = ?")
+        $pdo->prepare("UPDATE visits SET consultation_status = 'in_consultation', status = 'in_progress' WHERE id = ? AND closed_at IS NULL")
             ->execute([$next['id']]);
 
         // Update department history if exists
@@ -1012,15 +1102,19 @@ if ($method === 'POST') {
     $pid = (int)$input['patient_id'];
 
     // Verify patient exists
-    $pStmt = $pdo->prepare("SELECT id, first_name, last_name, patient_no, tariff_category FROM patients WHERE id = ?");
+    $pStmt = $pdo->prepare("SELECT id, first_name, last_name, patient_no, tariff_category, beri_employee FROM patients WHERE id = ?");
     $pStmt->execute([$pid]);
     $patient = $pStmt->fetch();
     if (!$patient) error('Patient not found', 404);
 
     // One active visit per patient, enforced here as well as in the browser (DAT-05)
-    $act = $pdo->prepare("SELECT visit_no FROM visits WHERE patient_id = ? AND status IN ('open','in_progress') LIMIT 1");
+    $act = $pdo->prepare("SELECT id, visit_no FROM visits WHERE patient_id = ? AND status IN ('open','in_progress') LIMIT 1");
     $act->execute([$pid]);
-    if ($activeNo = $act->fetchColumn()) error("This patient already has an active visit ($activeNo). Complete or cancel it first.", 409);
+    $active = $act->fetch();
+    $activeNo = $active['visit_no'] ?? null;
+    if ($active && ($owed = visitDebt($pdo, (int)$active['id'])) > 0)
+        error('This patient has a debt of ' . number_format($owed) . " RWF on visit $activeNo, which stays open until it is paid. Collect it in Invoicing > Debt, or continue on that visit.", 409);
+    if ($activeNo) error("This patient already has an active visit ($activeNo). Complete or cancel it first.", 409);
 
     // Get current user ID from session
     $userId = $_SESSION['user_id'] ?? null;
@@ -1086,6 +1180,13 @@ if ($method === 'POST') {
         $refName,
     ]);
     $visitId = (int)$pdo->lastInsertId();
+    // BERI employee: the receptionist's choice at the desk, else the mark the patient already has (before any invoice is made)
+    $beriEmp = isset($input['beri_employee']) && beri_can_mark($pdo) ? (int)(bool)$input['beri_employee'] : (int)$patient['beri_employee'];
+    $pdo->prepare("UPDATE visits SET beri_employee = ? WHERE id = ?")->execute([$beriEmp, $visitId]);
+    if ($beriEmp !== (int)$patient['beri_employee']) {
+        $pdo->prepare("UPDATE patients SET beri_employee = ? WHERE id = ?")->execute([$beriEmp, $pid]);
+        log_activity($pdo, 'UPDATE', 'patients', 'Patient ' . $patient['patient_no'] . ($beriEmp ? ' marked as BERI employee' : ' no longer marked as BERI employee'), $pid, $patient['patient_no']);
+    }
     if ($patientStatus) $pdo->prepare("UPDATE patients SET status = ? WHERE id = ?")->execute([$patientStatus, $pid]);
     log_activity($pdo, 'CREATE', 'visits',
         'Visit opened: ' . $visitNo . ' for ' . $patient['first_name'] . ' ' . $patient['last_name'] .
@@ -1146,19 +1247,35 @@ if ($method === 'PUT') {
     $chk->execute([$id]);
     $visit = $chk->fetch();
     if (!$visit) error('Visit not found', 404);
+    // BERI employee mark, on any visit (previous, finished or closed ones too): it changes who pays, never the medical record. Receptionist only.
+    $beriIn = json_decode(file_get_contents('php://input'), true) ?? [];
+    if (($beriIn['action'] ?? '') === 'set_beri_employee') {
+        if (!beri_can_mark($pdo)) error('Only the receptionist can mark a BERI employee.', 403);
+        $on = !empty($beriIn['beri_employee']);
+        try { $res = beri_mark_visit($pdo, (int)$id, $on, (int)($_SESSION['user_id'] ?? 0)); }
+        catch (RuntimeException $e) { if ($e instanceof PDOException) throw $e; error($e->getMessage(), 409); }
+        log_activity($pdo, 'UPDATE', 'visits', 'Visit #' . $id . ($on ? ' marked as BERI employee: ' . number_format($res['covered']) . ' RWF covered by BERI' : ': BERI employee mark removed'), $id);
+        success($res, $on ? 'Marked as BERI employee' : 'BERI employee mark removed');
+    }
+
+    // A closed visit is not changed here: its records can only be viewed. Only an admin reopens it (Visit closure tab,
+    // directly or by approving a staff request). Another service or a new problem needs a new visit.
+    cg_require_open($pdo, (int)$id, 'reopen or change it; its records can only be viewed. Open a new visit for the patient');
 
     $input = json_decode(file_get_contents('php://input'), true) ?? [];
     $action = $input['action'] ?? 'update';
 
     if ($action === 'close') {
+        if (($owed = visitDebt($pdo, (int)$id)) > 0) error('This visit has a debt of ' . number_format($owed) . ' RWF. It can be closed once the debt is paid.', 409);
+        cg_require_vitals($pdo, (int)$id, true); // nursing patients: vital signs first
         // Get visit details before updating
         $vChk = $pdo->prepare("SELECT v.*, CONCAT(p.first_name, ' ', p.last_name) as patient_name, p.patient_no FROM visits v JOIN patients p ON p.id = v.patient_id WHERE v.id = ?");
         $vChk->execute([$id]);
         $visitDetails = $vChk->fetch();
         
         $userId = $_SESSION['user_id'] ?? null;
-        $pdo->prepare("UPDATE visits SET status='completed', closed_at=NOW(), completed_by=?, completed_at=NOW() WHERE id = ?")->execute([$userId, $id]);
-        record_lock($pdo, 'visit', $id, 'Visit closed; changes require an approved edit request', (int)$userId);
+        // Finished here, but not closed: only the Visit closure tab or a completed consultation closes (and locks) a visit
+        $pdo->prepare("UPDATE visits SET status='completed', completed_by=?, completed_at=NOW() WHERE id = ? AND closed_at IS NULL")->execute([$userId, $id]);
         
         // Get user name for detailed logging
         $userStmt = $pdo->prepare("SELECT CONCAT(first_name, ' ', last_name) as user_name FROM users WHERE id = ?");
@@ -1186,7 +1303,7 @@ if ($method === 'PUT') {
         if ($paymentType !== 'self_pay') {
             $insId = (int)($input['insurance_id'] ?? 0);
             if (!$insId) error('Insurance company is required', 422);
-            if (empty($input['insurance_plan_id'])) error('Plan / Package is required', 422);
+            if (empty($input['insurance_plan_id']) && !is_numeric($input['coverage_percent'] ?? null)) error('Coverage % is required', 422);
             $insStatus = 'valid';
             $insNote = 'Insurance corrected on open visit';
         }
@@ -1196,7 +1313,9 @@ if ($method === 'PUT') {
         $pdo->prepare("UPDATE visits SET payment_type = ?, insurance_id = ?, insurance_status = ?, insurance_note = ? WHERE id = ?")
             ->execute([$paymentType, $insId, $insStatus, $insNote, $id]);
         if ($insId) saveVisitExtras($pdo, $id, $pid, $insId, saveVisitInsurance($pdo, $pid, $insId, $input), $input); else $pdo->prepare("DELETE FROM visit_insurances WHERE visit_id = ?")->execute([$id]);
+        $pdo->prepare("DELETE FROM visit_ins_rates WHERE visit_id = ?")->execute([$id]);   // the % typed here is the visit's rate now
         $pdo->commit();
+        beri_refresh_self_bills($pdo, (int)$id);
 
         log_activity($pdo, 'UPDATE', 'visits', 'Visit #' . $id . ' insurance changed to ' . $paymentType . ($insId ? ' (company ' . $insId . ')' : ''), $id);
         success(null, 'Visit insurance updated');
@@ -1204,7 +1323,61 @@ if ($method === 'PUT') {
 
     // "Dep" button (Open Visit): set the services (departments) of an open visit (no fees: each doctor sets their own).
     // Moves the waiting patient / consultation record, replaces unpaid fees, never touches a paid fee. {departments:[{department_id, service_id|null}]}, first = main
+    // "Resend" (Open Visit): a patient whose visit is not completed goes to another service as a NEW, separate visit
+    // (own visit no., own invoices, counted on its own in the reports). Same patient, same payment/insurance. {department_id, service_id|null}
+    if ($action === 'resend') {
+        if (!in_array($visit['status'], ['open', 'in_progress'], true)) error('Only a visit that is not completed can be resent', 409);
+        $deptId = (int)($input['department_id'] ?? 0);
+        if (!$deptId) error('Select the new service', 422);
+        $dq = $pdo->prepare("SELECT name FROM departments WHERE id = ? AND is_active = 1");
+        $dq->execute([$deptId]);
+        $deptName = $dq->fetchColumn();
+        if ($deptName === false) error('Service not found', 404);
+        if (in_array($deptId, visitDeptIds($pdo, (int)$id), true)) error('The patient is already in ' . $deptName . ' on this visit. Choose another service.', 422);
+        $sq = $pdo->prepare("SELECT * FROM visits WHERE id = ?");
+        $sq->execute([$id]);
+        $src = $sq->fetch(PDO::FETCH_ASSOC);
+        ensureVisitInsurers($pdo);
+        if (!$pdo->query("SHOW COLUMNS FROM visits LIKE 'resent_from_visit_id'")->fetch()) $pdo->exec("ALTER TABLE visits ADD COLUMN resent_from_visit_id INT NULL"); // DDL outside the transaction
+        $uid = (int)($_SESSION['user_id'] ?? 0) ?: null;
+        $sid = !empty($input['service_id']) ? (int)$input['service_id'] : 0;
+        // Payment: the current visit's, unless the receptionist changed it in the Resend window
+        $pay = $input['payment_type'] ?? null;
+        if ($pay === null) { $payType = $src['payment_type']; $insId = $src['insurance_id']; $insStatus = $src['insurance_status']; $insNote = $src['insurance_note']; }
+        else {
+            if (!in_array($pay, ['self_pay', 'insurance'], true)) error('Invalid payment type', 422);
+            $payType = $pay; $insId = null; $insStatus = null; $insNote = null;
+            if ($pay === 'insurance') {
+                $insId = (int)($input['insurance_id'] ?? 0);
+                if (!$insId) error('Insurance company is required', 422);
+                if (empty($input['insurance_plan_id']) && !is_numeric($input['coverage_percent'] ?? null)) error('Coverage % is required', 422);
+                $insStatus = 'valid'; $insNote = 'Insurance selected at resend';
+            } else $insNote = 'Self-pay (resend)';
+        }
+        $visitNo = generateVisitNo($pdo);
+        $pdo->beginTransaction();
+        try {
+            $pdo->prepare("INSERT INTO visits (visit_no, patient_id, visit_date, visit_time, payment_type, insurance_id, insurance_status, insurance_note,
+                    department_id, visit_type, status, notes, opened_by, created_at, tariff_category, resent_from_visit_id, beri_employee)
+                VALUES (?, ?, CURDATE(), CURTIME(), ?, ?, ?, ?, ?, 'outpatient', 'open', ?, ?, NOW(), ?, ?, ?)")
+                ->execute([$visitNo, $src['patient_id'], $payType, $insId, $insStatus, $insNote,
+                    $deptId, 'Resent from ' . $src['visit_no'], $uid, $src['tariff_category'], (int)$id, (int)$src['beri_employee']]);
+            $newId = (int)$pdo->lastInsertId();
+            if ($pay === null) $pdo->prepare("INSERT IGNORE INTO visit_insurances (visit_id, patient_insurance_id) SELECT ?, patient_insurance_id FROM visit_insurances WHERE visit_id = ?")->execute([$newId, $id]);
+            elseif ($insId) saveVisitExtras($pdo, $newId, (int)$src['patient_id'], $insId, saveVisitInsurance($pdo, (int)$src['patient_id'], $insId, $input), $input);
+            if ($sid) {
+                $cs = $pdo->prepare("SELECT 1 FROM service_catalog sc WHERE sc.id = ? AND (sc.speciality = 'Consultation' OR sc.procedure_name LIKE 'MEDICAL CERTIFICAT%') AND sc.is_active = 1");
+                $cs->execute([$sid]);
+                if (!$cs->fetchColumn() || !createConsultationInvoice($pdo, $newId, $sid, $uid, null)) throw new RuntimeException('Invalid consultation fee');
+            }
+            $pdo->commit();
+        } catch (Throwable $e) { if ($pdo->inTransaction()) $pdo->rollBack(); error($e instanceof RuntimeException ? $e->getMessage() : 'Could not resend: ' . $e->getMessage(), 422); }
+        log_activity($pdo, 'CREATE', 'visits', 'Visit opened: ' . $visitNo . ' (resent from ' . $src['visit_no'] . ' to ' . $deptName . ')', $newId, $visitNo);
+        success(['id' => $newId, 'visit_no' => $visitNo, 'department' => $deptName], 'New visit ' . $visitNo . ' opened for ' . $deptName, 201);
+    }
+
     if ($action === 'change_departments') {
+        cg_require_open($pdo, (int)$id, 'change its departments; open a new visit for the patient');
         if (!in_array($visit['status'], ['open', 'in_progress'], true)) error('Only open or in-progress visits can be changed', 409);
         $want = []; $feeSet = [];
         foreach ((array)($input['departments'] ?? []) as $x) {
@@ -1215,6 +1388,8 @@ if ($method === 'PUT') {
             if (array_key_exists('service_id', $x)) $feeSet[$d] = true; // fee only touched when the caller sends service_id (Open Visit extras)
         }
         if (!$want) error('At least one service is required', 422);
+        // One visit = one service, for everyone (another service needs its own visit)
+        if (count($want) > 1) error('A visit can only have one service. Open a new visit for the other service.', 422);
         ensure_referral_schema($pdo);
         $vq = $pdo->prepare("SELECT patient_id, department_id, consultation_status FROM visits WHERE id = ?");
         $vq->execute([$id]);
@@ -1259,7 +1434,7 @@ if ($method === 'PUT') {
                 if ($sent) {
                     $qn = $pdo->prepare("SELECT COALESCE(MAX(CAST(SUBSTRING(queue_no, 3) AS UNSIGNED)), 0) + 1 FROM visits WHERE department_id = ? AND visit_date >= CURDATE() AND visit_date < CURDATE() + INTERVAL 1 DAY AND queue_no IS NOT NULL");
                     $qn->execute([$newMain]);
-                    $pdo->prepare("UPDATE visits SET queue_no = ?, queued_at = NOW(), consultation_status = 'waiting', status = 'in_progress' WHERE id = ?")->execute(['Q' . str_pad($qn->fetchColumn(), 2, '0', STR_PAD_LEFT), $id]);
+                    $pdo->prepare("UPDATE visits SET queue_no = ?, queued_at = NOW(), consultation_status = 'waiting', status = 'in_progress' WHERE id = ? AND closed_at IS NULL")->execute(['Q' . str_pad($qn->fetchColumn(), 2, '0', STR_PAD_LEFT), $id]);
                 }
             }
             $pdo->commit();
@@ -1269,6 +1444,7 @@ if ($method === 'PUT') {
     }
 
     if ($action === 'assign_consultation') {
+        cg_require_open($pdo, (int)$id, 'send it to consultation; open a new visit for the patient');
         $deptId     = isset($input['department_id']) ? (int)$input['department_id'] : null;
         $doctorName = isset($input['doctor_name']) ? trim($input['doctor_name']) : null;
         if (!$deptId) error('department_id is required', 422);
@@ -1301,7 +1477,7 @@ if ($method === 'PUT') {
             }
         }
 
-        $pdo->prepare("UPDATE visits SET department_id=?, doctor_id=COALESCE(?, doctor_id), doctor_name=?, consultation_status='waiting', status='in_progress' WHERE id=?")
+        $pdo->prepare("UPDATE visits SET department_id=?, doctor_id=COALESCE(?, doctor_id), doctor_name=?, consultation_status='waiting', status='in_progress' WHERE id=? AND closed_at IS NULL")
             ->execute([$deptId, $doctorId ?: null, $doctorName ?: null, $id]);
 
         // Create a consultation record so the doctor sees the patient
@@ -1319,6 +1495,7 @@ if ($method === 'PUT') {
     }
 
     if ($action === 'send_to_department') {
+        cg_require_open($pdo, (int)$id, 'send it to a department; open a new visit for the patient');
         $deptId  = isset($input['department_id']) ? (int)$input['department_id'] : null;
         $userId  = (int)($_SESSION['user_id'] ?? 0) ?: null; // the sender is the signed-in user, never the request body
         $notes   = $input['notes'] ?? null;
@@ -1356,7 +1533,7 @@ if ($method === 'PUT') {
         $queueNo = 'Q' . $nextQ;
 
         // Update visit with department, queue info, and consultation_status
-        $pdo->prepare("UPDATE visits SET department_id = ?, status = 'in_progress', queue_no = ?, queued_at = NOW(), consultation_status = 'waiting' WHERE id = ?")
+        $pdo->prepare("UPDATE visits SET department_id = ?, status = 'in_progress', queue_no = ?, queued_at = NOW(), consultation_status = 'waiting' WHERE id = ? AND closed_at IS NULL")
             ->execute([$deptId, $queueNo, $id]);
 
         log_activity($pdo, 'UPDATE', 'visits', 'Visit #' . $id . ' sent to department ID=' . $deptId . ', queue: ' . $queueNo, $id, $queueNo);
@@ -1451,6 +1628,10 @@ if ($method === 'DELETE') {
     $chk->execute([$id]);
     $delVisit = $chk->fetch();
     if (!$delVisit) error('Visit not found', 404);
+    cg_require_open($pdo, (int)$id, 'delete it; its records can only be viewed');
+    // Nothing cascades in the database: cancel what is still waiting on this visit so no queue (nurse, lab, departments) keeps it
+    $pdo->prepare("UPDATE medical_orders SET status = 'cancelled' WHERE visit_id = ? AND status NOT IN ('completed','cancelled')")->execute([$id]);
+    try { $pdo->prepare("UPDATE visit_department_history SET status = 'cancelled' WHERE visit_id = ? AND status IN ('pending','in_progress')")->execute([$id]); } catch (PDOException $e) {}
     $pdo->prepare("DELETE FROM visits WHERE id = ?")->execute([$id]);
     log_activity($pdo, 'DELETE', 'visits', 'Visit deleted: ' . $delVisit['visit_no'], $id, $delVisit['visit_no']);
     success(null, 'Visit deleted');

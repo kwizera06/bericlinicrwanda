@@ -2,7 +2,7 @@
 // includes/header.php
 @ini_set('pcre.jit', 0);
 
-// Enforce session-based authentication with 3-hour inactivity timeout
+// Enforce session-based authentication with 30-minute inactivity timeout
 // This will immediately redirect to login.php if session is invalid or expired
 require_once __DIR__ . '/session_check.php';
 require_once __DIR__ . '/database.php';
@@ -221,6 +221,9 @@ function isExpanded($module) {
     <link href="vendor/fonts/fonts.css" rel="stylesheet">
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css">
     <script src="vendor/js/html2pdf.bundle.min.js"></script>
+    <script>window.PAGE_USER = <?= json_encode(['uid' => (int)($_SESSION['user_id'] ?? 0), 'name' => trim(($_SESSION['user_data']['first_name'] ?? '') . ' ' . ($_SESSION['user_data']['last_name'] ?? '')), 'api' => rtrim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'])), '/') . '/api.php'], JSON_HEX_TAG | JSON_HEX_AMP | JSON_INVALID_UTF8_SUBSTITUTE) ?>;</script>
+    <script src="assets/js/user-guard.js?v=<?= @filemtime(__DIR__ . '/../assets/js/user-guard.js') ?>"></script>
+    <script src="js/clinical-guard.js?v=<?= @filemtime(__DIR__ . '/../js/clinical-guard.js') ?>"></script>
     <script>
     // Default for From/To date filters: one month back through today (local date)
     window.dfRange = function(fromId, toId, months = 1){
@@ -505,6 +508,7 @@ function isExpanded($module) {
             position: relative;
         }
         .sidebar-menu .nested-menu.open { display: block; }
+        .sidebar-menu .nested-menu .sub-group-toggle { padding-left: 14px; }
         .sidebar-menu .nested-menu .sub-item {
             position: relative;
             padding-left: 50px !important;
@@ -1565,6 +1569,18 @@ function isExpanded($module) {
 <?php require_once __DIR__ . '/price_visibility.php'; $canSeePrices = can_see_prices($pdo); $canSeeInvoices = can_see_invoices($pdo); ?>
 <?php if (!$canSeePrices): ?><style>.px{display:none!important}</style><?php endif; ?>
 <script>window.canSeePrices = <?php echo $canSeePrices ? 'true' : 'false'; ?>; window.canSeeInvoices = <?php echo $canSeeInvoices ? 'true' : 'false'; ?>;</script>
+<?php
+// Sign-out after 30 minutes without use, and the Edit & Delete Records buttons for those who have the right
+require_once __DIR__ . '/record_rights.php';
+$appDir = rtrim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'])), '/');
+$rmRights = rm_rights($pdo);
+$rmAny = (bool)array_filter($rmRights, fn($r) => $r['edit'] || $r['delete']);
+$jsVer = fn($f) => $appDir . '/assets/js/' . $f . '?v=' . filemtime(__DIR__ . '/../assets/js/' . $f);
+?>
+<script>window.IDLE_CFG = <?php echo json_encode(['limit' => SESSION_TIMEOUT, 'login' => $appDir . '/login.php', 'api' => $appDir . '/api.php']); ?>;<?php if ($rmAny): ?> window.RM_API = window.IDLE_CFG.api; window.RM_RIGHTS = <?php echo json_encode($rmRights); ?>;<?php endif; ?></script>
+<script src="<?php echo $jsVer('idle-logout.js'); ?>"></script>
+<?php if ($rmAny): ?><script src="<?php echo $jsVer('record-manage.js'); ?>"></script><?php endif; ?>
+<?php if (isUserAdmin($pdo)): ?><script src="<?php echo $jsVer('doctor-switch.js'); ?>"></script><?php endif; ?>
 </head>
 <body>
 
@@ -1616,6 +1632,76 @@ if (!$isAdmin && empty($userRoleIds) && !$currentUserId) {
     $isAdmin = true;
 }
 
+// Insurance Files / Insurance Prices tabs had no menu entry, so Roles & Access could not grant them (admins only). Add them once, next to Insurance Rates.
+schema_once('insurance_tab_menus', function () use ($pdo) {
+    try {
+        $rates = $pdo->query("SELECT menu_id, item_order, group_label FROM nav_menu_items WHERE url = 'insurance.php?module=insurance&sub=rates' ORDER BY is_active DESC, id LIMIT 1")->fetch();
+        if (!$rates) return;
+        $ord = (int)$rates['item_order'];
+        $has = $pdo->prepare("SELECT 1 FROM nav_menu_items WHERE url = ? LIMIT 1");
+        $add = $pdo->prepare("INSERT INTO nav_menu_items (menu_id, title, url, icon, item_order, is_active, group_label) VALUES (?,?,?,?,?,1,?)");
+        foreach ([['Insurance Files', 'files', 'fas fa-folder-open', $ord + 1], ['Insurance Prices', 'insurance-prices', 'fas fa-shield-alt', $ord + 2]] as [$title, $sub, $icon, $o]) {
+            $url = 'insurance.php?module=insurance&sub=' . $sub;
+            $has->execute([$url]);
+            if (!$has->fetchColumn()) $add->execute([(int)$rates['menu_id'], $title, $url, $icon, $o, $rates['group_label']]);
+        }
+        // Receivables stays last in the Insurance group
+        $pdo->prepare("UPDATE nav_menu_items SET item_order = ? WHERE url = 'insurance.php?module=insurance&sub=receivables' AND item_order <= ?")->execute([$ord + 3, $ord + 2]);
+    } catch (Throwable $e) { error_log('insurance_tab_menus: ' . $e->getMessage()); }
+});
+
+// Approvals > Visit Requests: requests to reopen a closed visit. Admins only at first; grant it to a role or a person in Roles & Access.
+schema_once('visit_requests_menu', function () use ($pdo) {
+    try {
+        if ($pdo->query("SELECT 1 FROM nav_menu_items WHERE url = 'visit-requests.php' LIMIT 1")->fetchColumn()) return;
+        $menuId = (int)$pdo->query("SELECT menu_id FROM nav_menu_items WHERE url = 'approvals.php' ORDER BY id LIMIT 1")->fetchColumn()
+               ?: (int)$pdo->query("SELECT id FROM nav_menus WHERE title = 'Approvals' ORDER BY id LIMIT 1")->fetchColumn();
+        if (!$menuId) return;
+        $ord = (int)$pdo->query("SELECT COALESCE(MAX(item_order), 0) + 1 FROM nav_menu_items WHERE menu_id = $menuId")->fetchColumn();
+        $pdo->prepare("INSERT INTO nav_menu_items (menu_id, title, url, icon, item_order, is_active) VALUES (?, 'Visit Requests', 'visit-requests.php', 'fas fa-lock-open', ?, 1)")->execute([$menuId, $ord]);
+        $pdo->prepare("INSERT IGNORE INTO role_menu_access (role_id, menu_item_id) SELECT id, ? FROM roles WHERE slug IN ('admin','administrator')")->execute([(int)$pdo->lastInsertId()]);
+    } catch (Throwable $e) { error_log('visit_requests_menu: ' . $e->getMessage()); }
+});
+
+// Approvals > Lab Edit Requests: the lab asks to change a result already sent to the doctor. Admins only at first; grant it to a role
+// or a person in Roles & Access (lab-edit-requests.php, includes/approvers.php).
+schema_once('lab_edit_requests_menu', function () use ($pdo) {
+    try {
+        if ($pdo->query("SELECT 1 FROM nav_menu_items WHERE url = 'lab-edit-requests.php' LIMIT 1")->fetchColumn()) return;
+        $menuId = (int)$pdo->query("SELECT menu_id FROM nav_menu_items WHERE url = 'visit-requests.php' ORDER BY id LIMIT 1")->fetchColumn()
+               ?: (int)$pdo->query("SELECT menu_id FROM nav_menu_items WHERE url = 'approvals.php' ORDER BY id LIMIT 1")->fetchColumn()
+               ?: (int)$pdo->query("SELECT id FROM nav_menus WHERE title = 'Approvals' ORDER BY id LIMIT 1")->fetchColumn();
+        if (!$menuId) return;
+        $ord = (int)$pdo->query("SELECT COALESCE(MAX(item_order), 0) + 1 FROM nav_menu_items WHERE menu_id = $menuId")->fetchColumn();
+        $pdo->prepare("INSERT INTO nav_menu_items (menu_id, title, url, icon, item_order, is_active) VALUES (?, 'Lab Edit Requests', 'lab-edit-requests.php', 'fas fa-flask', ?, 1)")->execute([$menuId, $ord]);
+        $pdo->prepare("INSERT IGNORE INTO role_menu_access (role_id, menu_item_id) SELECT id, ? FROM roles WHERE slug IN ('admin','administrator')")->execute([(int)$pdo->lastInsertId()]);
+    } catch (Throwable $e) { error_log('lab_edit_requests_menu: ' . $e->getMessage()); }
+});
+
+// Finance Management > Daily Cash Check: the cash sheet on the dashboard, given to a role or a person in Roles & Access.
+// Created once; the roles that already had the card (receptionist / cashier) keep it, admins always see it.
+schema_once('daily_cash_check_menu', function () use ($pdo) {
+    try {
+        if ($pdo->query("SELECT 1 FROM nav_menu_items WHERE url LIKE 'dashboard.php?cash_check%' LIMIT 1")->fetchColumn()) return;
+        $menuId = (int)$pdo->query("SELECT id FROM nav_menus WHERE title = 'Finance Management' ORDER BY id LIMIT 1")->fetchColumn()
+               ?: (int)$pdo->query("SELECT menu_id FROM nav_menu_items WHERE url LIKE 'finance.php%' ORDER BY id LIMIT 1")->fetchColumn();
+        if (!$menuId) return;
+        $ord = (int)$pdo->query("SELECT COALESCE(MAX(item_order), 0) + 1 FROM nav_menu_items WHERE menu_id = $menuId")->fetchColumn();
+        $pdo->prepare("INSERT INTO nav_menu_items (menu_id, title, url, icon, item_order, is_active) VALUES (?, 'Daily Cash Check', 'dashboard.php?cash_check=1#cash-check', 'fas fa-cash-register', ?, 1)")->execute([$menuId, $ord]);
+        $pdo->prepare("INSERT IGNORE INTO role_menu_access (role_id, menu_item_id) SELECT id, ? FROM roles WHERE slug IN ('admin','administrator','receptionist','cashier')")->execute([(int)$pdo->lastInsertId()]);
+    } catch (Throwable $e) { error_log('daily_cash_check_menu: ' . $e->getMessage()); }
+});
+// Edit & Delete Records: one Roles & Access item per record type, admins only at first (includes/record_rights.php)
+rm_menu_boot($pdo);
+
+// Laboratory > Sample Collection and Test results: done from Test Orders now (patient dropdown). Hidden once; an admin may switch them back on.
+try {
+    if (!$pdo->query("SELECT 1 FROM hospital_settings WHERE setting_key = 'lab_tabs_merged_v1' LIMIT 1")->fetchColumn()) {
+        $pdo->exec("UPDATE nav_menu_items SET is_active = 0 WHERE url IN ('lab.php?module=lab&sub=sample-collection', 'lab.php?module=lab&sub=results')");
+        $pdo->exec("INSERT IGNORE INTO hospital_settings (setting_key, setting_value) VALUES ('lab_tabs_merged_v1', '1')");
+    }
+} catch (Throwable $e) { error_log('lab_tabs_merged: ' . $e->getMessage()); }
+
 // Optional workflow-step label (nav_menu_items.group_label) -> level-2 groups; sidebar still works before migrate.php adds it
 $groupCol = $pdo->query("SHOW COLUMNS FROM nav_menu_items LIKE 'group_label'")->fetch() ? 'i.group_label' : 'NULL';
 
@@ -1652,6 +1738,18 @@ if ($isAdmin) {
 
 $menuRows = $menuQuery->fetchAll();
 
+// Imaging requests are not for lab technicians: take the Imaging grant off the lab roles once, and never show it to a lab-only user
+schema_once('imaging_not_for_lab_v1', function () use ($pdo) {
+    try {
+        $pdo->exec("DELETE rma FROM role_menu_access rma JOIN roles r ON r.id = rma.role_id JOIN nav_menu_items i ON i.id = rma.menu_item_id
+                    WHERE r.slug IN ('lab_tech','lab_technician') AND i.url LIKE 'imaging.php%'");
+    } catch (Throwable $e) { error_log('imaging_not_for_lab: ' . $e->getMessage()); }
+});
+require_once __DIR__ . '/page_guard.php';
+if (!$isAdmin && pg_is_lab_only($pdo, (int)$currentUserId)) {
+    $menuRows = array_values(array_filter($menuRows, fn($r) => stripos((string)$r['url'], 'imaging.php') !== 0));
+}
+
 // Group by menu
 $menuTree = [];
 foreach ($menuRows as $row) {
@@ -1671,6 +1769,15 @@ foreach ($menuRows as $row) {
         'group' => $row['group_label']
     ];
 }
+// Open Visit is one direct link: its page also shows Visit Closure, so that item is not listed again beside it
+foreach ($menuTree as &$ovMenu) {
+    $ovUrls = array_column($ovMenu['items'], 'url');
+    if (!array_filter($ovUrls, fn($u) => strpos((string)$u, 'sub=open-visit') !== false)) continue;
+    $ovMenu['items'] = array_values(array_filter($ovMenu['items'], fn($it) => strpos((string)$it['url'], 'workflow.php?module=workflow&sub=closure') === false));
+    foreach ($ovMenu['items'] as &$ovIt) if (strpos((string)$ovIt['url'], 'sub=open-visit') !== false) $ovIt['group'] = null;
+    unset($ovIt);
+}
+unset($ovMenu);
 
 // Render menus
 $lastSection = '';
@@ -1720,8 +1827,42 @@ foreach ($menuTree as $menuId => $menu):
                 $group = $item['group'] ?: $item['title'];
                 $groups[$group][] = $item;
             }
-            foreach ($groups as $groupTitle => $groupItems):
-                $groupSlug = strtolower(preg_replace('/[^a-z0-9]/i', '', $menuDomId . $groupTitle));
+            // A group_label written "Outer > Inner" puts the inner folder inside an outer folder (Surgery & Anesthesia > Surgery);
+            // "Top > Outer > Inner" adds one more level (Departments > Surgery & Anesthesia > Surgery)
+            $pfxActive = [];
+            foreach ($groups as $gt => $gi) if (strpos($gt, ' > ') !== false) {
+                $pp = explode(' > ', $gt); array_pop($pp);
+                foreach ($gi as $gItem) { $u = parse_url($gItem['url']); parse_str($u['query'] ?? '', $oq);
+                    if (isActive(basename($u['path'] ?? '', '.php'), $oq['module'] ?? '', $oq['sub'] ?? '') === 'active')
+                        for ($k = 1; $k <= count($pp); $k++) $pfxActive[implode(' > ', array_slice($pp, 0, $k))] = true; }
+            }
+            $curSuper = $curOuter = null;
+            foreach ($groups as $groupKey => $groupItems):
+                $pp = explode(' > ', $groupKey); $groupTitle = array_pop($pp);
+                $super = count($pp) > 1 ? $pp[0] : null;
+                $outer = $pp ? end($pp) : null;
+                $outerKey = $pp ? implode(' > ', $pp) : null;
+                if ($curOuter !== null && $outerKey !== $curOuter) { echo "                </div>\n"; $curOuter = null; }
+                if ($curSuper !== null && $super !== $curSuper) { echo "                </div>\n"; $curSuper = null; }
+                if ($super !== null && $curSuper === null):
+                    $superSlug = strtolower(preg_replace('/[^a-z0-9]/i', '', $menuDomId . $super)); $curSuper = $super; $sa = !empty($pfxActive[$super]);
+?>
+                <div class="sub-group-toggle" onclick="toggleNestedSubMenu('<?php echo $superSlug; ?>')">
+                    <i class="fas fa-hospital"></i>
+                    <?php echo htmlspecialchars($super); ?><i class="fas fa-chevron-right arrow <?php echo $sa ? 'open' : ''; ?>"></i>
+                </div>
+                <div class="nested-menu <?php echo $sa ? 'open' : ''; ?>" id="<?php echo $superSlug; ?>">
+<?php           endif;
+                if ($outer !== null && $curOuter === null):
+                    $outerSlug = strtolower(preg_replace('/[^a-z0-9]/i', '', $menuDomId . $outerKey)); $curOuter = $outerKey; $oa = !empty($pfxActive[$outerKey]);
+?>
+                <div class="sub-group-toggle" onclick="toggleNestedSubMenu('<?php echo $outerSlug; ?>')">
+                    <i class="fas fa-procedures"></i>
+                    <?php echo htmlspecialchars($outer); ?><i class="fas fa-chevron-right arrow <?php echo $oa ? 'open' : ''; ?>"></i>
+                </div>
+                <div class="nested-menu <?php echo $oa ? 'open' : ''; ?>" id="<?php echo $outerSlug; ?>">
+<?php           endif;
+                $groupSlug = strtolower(preg_replace('/[^a-z0-9]/i', '', $menuDomId . $groupKey));
                 $groupHasActive = false;
                 foreach ($groupItems as $groupItem) {
                     $u = parse_url($groupItem['url']); parse_str($u['query'] ?? '', $gqp);
@@ -1765,7 +1906,9 @@ foreach ($menuTree as $menuId => $menu):
             if (count($groupItems) > 1): ?>
                 </div>
 <?php           endif;
-            endforeach; ?>
+            endforeach;
+            if ($curOuter !== null) echo "                </div>\n";
+            if ($curSuper !== null) echo "                </div>\n"; ?>
             </div>
 <?php endif;
 endforeach; ?>
@@ -1799,7 +1942,8 @@ endforeach; ?>
                         'department' => 'My Department',
                         'departments' => 'Department Management',
                         'hr' => 'Human Resources',
-                        'procurement' => 'Procurement',
+                        'procurement' => 'Procurement and Purchasing',
+                        'digital-archive' => 'Digital Archive',
                         'inventory' => 'Inventory Management',
                         'pharmacy' => 'Pharmacy',
                         'insurance' => 'Insurance Management',
@@ -1829,10 +1973,148 @@ endforeach; ?>
 
             <div class="header-right">
 
-                <button class="notification-btn" title="Notifications">
+                <?php
+                // Bell: doctors see new patients of their department (popup at the bottom of the screen); approvers (Approvals > Visit
+                // Requests / Lab Edit Requests in Roles & Access) see requests to decide; doctors and nurses see decisions on their own requests
+                $__bellRoles = array_map('strtolower', array_merge((array)($_SESSION['user_data']['role_slugs'] ?? []), [(string)($_SESSION['user_data']['role'] ?? ''), (string)($_SESSION['user_role'] ?? '')]));
+                require_once __DIR__ . '/auth.php';
+                $__bellOn = !empty($_SESSION['user_id']) && (array_intersect(['doctor', 'nurse'], $__bellRoles) || !empty($isAdmin)
+                    || canUsePage($pdo, 'visit-requests.php', 'lab-edit-requests.php'));
+                ?>
+                <div style="position:relative;">
+                <button class="notification-btn" id="ml-bell" type="button" title="Notifications" aria-label="Notifications">
                     <i class="fas fa-bell"></i>
-                    <span class="notification-dot"></span>
+                    <span class="notification-dot" id="ml-bell-dot"<?php if ($__bellOn): ?> style="display:none;"<?php endif; ?>></span>
+                    <span id="ml-bell-n" style="display:none;position:absolute;top:0;right:-2px;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--danger-color);color:white;font-size:11px;font-weight:700;line-height:18px;text-align:center;border:2px solid white;box-sizing:content-box;"></span>
                 </button>
+                <?php if ($__bellOn): ?>
+                <div id="ml-bell-panel" style="display:none;position:absolute;right:0;top:44px;width:380px;max-width:calc(100vw - 24px);max-height:70vh;overflow:auto;background:white;border:1px solid var(--gray-200);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,.18);z-index:100001;font-size:13px;"></div>
+                <?php endif; ?>
+                </div>
+                <?php if ($__bellOn): ?>
+                <script>
+                (function(){
+                  const uid=<?php echo (int)$_SESSION['user_id']; ?>;
+                  const base=window.location.origin+<?php echo json_encode(rtrim(dirname($_SERVER['SCRIPT_NAME']), '/')); ?>;
+                  const feedAPI=base+'/api.php?endpoint=notifications&action=doctor_feed', erAPI=base+'/api.php?endpoint=edit-requests';
+                  const seenKey='ml_bell_seen_'+uid;
+                  const esc=x=>String(x??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+                  const tm=s=>{ const d=new Date(String(s||'').replace(' ','T')); return isNaN(d)?'':d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}); };
+                  const pKey=p=>p.visit_id+':'+p.department_id+':'+p.arrived_at;
+                  const consultUrl=p=>base+'/consultation.php?visit_id='+p.visit_id+'&patient_id='+p.patient_id+'&department_id='+p.department_id;
+                  let data={patients:[],lab_edits:[],reopens:[],updates:[],is_doctor:false}, seen=null, ctx=null; const readUp=new Set();
+                  try{ seen=JSON.parse(localStorage.getItem(seenKey)); }catch(e){}
+                  const saveSeen=()=>localStorage.setItem(seenKey, JSON.stringify((seen||[]).slice(-300)));
+                  const bell=document.getElementById('ml-bell'), panel=document.getElementById('ml-bell-panel'), badge=document.getElementById('ml-bell-n');
+                  // sound: browsers allow it only after the user clicked or typed once on the page
+                  ['click','keydown','touchstart'].forEach(e=>document.addEventListener(e,()=>{ try{ ctx=ctx||new (window.AudioContext||window.webkitAudioContext)(); ctx.resume(); }catch(x){} },{once:true}));
+                  function ding(){
+                    if(!ctx||ctx.state!=='running'||localStorage.getItem('medlink_notif_muted')==='1') return;
+                    [660,880].forEach((f,i)=>{ const o=ctx.createOscillator(), g=ctx.createGain(); o.frequency.value=f; g.gain.value=0.3; o.connect(g); g.connect(ctx.destination); const t=ctx.currentTime+i*0.22; o.start(t); g.gain.linearRampToValueAtTime(0,t+0.2); o.stop(t+0.2); });
+                  }
+                  // popup at the bottom of the screen for a patient who just arrived
+                  function popup(p){
+                    let box=document.getElementById('ml-arrivals');
+                    if(!box){ box=document.createElement('div'); box.id='ml-arrivals'; box.style.cssText='position:fixed;right:20px;bottom:'+(document.getElementById('lf-box')?'80px':'20px')+';z-index:100002;display:flex;flex-direction:column;gap:10px;max-width:360px;'; document.body.appendChild(box); }
+                    const t=document.createElement('div');
+                    const vit=+p.vitals_count>0;
+                    t.style.cssText='background:white;border:1px solid var(--gray-200);border-left:4px solid #2563eb;border-radius:10px;box-shadow:0 10px 28px rgba(0,0,0,.2);padding:12px 36px 12px 14px;position:relative;font-size:13px;animation:mlUp .25s ease-out;';
+                    t.innerHTML='<div style="font-weight:700;color:var(--gray-900);"><i class="fas fa-user-plus" style="color:#2563eb;margin-right:6px;"></i>New patient: '+esc(p.patient_name)+'</div>'
+                      +'<div style="color:var(--gray-600);margin-top:3px;">'+esc(p.patient_no)+' · '+esc(p.visit_no)+' · '+esc(p.department_name||'')+'</div>'
+                      +(p.chief_complaint?'<div style="color:var(--gray-600);margin-top:2px;">'+esc(p.chief_complaint)+'</div>':'')
+                      +'<div style="margin-top:8px;display:flex;gap:8px;align-items:center;">'
+                      +(vit?'<span style="font-size:11px;font-weight:600;color:#065f46;background:#d1fae5;padding:2px 8px;border-radius:6px;"><i class="fas fa-heartbeat"></i> Vitals done</span>':'<span style="font-size:11px;font-weight:600;color:#92400e;background:#fef3c7;padding:2px 8px;border-radius:6px;"><i class="fas fa-hourglass-half"></i> Vitals pending</span>')
+                      +'<a href="'+consultUrl(p)+'" style="margin-left:auto;padding:5px 12px;background:#2563eb;color:white;border-radius:6px;font-size:12px;font-weight:600;text-decoration:none;"><i class="fas fa-stethoscope"></i> Open</a></div>'
+                      +'<button aria-label="Close" style="position:absolute;top:6px;right:8px;border:none;background:none;font-size:18px;cursor:pointer;color:var(--gray-400);">&times;</button>';
+                    const close=()=>t.remove();
+                    t.querySelector('button').onclick=close;
+                    setTimeout(close, 60000);
+                    box.appendChild(t);
+                  }
+                  function unseen(){ return data.patients.filter(p=>!seen.includes(pKey(p))); }
+                  function paint(){
+                    const n=unseen().length+data.lab_edits.length+data.reopens.length+data.updates.filter(u=>!readUp.has(+u.id)).length;
+                    badge.textContent=n>99?'99+':n; badge.style.display=n?'inline-block':'none';
+                    if(panel.style.display!=='none') renderPanel();
+                  }
+                  function renderPanel(){
+                    const fresh=new Set(unseen().map(pKey));
+                    const sec=(icon,color,bg,title,link)=>'<div style="padding:10px 14px;font-weight:700;border-top:1px solid var(--gray-200);border-bottom:1px solid var(--gray-200);background:'+bg+';display:flex;align-items:center;"><i class="fas '+icon+'" style="color:'+color+';margin-right:6px;"></i> '+title+(link?'<a href="'+link+'" style="margin-left:auto;font-weight:500;font-size:12px;color:#2563eb;text-decoration:none;">Open tab</a>':'')+'</div>';
+                    let h='';
+                    if(data.updates.length){
+                      h+=sec('fa-bell','#7c3aed','#f5f3ff','Decisions on your requests');
+                      h+=data.updates.map(u=>'<div style="padding:9px 14px;border-bottom:1px solid var(--gray-100);"><div style="font-weight:600;color:'+(/rejected/i.test(u.title)?'#b91c1c':'#047857')+';">'+esc(u.title)+'</div><div style="font-size:12px;color:var(--gray-600);margin-top:2px;">'+esc(u.message)+'</div></div>').join('');
+                    }
+                    if(data.reopens.length){
+                      h+=sec('fa-lock-open','#b45309','#fffbeb','Reopen requests to decide',base+'/visit-requests.php');
+                      h+=data.reopens.map(r=>'<a href="'+base+'/visit-requests.php" style="display:block;padding:9px 14px;border-bottom:1px solid var(--gray-100);text-decoration:none;color:inherit;">'
+                        +'<div style="font-weight:600;color:var(--gray-900);">'+(r.kind==='consultation'?'Completed consultation':'Closed visit')+': '+esc(r.patient_name)+'</div>'
+                        +'<div style="font-size:12px;color:var(--gray-500);margin-top:2px;">'+esc(r.visit_no)+(r.department?' · '+esc(r.department):'')+' · '+esc(r.requested_by_name||'')+'</div>'
+                        +'<div style="font-size:12px;color:var(--gray-600);margin-top:2px;">'+esc(r.reason)+'</div></a>').join('');
+                    }
+                    if(data.is_doctor||!(data.reopens.length||data.lab_edits.length||data.updates.length)){
+                    h+='<div style="padding:10px 14px;font-weight:700;border-bottom:1px solid var(--gray-200);display:flex;align-items:center;"><i class="fas fa-user-clock" style="color:#2563eb;margin-right:6px;"></i> '+(data.is_doctor?'Patients waiting in your department<span style="margin-left:auto;font-weight:400;font-size:11px;color:var(--gray-500);">last 24 h</span>':'Notifications')+'</div>';
+                    h+=data.patients.length?data.patients.map(p=>{ const vit=+p.vitals_count>0;
+                      return '<a href="'+consultUrl(p)+'" style="display:block;padding:9px 14px;border-bottom:1px solid var(--gray-100);text-decoration:none;color:inherit;'+(fresh.has(pKey(p))?'background:#eff6ff;':'')+'">'
+                        +'<div style="display:flex;gap:6px;align-items:center;"><span style="font-weight:600;color:var(--gray-900);">'+esc(p.patient_name)+'</span>'+(fresh.has(pKey(p))?'<span style="font-size:10px;font-weight:700;color:white;background:#2563eb;padding:1px 6px;border-radius:6px;">NEW</span>':'')
+                        +'<span style="margin-left:auto;font-size:11px;color:var(--gray-500);">'+tm(p.arrived_at)+'</span></div>'
+                        +'<div style="font-size:12px;color:var(--gray-500);margin-top:2px;">'+esc(p.patient_no)+' · '+esc(p.visit_no)+' · '+(vit?'<span style="color:#059669;font-weight:600;"><i class="fas fa-heartbeat"></i> Vitals done</span>':'<span style="color:#b45309;font-weight:600;"><i class="fas fa-hourglass-half"></i> Vitals pending</span>')+'</div></a>'; }).join('')
+                      :'<div style="padding:14px;color:var(--gray-500);">'+(data.is_doctor?'No patient waiting.':'Nothing new.')+'</div>';
+                    }
+                    if(data.lab_edits.length){
+                      h+=sec('fa-flask','#d97706','#fffbeb','Lab result edit requests',base+'/lab-edit-requests.php');
+                      h+=data.lab_edits.map(r=>'<div style="padding:9px 14px;border-bottom:1px solid var(--gray-100);">'
+                        +'<div style="font-weight:600;color:var(--gray-900);">'+esc(r.entity_name)+'</div>'
+                        +'<div style="font-size:12px;color:var(--gray-600);margin-top:2px;">'+esc(r.requested_by_name||'Laboratory')+': '+esc(r.reason)+'</div>'
+                        +'<div style="display:flex;gap:6px;margin-top:6px;justify-content:flex-end;">'
+                        +'<button type="button" data-er="'+r.id+'" data-st="rejected" style="padding:4px 10px;border:1px solid #fecaca;background:white;color:#dc2626;border-radius:6px;font-size:12px;cursor:pointer;">Reject</button>'
+                        +'<button type="button" data-er="'+r.id+'" data-st="approved" style="padding:4px 10px;border:none;background:#16a34a;color:white;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;">Approve edit</button></div></div>').join('');
+                    }
+                    panel.innerHTML=h;
+                  }
+                  panel.addEventListener('click', async e=>{
+                    const b=e.target.closest('button[data-er]'); if(!b) return;
+                    e.preventDefault();
+                    const st=b.dataset.st;
+                    const note=st==='rejected'?prompt('Why do you reject this edit request?'):'';
+                    if(note===null) return;
+                    b.disabled=true;
+                    try{
+                      const j=await (await fetch(erAPI+'&action=review',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:+b.dataset.er,status:st,review_notes:note||''})})).json();
+                      if(!j.success) alert(j.message||'Failed');
+                    }catch(x){ alert('Could not save. Please try again.'); }
+                    poll();
+                  });
+                  bell.addEventListener('click', e=>{
+                    e.stopPropagation();
+                    const open=panel.style.display==='none';
+                    panel.style.display=open?'block':'none';
+                    if(open){
+                      renderPanel(); seen=Array.from(new Set((seen||[]).concat(data.patients.map(pKey)))); saveSeen();
+                      // decisions on my requests count as read once shown (they stay in the panel until the next refresh)
+                      data.updates.filter(u=>!readUp.has(+u.id)).forEach(u=>{ readUp.add(+u.id); fetch(base+'/api.php?endpoint=notifications',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'mark_read',id:+u.id})}).catch(()=>{}); });
+                      paint();
+                    }
+                  });
+                  document.addEventListener('click', e=>{ if(!panel.contains(e.target)) panel.style.display='none'; });
+                  async function poll(){
+                    try{
+                      const j=await (await fetch(feedAPI)).json(); if(!j.success) return;
+                      data={patients:j.data.patients||[], lab_edits:j.data.lab_edits||[], reopens:j.data.reopens||[], updates:j.data.updates||[], is_doctor:!!j.data.is_doctor};
+                      if(seen===null){ seen=data.patients.map(pKey); saveSeen(); } // first time on this computer: no popups for patients already waiting
+                      const arrivals=unseen();
+                      const popped=JSON.parse(sessionStorage.getItem(seenKey+'_pop')||'[]');
+                      const toPop=arrivals.filter(p=>!popped.includes(pKey(p)));
+                      toPop.slice(0,5).forEach(popup);
+                      if(toPop.length){ ding(); sessionStorage.setItem(seenKey+'_pop', JSON.stringify(popped.concat(toPop.map(pKey)).slice(-300))); }
+                      paint();
+                    }catch(e){}
+                  }
+                  const st=document.createElement('style'); st.textContent='@keyframes mlUp{from{transform:translateY(20px);opacity:0}to{transform:none;opacity:1}}'; document.head.appendChild(st);
+                  poll(); setInterval(poll, 15000);
+                })();
+                </script>
+                <?php endif; ?>
 
                 <div class="user-profile">
                     <div class="user-avatar" id="hdr-user-avatar">
@@ -1957,7 +2239,7 @@ endforeach; ?>
                     <span><?php echo isset($pageTitles[$currentPage]) ? $pageTitles[$currentPage] : ucfirst($currentPage); ?></span>
                     <?php if (!empty($currentSubModule)): ?>
                         <i class="fas fa-chevron-right" style="font-size: 10px;"></i>
-                        <span><?php echo ucfirst(str_replace('-', ' ', $currentSubModule)); ?></span>
+                        <span><?php echo $currentSubModule === 'deferred' ? 'Debt' : ucfirst(str_replace('-', ' ', $currentSubModule)); ?></span>
                     <?php endif; ?>
                 <?php endif; ?>
             </div>
@@ -2100,6 +2382,21 @@ endforeach; ?>
                         const arrow = a && a.querySelector('.arrow');
                         if (arrow) arrow.classList.toggle('open', on);
                     };
+                    // a folder (toggle + its nested menu); folders can sit inside folders (Surgery & Anesthesia > Surgery)
+                    const m = el => el.textContent.toLowerCase().includes(input.value.trim().toLowerCase());
+                    const filterGroup = (c, gm) => {
+                        const nested = c.nextElementSibling; let gAny = false;
+                        for (const a of nested.children) {
+                            if (a.classList.contains('nested-menu')) continue;
+                            if (a.classList.contains('sub-group-toggle')) { gAny = filterGroup(a, gm || m(a)) || gAny; continue; }
+                            const v = gm || m(a);
+                            a.style.display = v ? '' : 'none';
+                            gAny = gAny || v;
+                        }
+                        c.style.display = nested.style.display = gAny ? '' : 'none';
+                        setOpen(nested, gAny);
+                        return gAny;
+                    };
                     function filter() {
                         const q = input.value.trim().toLowerCase();
                         const all = nav.querySelectorAll('.sub-menu, .nested-menu');
@@ -2110,7 +2407,6 @@ endforeach; ?>
                             return;
                         }
                         if (!saved) saved = new Map([...all].map(e => [e, e.classList.contains('open')]));
-                        const m = el => el.textContent.toLowerCase().includes(q);
                         let section = null, sectionShown = false;
                         const endSection = () => { if (section) section.style.display = sectionShown ? '' : 'none'; };
                         for (const el of nav.children) {
@@ -2125,15 +2421,7 @@ endforeach; ?>
                                 for (const c of sub.children) {
                                     if (c.classList.contains('nested-menu')) continue;
                                     if (c.classList.contains('sub-group-toggle')) {
-                                        const nested = c.nextElementSibling, gm = pm || m(c);
-                                        let gAny = false;
-                                        for (const a of nested.children) {
-                                            const v = gm || m(a);
-                                            a.style.display = v ? '' : 'none';
-                                            gAny = gAny || v;
-                                        }
-                                        c.style.display = nested.style.display = gAny ? '' : 'none';
-                                        setOpen(nested, gAny);
+                                        const gAny = filterGroup(c, pm || m(c));
                                         any = any || gAny;
                                     } else {
                                         const v = pm || m(c);

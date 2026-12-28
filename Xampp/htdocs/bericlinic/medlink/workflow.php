@@ -2,35 +2,11 @@
 // workflow.php — Medical Operations steps that sit between the clinical pages: patient (bed) transfer and visit closure.
 // transfers: the existing ward API moves the patient; closure: checks, then closes the visit (handlers/workflow/workflow.php).
 require_once __DIR__ . '/includes/header.php';
+require_once __DIR__ . '/includes/auth.php'; // canUsePage
 $subModule = isset($_GET['sub']) ? $_GET['sub'] : 'transfers';
 if (!in_array($subModule, ['transfers', 'closure'], true)) $subModule = 'transfers';
 ?>
-<style>
-.wf-card{padding:14px;background:white;border-radius:8px;box-shadow:var(--shadow);text-align:center;}
-.wf-card b{display:block;font-size:22px;font-weight:700;} .wf-card span{font-size:12px;color:var(--gray-500);}
-.wf-box{background:white;border-radius:var(--radius);box-shadow:var(--shadow);overflow-x:auto;margin-bottom:18px;}
-.wf-box h3{font-size:15px;font-weight:600;padding:14px 16px 0;}
-.wf-tbl{width:100%;border-collapse:collapse;font-size:13px;} .wf-tbl th{padding:10px 12px;text-align:left;background:var(--gray-50);border-bottom:2px solid var(--gray-200);} .wf-tbl td{padding:10px 12px;border-bottom:1px solid var(--gray-100);vertical-align:top;}
-.wf-in{padding:8px 10px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;background:white;}
-.wf-btn{padding:7px 14px;border:none;border-radius:6px;font-size:13px;font-weight:500;cursor:pointer;transition:transform 140ms ease-out;white-space:nowrap;} .wf-btn:active{transform:scale(0.97);} .wf-btn:disabled{opacity:.5;cursor:not-allowed;transform:none;}
-.wf-pill{display:inline-block;padding:2px 9px;border-radius:20px;font-size:11px;font-weight:600;margin:1px 2px 1px 0;white-space:nowrap;}
-.wf-seg{display:inline-flex;background:var(--gray-100);border-radius:8px;padding:3px;gap:2px;} .wf-seg button{padding:7px 14px;border:none;background:transparent;border-radius:6px;font-size:13px;font-weight:500;color:var(--gray-600);cursor:pointer;} .wf-seg button.on{background:white;color:var(--gray-900);box-shadow:0 1px 2px rgba(0,0,0,.08);}
-.wf-ov{position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:16px;}
-.wf-dlg{background:white;border-radius:12px;padding:22px;width:480px;max-width:100%;max-height:90vh;overflow-y:auto;}
-.wf-err{display:none;margin:0 0 12px;padding:10px 14px;border-radius:8px;font-size:13px;background:#fef2f2;color:#991b1b;border:1px solid #fecaca;}
-</style>
-<script>
-const wfBase=(typeof window.appBasePath!=='undefined'&&window.appBasePath!==null)?window.appBasePath:(window.location.pathname.substring(0,window.location.pathname.lastIndexOf('/'))||'');
-const WF=wfBase+'/api.php?endpoint=workflow/workflow&action=', WARD=wfBase+'/api.php?endpoint=ward/ward-management&action=';
-const WF_ADMIN=<?= isUserAdmin($pdo) ? "true" : "false" ?>;
-const wfEsc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-const wfGet=async u=>{try{return await (await fetch(u)).json();}catch(e){return {success:false,message:'Network error'};}};
-const wfPost=async(u,b,m)=>{try{return await (await fetch(u,{method:m||'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)})).json();}catch(e){return {success:false,message:'Network error'};}};
-const wfDate=d=>d?new Date(String(d).replace(' ','T')).toLocaleString('en-GB',{day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'}):'';
-function wfClose(){document.querySelectorAll('.wf-ov').forEach(o=>o.remove());}
-document.addEventListener('keydown',e=>{if(e.key==='Escape')wfClose();});
-function wfDialog(html){wfClose();const o=document.createElement('div');o.className='wf-ov';o.onclick=e=>{if(e.target===o)wfClose();};o.innerHTML='<div class="wf-dlg">'+html+'</div>';document.body.appendChild(o);}
-</script>
+<?php require __DIR__ . '/includes/workflow_common.php'; ?>
 
 <?php if ($subModule === 'transfers'): ?>
 <!-- ====== PATIENT TRANSFER ====== -->
@@ -192,78 +168,6 @@ trLoad();
   <h2 style="font-size:24px;font-weight:600;">Visit Closure</h2>
   <p style="color:var(--gray-500);font-size:14px;margin-top:4px;">Close a visit once the patient has left. A visit cannot be closed while the patient is still in a bed or an invoice is unpaid.</p>
 </div>
-<?php require_once __DIR__ . '/includes/visit_tabs.php'; visit_tabs($pdo, 'closure'); ?>
-<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px;margin-bottom:16px;">
-  <div class="wf-card"><b id="cl-s-open" style="color:var(--primary-color);">—</b><span>Visits still open</span></div>
-  <div class="wf-card"><b id="cl-s-ready" style="color:var(--success-color);">—</b><span>Ready to close</span></div>
-  <div class="wf-card"><b id="cl-s-unpaid" style="color:var(--danger-color);">—</b><span>Waiting for payment</span></div>
-  <div class="wf-card"><b id="cl-s-admit" style="color:#b45309;">—</b><span>Still in a bed</span></div>
-</div>
-<div class="wf-box">
-  <div style="padding:14px 16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;">
-    <div class="wf-seg" id="cl-view"><button class="on" data-v="open" onclick="clView('open')">Open visits</button><button data-v="closed" onclick="clView('closed')">Closed (last 30 days)</button></div>
-    <label style="display:flex;gap:6px;align-items:center;font-size:13px;color:var(--gray-600);"><input type="checkbox" id="cl-ready" onchange="clRender()"> Only ready to close</label>
-    <input id="cl-search" class="wf-in" placeholder="Patient, number or visit no." style="width:230px;margin-left:auto;" onkeydown="if(event.key==='Enter')clLoad()">
-    <button class="wf-btn" onclick="clLoad()" style="background:var(--primary-color);color:white;"><i class="fas fa-search"></i> Search</button>
-  </div>
-  <table class="wf-tbl"><thead><tr><th>Visit</th><th>Patient</th><th>Doctor / department</th><th>Checks</th><th></th></tr></thead><tbody id="cl-body"><tr><td colspan="5" style="padding:30px;text-align:center;color:var(--gray-400);">Loading…</td></tr></tbody></table>
-</div>
-<script>
-let clRows=[], clMode='open';
-const clBlocked=r=>+r.admitted>0||+r.unpaid>0;
-const clPill=(t,bg,fg)=>`<span class="wf-pill" style="background:${bg};color:${fg};">${t}</span>`;
-function clView(v){clMode=v;document.querySelectorAll('#cl-view button').forEach(b=>b.classList.toggle('on',b.dataset.v===v));clLoad();}
-function clChecks(r){
-  if(clMode==='closed') return clPill('Closed '+wfDate(r.completed_at),'#f3f4f6','#374151')+(r.closed_by_name?`<div style="font-size:11px;color:var(--gray-500);">by ${wfEsc(r.closed_by_name)}</div>`:'');
-  let h='';
-  if(+r.admitted>0) h+=clPill('Still in a bed','#fef3c7','#92400e');
-  if(+r.unpaid>0) h+=clPill('Unpaid'+(window.canSeePrices?' '+Number(r.unpaid).toLocaleString()+' RWF':''),'#fee2e2','#991b1b');
-  if(+r.pending_orders>0) h+=clPill(r.pending_orders+' unfinished order(s)','#dbeafe','#1e40af');
-  if(!clBlocked(r)) h=clPill('Ready to close','#d1fae5','#065f46')+h;
-  if(!+r.invoices) h+=clPill('No invoice','#f3f4f6','#6b7280');
-  return h;
-}
-function clRender(){
-  const onlyReady=document.getElementById('cl-ready').checked&&clMode==='open';
-  const rows=clRows.filter(r=>!onlyReady||!clBlocked(r));
-  document.getElementById('cl-body').innerHTML=rows.length?rows.map(r=>`<tr>
-    <td style="white-space:nowrap;"><div style="font-weight:600;">${wfEsc(r.visit_no)}</div><div style="font-size:11px;color:var(--gray-500);">${wfEsc(r.visit_date)} · ${wfEsc(r.visit_type||'')}</div></td>
-    <td><div style="font-weight:600;">${wfEsc(r.patient_name)}</div><div style="font-size:11px;color:var(--gray-500);">${wfEsc(r.patient_no)} · ${wfEsc(r.payment_type||'')}</div></td>
-    <td>${wfEsc(r.doctor_name||'—')}<div style="font-size:11px;color:var(--gray-500);">${wfEsc(r.department||'')}</div></td>
-    <td>${clChecks(r)}</td>
-    <td style="text-align:right;">${clMode==='open'?`<button class="wf-btn" ${clBlocked(r)?'disabled title="Resolve the checks first"':''} style="background:var(--success-color);color:white;" onclick="clAsk(${r.id})"><i class="fas fa-clipboard-check"></i> Close visit</button>`:''}</td></tr>`).join('')
-    :'<tr><td colspan="5" style="padding:40px;text-align:center;color:var(--gray-400);">Nothing here.</td></tr>';
-}
-function clAsk(id){
-  const r=clRows.find(x=>+x.id===+id);
-  wfDialog(`<h3 style="font-size:17px;font-weight:600;margin-bottom:4px;">Close visit ${wfEsc(r.visit_no)}</h3>
-    <p style="font-size:13px;color:var(--gray-500);margin-bottom:12px;">${wfEsc(r.patient_name)} · ${wfEsc(r.patient_no)}</p>
-    <div id="cl-err" class="wf-err"></div>
-    ${+r.pending_orders>0?`<div style="padding:10px;background:#dbeafe;color:#1e40af;border-radius:6px;font-size:13px;margin-bottom:12px;">${r.pending_orders} lab / imaging / procedure order(s) are not finished. They stay open after the visit is closed.</div>`:''}
-    <label style="font-size:12px;font-weight:600;display:block;margin-bottom:4px;">Note (optional)</label>
-    <textarea id="cl-note" rows="2" class="wf-in" style="width:100%;resize:vertical;"></textarea>
-    <div style="display:flex;gap:10px;margin-top:16px;">
-      <button class="wf-btn" id="cl-go" onclick="clClose(${r.id},${+r.pending_orders>0})" style="flex:1;background:var(--success-color);color:white;font-weight:600;">Close visit</button>
-      <button class="wf-btn" onclick="wfClose()" style="background:white;border:1px solid var(--gray-200);">Cancel</button></div>`);
-}
-async function clClose(id,confirmPending){
-  const btn=document.getElementById('cl-go'), err=document.getElementById('cl-err'); btn.disabled=true; err.style.display='none';
-  const j=await wfPost(WF+'closure_close',{visit_id:id,confirm_pending:confirmPending,note:document.getElementById('cl-note').value.trim()});
-  if(!j.success){err.textContent=j.message||'Could not close the visit';err.style.display='block';btn.disabled=false;return;}
-  wfClose(); clLoad();
-}
-async function clLoad(){
-  const j=await wfGet(WF+'closure_list&view='+clMode+'&search='+encodeURIComponent(document.getElementById('cl-search').value.trim()));
-  if(!j.success){document.getElementById('cl-body').innerHTML=`<tr><td colspan="5" style="padding:30px;text-align:center;color:#b91c1c;">${wfEsc(j.message)}</td></tr>`;return;}
-  clRows=j.data; clRender();
-  if(clMode==='open'){
-    document.getElementById('cl-s-open').textContent=clRows.length;
-    document.getElementById('cl-s-ready').textContent=clRows.filter(r=>!clBlocked(r)).length;
-    document.getElementById('cl-s-unpaid').textContent=clRows.filter(r=>+r.unpaid>0).length;
-    document.getElementById('cl-s-admit').textContent=clRows.filter(r=>+r.admitted>0).length;
-  }
-}
-clLoad();
-</script>
+<?php require __DIR__ . '/includes/visit_closure_ui.php'; ?>
 <?php endif; ?>
 <?php require_once __DIR__ . '/includes/footer.php'; ?>

@@ -180,7 +180,7 @@ if ($action === 'ws_consume') {
     if (!$store) error('Department not found', 404);
     try {
         $pdo->beginTransaction();
-        $bs = $pdo->prepare("SELECT id, quantity, unit_cost FROM stock_batches WHERE store_id = ? AND item_id = ? AND is_active = 1 AND quantity > 0 AND (expiry_date IS NULL OR expiry_date >= CURDATE()) ORDER BY (expiry_date IS NULL), expiry_date, created_at FOR UPDATE");
+        $bs = $pdo->prepare("SELECT id, quantity, unit_cost FROM stock_batches WHERE store_id = ? AND item_id = ? AND is_active = 1 AND quantity > 0 ORDER BY (expiry_date IS NULL), expiry_date, created_at FOR UPDATE");
         $bs->execute([$store, $itemId]);
         $batches = $bs->fetchAll();
         if (array_sum(array_column($batches, 'quantity')) < $qty) { $pdo->rollBack(); error('Not enough stock in this department store (' . array_sum(array_column($batches, 'quantity')) . ' available)', 422); }
@@ -229,8 +229,9 @@ if ($action === 'ws_edit') {
     if (!$set) error('Nothing to change', 422);
     $pdo->beginTransaction();
     $pdo->prepare('UPDATE stock_batches SET ' . implode(', ', $set) . ' WHERE id = ?')->execute(array_merge($args, [$bid]));
-    if ($qtyChanged) $pdo->prepare("INSERT INTO stock_movements (item_id, batch_id, to_store_id, movement_type, reference_type, quantity, unit_cost, notes, created_by) VALUES (?,?,?,'adjustment','ws_edit',?,?,?,?)")
-        ->execute([$b['item_id'], $bid, $b['store_id'], abs($newQty - (float)$b['quantity']), $b['unit_cost'], 'Quantity ' . $b['quantity'] . ' -> ' . $newQty . ': ' . $reason, $wsUid ?: null]);
+    // A decrease leaves the store (from_store_id), an increase enters it (to_store_id): the stock history reads the direction from these
+    if ($qtyChanged) $pdo->prepare("INSERT INTO stock_movements (item_id, batch_id, from_store_id, to_store_id, movement_type, reference_type, quantity, unit_cost, notes, created_by) VALUES (?,?,?,?,'adjustment','ws_edit',?,?,?,?)")
+        ->execute([$b['item_id'], $bid, $newQty < (float)$b['quantity'] ? $b['store_id'] : null, $newQty < (float)$b['quantity'] ? null : $b['store_id'], abs($newQty - (float)$b['quantity']), $b['unit_cost'], 'Quantity ' . $b['quantity'] . ' -> ' . $newQty . ': ' . $reason, $wsUid ?: null]);
     $pdo->commit();
     success(null, 'Stock record updated');
 }
@@ -264,8 +265,8 @@ if ($action === 'ws_dept_adjust') {
             $bid = (int)$pdo->lastInsertId();
         }
         if (abs($newQty - $old) > 0.001) {
-            $pdo->prepare("INSERT INTO stock_movements (item_id, batch_id, to_store_id, movement_type, reference_type, quantity, unit_cost, notes, created_by) VALUES (?,?,?,'adjustment','dept_adjust',?,?,?,?)")
-                ->execute([$itemId, $bid, $store, abs($newQty - $old), $cost, 'Dept adjustment ' . $old . ' -> ' . $newQty . ': ' . $reason, $wsUid ?: null]);
+            $pdo->prepare("INSERT INTO stock_movements (item_id, batch_id, from_store_id, to_store_id, movement_type, reference_type, quantity, unit_cost, notes, created_by) VALUES (?,?,?,?,'adjustment','dept_adjust',?,?,?,?)")
+                ->execute([$itemId, $bid, $newQty < $old ? $store : null, $newQty < $old ? null : $store, abs($newQty - $old), $cost, 'Dept adjustment ' . $old . ' -> ' . $newQty . ': ' . $reason, $wsUid ?: null]);
         }
         $pdo->commit();
     } catch (Throwable $e) { if ($pdo->inTransaction()) $pdo->rollBack(); error($e->getMessage(), 422); }

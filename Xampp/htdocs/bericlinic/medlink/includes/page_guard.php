@@ -15,6 +15,8 @@ function pg_is_admin(PDO $pdo, int $uid): bool {
     return $cache[$uid] = (bool)$q->fetchColumn();
 }
 
+require_once __DIR__ . '/lab_only.php';   // pg_is_lab_only()
+
 function pg_user_menu_ids(PDO $pdo, int $uid): array {
     static $cache = [];
     if ($uid <= 0) return [];
@@ -31,6 +33,7 @@ function pg_default_sub(string $script): string {
     static $map = [
         'assets.php' => 'register',
         'departments.php' => 'opd',
+        'digital-archive.php' => 'internal',
         'finance.php' => 'chart-of-accounts',
         'hr.php' => 'employees',
         'insurance.php' => 'companies',
@@ -40,7 +43,7 @@ function pg_default_sub(string $script): string {
         'medical-documents.php' => 'medical-leave',
         'patients.php' => 'manage',
         'pharmacy.php' => 'prescription',
-        'procurement.php' => 'approved-requests',
+        'procurement.php' => 'supplier-identification',
         'report.php' => 'dashboard',
         'reports.php' => 'dashboard',
         'requisitions.php' => 'my-requests',
@@ -102,6 +105,7 @@ require_once __DIR__ . '/procurement_schema.php';
 
 function pg_has_page_access(PDO $pdo, int $uid, string $script, string $sub = ''): bool {
     if (pg_is_admin($pdo, $uid)) return true;
+    if ($script === 'imaging.php' && pg_is_lab_only($pdo, $uid)) return false;   // even if granted in Roles & Access
     if (pg_has_any_page_access($pdo, $uid, [$script])) {
         // Page-level grant is enough when the page has no sub-modules.
         $ids = pg_user_menu_ids($pdo, $uid);

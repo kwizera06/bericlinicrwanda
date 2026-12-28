@@ -1,6 +1,8 @@
 <?php
 require_once __DIR__ . '/includes/header.php';
-$subModule = isset($_GET['sub']) ? $_GET['sub'] : 'medical-leave';
+$og = ($docMode ?? '') === 'obgyn';   // obgyn-obstetrics.php / obgyn-gynecology.php: Obstetrics & Gynecology forms on the same engine
+$surgery = $og || ($docMode ?? '') === 'surgery';   // surgery-*.php reuse this page for the NMC surgery & anaesthesia forms
+$subModule = isset($_GET['sub']) ? $_GET['sub'] : ($surgery ? ($sxDefault ?? 'case-cover') : 'medical-leave');
 ?>
 <style>
 .doc-tab{padding:10px 18px;border:none;background:var(--gray-50);border-radius:8px;font-size:13px;font-weight:500;cursor:pointer;color:var(--gray-600);}
@@ -11,8 +13,8 @@ $subModule = isset($_GET['sub']) ? $_GET['sub'] : 'medical-leave';
 
 <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;">
   <div>
-    <h2 style="font-size:24px;font-weight:600;">Medical Documents</h2>
-    <p style="color:var(--gray-500);font-size:14px;margin-top:4px;">Generate and print official medical documents</p>
+    <h2 style="font-size:24px;font-weight:600;"><?= $surgery ? htmlspecialchars($sxTitle ?? 'Surgery & Anaesthesia') : 'Medical Documents' ?></h2>
+    <p style="color:var(--gray-500);font-size:14px;margin-top:4px;"><?= $surgery ? htmlspecialchars($sxDesc ?? '') : 'Generate and print official medical documents' ?></p>
   </div>
 </div>
 
@@ -33,7 +35,9 @@ $docTabs = [
   //         and HR & Admin (attestation-service, attestation-service-rendu, mission-order)
 ];
 ?>
-<div style="display:flex;flex-direction:column;gap:10px;margin-bottom:24px;">
+<?php if ($surgery) $docTabs = []; ?>
+<div id="sx-tabs" style="display:flex;flex-direction:column;gap:10px;margin-bottom:<?= $surgery ? 24 : 0 ?>px;"></div>
+<div style="display:flex;flex-direction:column;gap:10px;margin-bottom:<?= $surgery ? 0 : 24 ?>px;">
   <?php foreach ($docTabs as $group => $tabs): ?>
   <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
     <?php if ($group): ?><span style="font-size:11px;font-weight:700;color:var(--gray-500);text-transform:uppercase;letter-spacing:0.4px;min-width:150px;"><?= $group ?></span><?php endif; ?>
@@ -50,6 +54,7 @@ $docTabs = [
 const _mdPublicUrl = <?php try { echo json_encode((string)($pdo->query("SELECT setting_value FROM hospital_settings WHERE setting_key='website_url'")->fetchColumn() ?: '')); } catch (Throwable $e) { echo '""'; } ?>; // Settings > Hospital > Website / System URL
 const _mdBase = (typeof window.appBasePath !== 'undefined' && window.appBasePath !== null) ? window.appBasePath : (window.location.pathname.substring(0, window.location.pathname.lastIndexOf('/')) || '');
 window._loggedUserName = <?php echo json_encode(trim(($userData['first_name'] ?? '') . ' ' . ($userData['last_name'] ?? ''))); ?>;
+window._loggedUserRole = <?php echo json_encode((string)(($userData['role_names'][0] ?? '') ?: ($_SESSION['role_name'] ?? ($userData['role'] ?? '')))); ?>;
 const docSaveAPI = _mdBase + '/api.php?endpoint=documents/medical-documents';
 
 // Strip leading "Dr." / "dr." from a name to avoid duplication when the text already says "Dr. ${name}"
@@ -142,24 +147,29 @@ function renderDocQRCode(containerId, refNo, size = 68){
 async function saveDocument(type, patientName, physicianName, data, customRef = null){
   try{
     const refToUse = customRef || _docRefs[type] || null;
-    const r=await fetch(docSaveAPI,{
-      method:'POST',
+    const editId = (typeof dtEditId !== 'undefined' && dtEditId) ? dtEditId : 0;   // correcting a saved Surgery & Anaesthesia form
+    const r=await fetch(editId ? docSaveAPI+'&id='+editId : docSaveAPI,{
+      method: editId ? 'PUT' : 'POST',
       headers:{'Content-Type':'application/json'},
       body:JSON.stringify({
         document_type: type,
         patient_name: patientName,
         physician_name: physicianName,
         reference_no: refToUse,
-        document_data: data
+        document_data: data,
+        amend_reason: window._amendReason || ''
       })
     });
     const j=await r.json();
+    window._lastSave = j;   // Obstetrics & Gynecology reads the ids the server assigned (pregnancy, admission, newborn ...)
     if(j.success){
+      if(editId) return refToUse;
       const savedRef = j.data.reference_no;
       // Refresh reference for next document of this type
       getNextDocRef(type);
       return savedRef;
     }
+    if(String(type).startsWith('nmc_') && j.message) alert(j.message);   // Surgery & Anaesthesia: a flow gate refused the save
   }catch(e){
     console.error('Error saving document:', e);
   }
@@ -167,6 +177,12 @@ async function saveDocument(type, patientName, physicianName, data, customRef = 
 }
 </script>
 <script src="js/doc-templates.js?v=<?= filemtime(__DIR__ . '/js/doc-templates.js') ?>"></script>
+<?php if ($surgery): ?><script src="js/surgery-templates.js?v=<?= filemtime(__DIR__ . '/js/surgery-templates.js') ?>"></script>
+<?php if ($og): ?><script src="js/obgyn-templates.js?v=<?= filemtime(__DIR__ . '/js/obgyn-templates.js') ?>"></script>
+<script>sxRenderTabs(<?= json_encode($sxPage) ?>, <?= json_encode($subModule) ?>);</script><?php else: ?>
+<script src="js/surgery-registry.js?v=<?= filemtime(__DIR__ . '/js/surgery-registry.js') ?>"></script>
+<script src="js/surgery-flow.js?v=<?= filemtime(__DIR__ . '/js/surgery-flow.js') ?>"></script>
+<script>sxRenderTabs(<?= json_encode($sxPage ?? 'before') ?>, <?= json_encode($subModule) ?>);</script><?php endif; endif; ?>
 
 <?php if ($subModule == 'generated'): ?>
 <!-- ====== GENERATED DOCUMENTS LIST ====== -->
@@ -180,11 +196,13 @@ async function saveDocument(type, patientName, physicianName, data, customRef = 
     <input id="gd-search" type="text" placeholder="Search by reference, patient, physician..." oninput="gdSearchDebounce()" style="flex:1;min-width:200px;padding:9px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;">
     <select id="gd-type" onchange="gdLoad()" style="padding:9px 12px;border:1px solid var(--gray-200);border-radius:6px;font-size:13px;">
       <option value="">All Types</option>
+      <?php if (!$surgery): ?>
       <option value="care_sick_child">Care of Sick Child</option>
       <option value="leave_certificate">Medical Leave</option>
       <option value="test_certificate">Test Certificate</option>
       <option value="dietary_restriction">Dietary Restriction</option>
       <option value="fitness_certificate">Medical Fitness</option>
+      <?php endif; ?>
     </select>
   </div>
   <!-- Table -->
@@ -206,6 +224,7 @@ async function saveDocument(type, patientName, physicianName, data, customRef = 
 
 <script>
 const gdAPI = _mdBase + '/api.php?endpoint=documents/medical-documents';
+const SX_EDIT = <?= json_encode($surgery) ?>;   // Surgery & Anaesthesia lists get Edit / Delete
 let gdPage=1,gdTimer;
 
 function gdSearchDebounce(){clearTimeout(gdTimer);gdTimer=setTimeout(gdLoad,350);}
@@ -213,7 +232,7 @@ function gdSearchDebounce(){clearTimeout(gdTimer);gdTimer=setTimeout(gdLoad,350)
 async function gdLoad(){
   const search=document.getElementById('gd-search').value.trim();
   const type=document.getElementById('gd-type').value;
-  const params=new URLSearchParams({search,type,page:gdPage,limit:20});
+  const params=new URLSearchParams({search,type,page:gdPage,limit:20,scope:<?= json_encode($surgery ? 'surgery' : '') ?>,types:(window.SX_FORMS||[]).join(',')});
   const tbody=document.getElementById('gd-tbody');
   tbody.innerHTML='<tr><td colspan="6" style="padding:30px;text-align:center;color:var(--gray-400);"><i class="fas fa-spinner fa-spin"></i></td></tr>';
   try{
@@ -235,6 +254,8 @@ async function gdLoad(){
         <td style="padding:8px 10px;text-align:center;">
           <button onclick="gdView(${d.id},'${d.document_type}')" style="padding:4px 10px;background:#7c3aed;color:white;border:none;border-radius:4px;font-size:11px;cursor:pointer;font-weight:500;"><i class="fas fa-eye"></i> View</button>
           <button onclick="gdDownload(${d.id},'${d.document_type}','${d.patient_name.replace(/'/g,"\\'")}')" style="padding:4px 10px;background:#1e40af;color:white;border:none;border-radius:4px;font-size:11px;cursor:pointer;font-weight:500;"><i class="fas fa-download"></i> PDF</button>
+          ${SX_EDIT ? `<button onclick="gdEdit(${d.id},'${d.document_type}')" style="padding:4px 10px;background:#0f766e;color:white;border:none;border-radius:4px;font-size:11px;cursor:pointer;font-weight:500;"><i class="fas fa-edit"></i> Edit</button>
+          <button onclick="gdDelete(${d.id})" style="padding:4px 10px;background:#dc2626;color:white;border:none;border-radius:4px;font-size:11px;cursor:pointer;font-weight:500;"><i class="fas fa-trash"></i> Delete</button>` : ''}
         </td>
       </tr>`).join('');
     }
@@ -246,8 +267,15 @@ async function gdLoad(){
     tbody.innerHTML='<tr><td colspan="6" style="padding:30px;text-align:center;color:#dc2626;">Error: '+e.message+'</td></tr>';
   }
 }
-for(const k in DT_TEMPLATES){ if(!document.querySelector('#gd-type option[value="'+k+'"]')) document.getElementById('gd-type').add(new Option(DT_TEMPLATES[k].label,k)); }
+for(const k in DT_TEMPLATES){ if(k.startsWith('nmc_')!==<?= json_encode($surgery) ?> || (window.SX_FORMS && !SX_FORMS.includes(k))) continue; if(!document.querySelector('#gd-type option[value="'+k+'"]')) document.getElementById('gd-type').add(new Option(DT_TEMPLATES[k].label,k)); }
 gdLoad();
+function gdEdit(id, type){ location.href = SX_PAGE.file + '?module=' + (SX_PAGE.module || 'surgery') + '&sub=' + DT_TEMPLATES[type].sub + '&edit=' + id; }
+async function gdDelete(id){
+  if(!confirm('Delete this saved form?')) return;
+  const j = await (await fetch(gdAPI + '&id=' + id, {method: 'DELETE'})).json();
+  if(!j.success){ alert(j.message || 'Could not delete'); return; }
+  gdLoad();
+}
 
 async function gdView(id, type){
   try{
@@ -1763,7 +1791,7 @@ dcInit();
 <?php if (!in_array($subModule, ['generated', 'medical-leave', 'leave-certificate', 'test-certificate', 'dietary-certificate', 'external-transfer'], true)): ?>
 <!-- ====== TEMPLATE DOCUMENTS (js/doc-templates.js) ====== -->
 <div id="dt-root"></div>
-<script>dtMount(<?= json_encode($subModule) ?>);</script>
+<script><?= $surgery ? 'sxMount' : 'dtMount' ?>(<?= json_encode($subModule) ?>);</script>
 <?php endif; ?>
 
 <?php if ($subModule == 'external-transfer'): ?>

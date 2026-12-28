@@ -7,10 +7,14 @@
 const ACT_NR_TYPES  = ['medication','injection','vitals','procedure','note','service'];                 // nursing_records.record_type
 const ACT_INV_TYPES = ['consultation','lab','pharmacy','procedure','radiology','nursing','accommodation']; // invoice_items.category
 
-foreach (['finance_posting','billing-calc','activity_log','tariff','record_lock'] as $f) require_once __DIR__ . "/../../includes/$f.php";
+foreach (['finance_posting','billing-calc','activity_log','tariff','record_lock','clinical_guard'] as $f) require_once __DIR__ . "/../../includes/$f.php";
+cg_boot($pdo);
+// Nursing records here belong to who recorded them (clinical_guard): only they change them, never once the visit is closed.
+// Billed lines (kind inv): admins, doctors and whoever added the line; frozen too once the visit is closed.
 
+/** Doctors may change any billed line; the admin only the lines they added themselves (no admin override). */
 function actCanEdit(PDO $pdo): bool {
-    if (isUserAdmin($pdo)) return true;
+    if (isUserAdmin($pdo)) return false;
     $st = $pdo->prepare("SELECT r.slug FROM user_roles ur JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = ?");
     $st->execute([(int)($_SESSION['user_id'] ?? 0)]);
     return in_array('doctor', array_map('strtolower', $st->fetchAll(PDO::FETCH_COLUMN)), true);
@@ -59,7 +63,24 @@ function actLink(PDO $pdo, string $type, ?int $ref, bool $textChanged, ?int $old
     return [null, null];
 }
 
-if ($method !== 'GET' && !actCanEdit($pdo)) error('Only an admin or a doctor can edit or delete admission activity.', 403);
+/** Who added a billed line: the one who ordered it, else who added it, else who made its invoice. */
+function actLineAuthor(PDO $pdo, int $lineId): int {
+    // a line billed by a nursing record is changed through that record (kind nr), never on its own
+    $q = $pdo->prepare("SELECT IF(EXISTS (SELECT 1 FROM nursing_records nr WHERE nr.invoice_id = ii.invoice_id), 0,
+                               COALESCE(ii.ordered_by, IF(ii.added_by REGEXP '^[0-9]+$', ii.added_by, NULL), inv.created_by))
+                        FROM invoice_items ii JOIN invoices inv ON inv.id = ii.invoice_id WHERE ii.id = ?");
+    $q->execute([$lineId]);
+    return (int)$q->fetchColumn();
+}
+
+$actBody = $method === 'PUT' ? (json_decode(file_get_contents('php://input'), true) ?? []) : [];
+$actKind = (string)($method === 'PUT' ? ($actBody['kind'] ?? '') : ($_GET['kind'] ?? ''));
+// Billed lines: doctors, or whoever added the line (the admin too: only their own lines) (a nurse removes the medicine she gave by mistake)
+if ($method !== 'GET' && $actKind !== 'nr' && !actCanEdit($pdo)) {
+    $lineId = (int)($method === 'PUT' ? ($actBody['id'] ?? 0) : ($_GET['id'] ?? 0));
+    if (!$lineId || actLineAuthor($pdo, $lineId) !== cg_uid())
+        error('Only a doctor or whoever added this line can edit or delete it.', 403);
+}
 
 // ---- GET: rows with ids for the View modal ----
 if ($action === 'admission_activity') {
@@ -84,9 +105,9 @@ if ($action === 'admission_activity') {
             'locked'=>$r['invoice_id'] && ($r['inv_status']==='paid' || $r['inv_status']==='cancelled' || (float)$r['paid_amount']>0)];
     }
     $iiSt = $pdo->prepare("SELECT ii.id, ii.category, ii.description, ii.quantity, ii.unit_price, ii.total, ii.added_at AS at,
-            COALESCE(ii.added_by, inv.created_by) AS by_id, TRIM(CONCAT(u.first_name,' ',u.last_name)) AS by_name,
+            COALESCE(ii.ordered_by, IF(ii.added_by REGEXP '^[0-9]+$', ii.added_by, NULL), inv.created_by) AS by_id, TRIM(CONCAT(u.first_name,' ',u.last_name)) AS by_name,
             inv.invoice_no, inv.status AS inv_status, inv.paid_amount
-        FROM invoice_items ii JOIN invoices inv ON inv.id=ii.invoice_id LEFT JOIN users u ON u.id=COALESCE(ii.added_by, inv.created_by)
+        FROM invoice_items ii JOIN invoices inv ON inv.id=ii.invoice_id LEFT JOIN users u ON u.id=COALESCE(ii.ordered_by, IF(ii.added_by REGEXP '^[0-9]+$', ii.added_by, NULL), inv.created_by)
         WHERE inv.visit_id=? AND inv.status<>'cancelled'
           AND ii.invoice_id NOT IN (SELECT invoice_id FROM nursing_records WHERE visit_id=? AND invoice_id IS NOT NULL)");
     $iiSt->execute([$visitId, $visitId]);
@@ -96,7 +117,11 @@ if ($action === 'admission_activity') {
             'locked'=>$r['inv_status']==='paid' || (float)$r['paid_amount']>0];
     }
     usort($rows, fn($a, $b) => strcmp((string)$a['at'], (string)$b['at']));
-    success(['rows'=>$rows, 'can_edit'=>actCanEdit($pdo), 'types'=>['nr'=>ACT_NR_TYPES, 'inv'=>ACT_INV_TYPES]]);
+    // Per row: may the signed-in user change it? Own nursing records; billed lines for doctors or whoever added them (admin: own lines only); nothing on a closed visit
+    $closed = cg_visit_closed($pdo, $visitId); $me = cg_uid(); $roleEdit = actCanEdit($pdo);
+    foreach ($rows as &$r) $r['can_edit'] = !$closed && !$r['locked'] && ($r['kind'] === 'nr' ? $r['by_id'] === $me : ($roleEdit || $r['by_id'] === $me));
+    unset($r);
+    success(['rows'=>$rows, 'can_edit'=>!$closed, 'visit_closed'=>$closed, 'me'=>$me, 'types'=>['nr'=>ACT_NR_TYPES, 'inv'=>ACT_INV_TYPES]]);
 }
 
 // ---- GET: suggestions for the Details input (drugs from items, everything else from service_catalog) ----
@@ -107,7 +132,7 @@ if ($action === 'act_catalog') {
     $co = $visitId ? actVisitCompany($pdo, $visitId) : null;
     $out = [];
     if (actFamily($type) === 'drug') {
-        $st = $pdo->prepare("SELECT id, name, item_code, selling_price FROM items WHERE is_active=1 AND (name LIKE ? OR generic_name LIKE ? OR item_code LIKE ?) ORDER BY name LIMIT 15");
+        $st = $pdo->prepare("SELECT id, name, item_code, selling_price FROM items WHERE is_active=1 AND " . itemPricedSql('items') . " AND (name LIKE ? OR generic_name LIKE ? OR item_code LIKE ?) ORDER BY name LIMIT 15");   // nothing without a price
         $st->execute([$like, $like, $like]);
         foreach ($st->fetchAll() as $r) {
             $price = (float)$r['selling_price'];
@@ -122,7 +147,7 @@ if ($action === 'act_catalog') {
     } else {
         $spec = ['lab'=>"AND speciality IN ('Laboratory','BIOCHEMISTRY','Hematology','Immuno-Serology','Bacteriology','Molecular','Anatomical Pathology')",
                  'radiology'=>"AND speciality LIKE 'Imaging%'", 'consultation'=>"AND speciality='Consultation'", 'accommodation'=>"AND speciality='Hospitalization'"][$type] ?? '';
-        $st = $pdo->prepare("SELECT id, procedure_name, ichi_code, speciality FROM service_catalog WHERE is_active=1 $spec AND (procedure_name LIKE ? OR ichi_code LIKE ?) ORDER BY procedure_name LIMIT 15");
+        $st = $pdo->prepare("SELECT id, procedure_name, ichi_code, speciality FROM service_catalog WHERE is_active=1 AND " . catalogPricedSql('service_catalog') . " $spec AND (procedure_name LIKE ? OR ichi_code LIKE ?) ORDER BY procedure_name LIMIT 15");
         $st->execute([$like, $like]);
         $tariff = $visitId ? visitTariff($pdo, $visitId) : 'rwanda';
         foreach ($st->fetchAll() as $r)
@@ -159,6 +184,8 @@ if ($action === 'act_update' && $method === 'PUT') {
             if (!in_array($type, ACT_NR_TYPES, true)) error('Invalid type', 422);
             $cur = $pdo->prepare("SELECT * FROM nursing_records WHERE id=? FOR UPDATE"); $cur->execute([$rid]); $c = $cur->fetch();
             if (!$c) error('Record not found', 404);
+            $g = cg_guard($pdo, 'nursing_record', $rid); // its author only
+            $byId = $c['administered_by'] ? (int)$c['administered_by'] : null; // who did it never changes
             $invId = (int)$c['invoice_id'];
             actGuardInvoice($pdo, $invId);
             if ($invId && actFamily($type) === 'none') error('A billed record cannot become vitals or a note. Delete it instead.', 422);
@@ -174,12 +201,15 @@ if ($action === 'act_update' && $method === 'PUT') {
                     ->execute([$desc, $cat, $itemId, $svcId, (int)$qty, $unit, $unit, (int)$qty, $unit, $at, $byId, $invId]);
                 recalcInvoice($pdo, $invId);
             }
+            cg_done($pdo, $g, 'nursing_record', $rid, ['record_type' => $c['record_type'], 'description' => $c['description'], 'quantity' => $c['quantity'], 'unit_price' => $c['unit_price'], 'administered_at' => $c['administered_at']],
+                ['record_type' => $type, 'description' => $desc, 'quantity' => $qty, 'unit_price' => $unit, 'administered_at' => $at]);
             log_activity($pdo, 'UPDATE', 'ward', "Admission activity edited: nursing record #$rid ($type) {$c['description']} -> $desc", $rid);
         } else {
             if (!in_array($type, ACT_INV_TYPES, true)) error('Invalid type', 422);
             if ($qty != floor($qty)) error('Quantity must be a whole number on a billed line', 422);
-            $cur = $pdo->prepare("SELECT * FROM invoice_items WHERE id=? FOR UPDATE"); $cur->execute([$rid]); $c = $cur->fetch();
+            $cur = $pdo->prepare("SELECT ii.*, inv.visit_id FROM invoice_items ii JOIN invoices inv ON inv.id=ii.invoice_id WHERE ii.id=? FOR UPDATE"); $cur->execute([$rid]); $c = $cur->fetch();
             if (!$c) error('Line not found', 404);
+            cg_require_open($pdo, (int)$c['visit_id'], 'change its billed activity');
             actGuardInvoice($pdo, (int)$c['invoice_id']);
             [$itemId, $svcId] = actLink($pdo, $type, $ref, $desc !== $c['description'] || actFamily($type) !== actFamily($c['category']),
                 $c['item_id'] ? (int)$c['item_id'] : null, $c['service_id'] ? (int)$c['service_id'] : null);
@@ -204,9 +234,11 @@ if ($action === 'act_delete' && $method === 'DELETE') {
         if ($kind === 'nr') {
             $cur = $pdo->prepare("SELECT * FROM nursing_records WHERE id=? FOR UPDATE"); $cur->execute([$rid]); $c = $cur->fetch();
             if (!$c) error('Record not found', 404);
+            $g = cg_guard($pdo, 'nursing_record', $rid, true); // its author only, while the visit is open
             $invId = (int)$c['invoice_id'];
             actGuardInvoice($pdo, $invId);
             $pdo->prepare("DELETE FROM nursing_records WHERE id=?")->execute([$rid]);
+            cg_done($pdo, $g, 'nursing_record', $rid, ['record_type' => $c['record_type'], 'description' => $c['description'], 'quantity' => $c['quantity']], null);
             if ($invId) {
                 $ids = $pdo->prepare("SELECT id FROM invoice_items WHERE invoice_id=?"); $ids->execute([$invId]);
                 foreach ($ids->fetchAll(PDO::FETCH_COLUMN) as $lid) removeInvoiceItem($pdo, (int)$lid);
@@ -215,6 +247,7 @@ if ($action === 'act_delete' && $method === 'DELETE') {
         } else {
             $cur = $pdo->prepare("SELECT ii.*, inv.visit_id FROM invoice_items ii JOIN invoices inv ON inv.id=ii.invoice_id WHERE ii.id=? FOR UPDATE"); $cur->execute([$rid]); $c = $cur->fetch();
             if (!$c) error('Line not found', 404);
+            cg_require_open($pdo, (int)$c['visit_id'], 'delete its billed activity');
             actGuardInvoice($pdo, (int)$c['invoice_id']);
             if (in_array($c['category'], ['lab','radiology'], true)) { // the order must not stay in the lab / imaging queue
                 $pdo->prepare("UPDATE medical_orders SET status='cancelled' WHERE visit_id=? AND order_type=? AND status IN ('ordered','in_progress') AND (description=? OR description=?)")

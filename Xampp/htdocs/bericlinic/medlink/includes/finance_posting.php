@@ -4,6 +4,7 @@
 // Handlers call fin_post_invoice / fin_sync_payment / fin_post_* instead of inserting journal rows themselves.
 // Derived entries are keyed by (reference_type, reference_id) so every function here is idempotent.
 require_once __DIR__ . '/finance_schema.php';
+require_once __DIR__ . '/beri_employee.php';
 
 const FIN_PRIVATE_INSURER = 14; // insurance_companies.id "PRIVE" in this database (13 in the St Michel one): never posts insurer share
 
@@ -320,12 +321,21 @@ function fin_invoice_plan(PDO $pdo, int $invoiceId): ?array {
     $patId = (int)$inv['patient_id'];
     $insId = (int)($inv['insurance_id'] ?? 0);
     $insured = $insId && $insId !== FIN_PRIVATE_INSURER && in_array($inv['payment_type'], ['insurance', 'mixed'], true);
-    $copay = $insured ? fin_copay($pdo, $patId, $insId) : 100.0;
+    $copay = $insured ? (invoiceRate($pdo, $invoiceId) ?? fin_copay($pdo, $patId, $insId)) : 100.0;
     $split = fin_split($total, $copay);
+    $beri = beri_split($pdo, $invoiceId, $total);   // BERI employee with another insurer
+    if ($beri) $split = $beri;
+    elseif ($insured && inv_has_private($pdo, $invoiceId)) {   // lines charged as private: the patient pays them in full
+        require_once __DIR__ . '/billing-calc.php';
+        $pat = min($total, invoicePatientShare($pdo, $invoiceId, $copay, $total));
+        $split = ['patient' => $pat, 'insurer' => round($total - $pat, 2)];
+    }
+    $plan['beri'] = $beri['beri'] ?? 0.0;
     $patientPart = $split['patient'];
     $plan['patient_due'] = $patientPart;
     if ($patientPart > 0) $lines[] = ['account_id' => fin_patient_acct($pdo, $patId), 'debit' => $patientPart, 'desc' => "Patient receivable $no" . ($copay < 100 ? " ($copay%)" : '')];
     if ($split['insurer'] > 0) $lines[] = ['account_id' => fin_insurer_acct($pdo, $insId), 'debit' => $split['insurer'], 'desc' => "Insurance receivable $no (" . (100 - $copay) . '%)'];
+    if ($plan['beri'] > 0) $lines[] = ['account_id' => fin_insurer_acct($pdo, beri_insurer_id($pdo)), 'debit' => $plan['beri'], 'desc' => "BERI employee share $no"];
     if ($discount > 0) $lines[] = ['account_id' => fin_acct($pdo, 'discount'), 'debit' => $discount, 'desc' => "Discount $no"];
     // revenue by service category
     $rev = [];
@@ -370,15 +380,16 @@ function fin_tag_dept(PDO $pdo, $types, $refId, ?int $dept): void {
 function fin_invoice_balance_target(PDO $pdo, array $plan): ?array {
     $inv = $plan['inv'];
     $insId = (int)($inv['insurance_id'] ?? 0);
-    if (!$insId || $insId === FIN_PRIVATE_INSURER || !in_array($inv['payment_type'], ['insurance', 'mixed'], true)
+    $beri = ($plan['beri'] ?? 0) > 0;   // BERI employee: also the Self Pay bills of the visit have a share to keep
+    if ((!$beri && (!$insId || $insId === FIN_PRIVATE_INSURER || !in_array($inv['payment_type'], ['insurance', 'mixed'], true)))
         || !in_array($inv['status'], ['issued', 'partial', 'paid'], true) || $plan['total'] <= 0) return null;
     $has = $pdo->prepare("SELECT 1 FROM patient_insurance pi JOIN insurance_packages ip ON ip.id = pi.package_id WHERE pi.patient_id = ? AND pi.company_id = ? LIMIT 1");
     $has->execute([$inv['patient_id'], $insId]);
-    if (!$has->fetchColumn()) return null;
+    if (!$beri && !$has->fetchColumn()) return null;
     $paid = (float)$inv['paid_amount'];
     $balance = max(0, round($plan['patient_due'] - $paid, 2));
     if (abs($balance - (float)$inv['balance']) < 1) return null;
-    return ['old' => (float)$inv['balance'], 'new' => $balance, 'status' => $balance <= 0 ? 'paid' : ($paid > 0 ? 'partial' : 'issued'),
+    return ['old' => (float)$inv['balance'], 'new' => $balance, 'status' => inv_keep_paid($pdo, (int)$inv['id'], $inv['status'], $balance, $balance <= 0 ? 'paid' : ($paid > 0 ? 'partial' : 'issued')),
             'surplus' => max(0, round($paid - $plan['patient_due'], 2))];
 }
 
@@ -389,6 +400,8 @@ function fin_sync_invoice_balance(PDO $pdo, array $plan): ?array {
     if (!$t) return null;
     $id = $plan['inv']['id'];
     $pdo->prepare("UPDATE invoices SET balance = ?, status = ? WHERE id = ?")->execute([$t['new'], $t['status'], $id]);
+    require_once __DIR__ . '/billing-calc.php';
+    debtSync($pdo, (int)$id);
     // payments split receivable / deposit by the patient share, so re-derive them against the new share
     $p = $pdo->prepare("SELECT id FROM payment_records WHERE invoice_id = ? AND amount_paid <> 0 ORDER BY id");
     $p->execute([$id]);
@@ -410,8 +423,11 @@ function fin_resync_insured_invoices(PDO $pdo, ?int $patientId = null, ?int $pac
 
 // Make the ledger match the invoice. Safe to call any number of times.
 function fin_post_invoice(PDO $pdo, int $invoiceId): ?int {
+    if (beri_own_bill($pdo, $invoiceId)) { require_once __DIR__ . '/billing-calc.php'; recalcInvoice($pdo, $invoiceId); }   // bill made without recalcInvoice()
     $plan = fin_invoice_plan($pdo, $invoiceId);
     if (!$plan) return null;
+    if (isset($plan['beri']) && abs($plan['beri'] - (float)($plan['inv']['beri_share'] ?? 0)) >= 0.005)
+        $pdo->prepare("UPDATE invoices SET beri_share = ? WHERE id = ?")->execute([$plan['beri'], $invoiceId]);   // reports read it from the invoice
     fin_sync_invoice_balance($pdo, $plan);
     $want = fin_lines_net($plan['lines']);
     $have = fin_net($pdo, ['invoice', 'invoice_adj'], $invoiceId);
@@ -606,11 +622,20 @@ function fin_sync_payroll(PDO $pdo, int $recordId, ?int $payAccountId = null): v
     }
 }
 
-// In this system a store's id IS its inventory account id (children of Inventory, parent 9). Anything else falls back to the clinic store.
+// In this system a store's id IS its inventory account id (children of Inventory, parent 9).
+// Department stores have no account of their own: their stock stays in the Main Store's account (there is no Clinic Store).
 function fin_store_acct(PDO $pdo, int $storeId): int {
     $q = $pdo->prepare("SELECT id FROM chart_of_accounts WHERE id = ? AND parent_id = 9");
     $q->execute([$storeId]);
-    return (int)($q->fetchColumn() ?: fin_acct($pdo, 'store_clinic'));
+    if ($id = (int)$q->fetchColumn()) return $id;
+    return fin_main_store_acct($pdo) ?: fin_acct($pdo, 'store_clinic');   // last resort only when no Main Store account exists
+}
+
+/** Inventory account of the Main Store (code MAIN). 0 = none. */
+function fin_main_store_acct(PDO $pdo): int {
+    static $id = null;
+    if ($id === null) $id = (int)$pdo->query("SELECT c.id FROM stores s JOIN chart_of_accounts c ON c.id = s.id AND c.parent_id = 9 WHERE UPPER(s.code) = 'MAIN' ORDER BY s.is_active DESC LIMIT 1")->fetchColumn();
+    return $id;
 }
 
 // Stock value into (+$value) or out of (-$value) a store, against one other account. Idempotent per (type, ref_id).

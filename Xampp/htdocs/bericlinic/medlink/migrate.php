@@ -55,7 +55,7 @@ foreach (['menu_hospitalisation.sql', 'clear_old_contact_name.sql'] as $file) {
     }
 }
 // Larger data changes written in PHP: each file returns a function that applies itself once
-foreach (['tariff_feb2026_final.php'] as $file) {
+foreach (['tariff_feb2026_final.php', 'clinical_guard.php', 'cmv_combined.php'] as $file) {
     echo "\n$file\n";
     try {
         if ($failed) throw new RuntimeException('skipped because an earlier step failed');
@@ -67,4 +67,16 @@ foreach (['tariff_feb2026_final.php'] as $file) {
         echo "  error: " . $e->getMessage() . "\n"; $failed++;
     }
 }
+echo "\nPhysiotherapy packages (includes/physio_packages.php)\n";
+require_once __DIR__ . '/includes/physio_packages.php';
+try { physio_schema($pdo); $pdo->query("SELECT 1 FROM physio_package_sessions LIMIT 0"); echo "  ready\n"; } catch (Throwable $e) { echo '  error: ' . $e->getMessage() . "\n"; $failed++; }
+echo "\nStock history: department adjustments that lowered stock (they were written as additions)\n";
+try {
+    // Same repair runs by itself the first time the stock history is opened (handlers/inventory/inventory-management.php)
+    require_once __DIR__ . '/includes/stock.php';
+    echo '  ' . stock_fix_adjust_direction($pdo) . " movement(s) corrected\n";
+} catch (Throwable $e) { echo '  error: ' . $e->getMessage() . "\n"; $failed++; }
+echo "\nBERI employees (includes/beri_employee.php)\n";
+require_once __DIR__ . '/includes/beri_employee.php';
+try { beri_schema($pdo); $pdo->query("SELECT beri_share, beri_paid FROM invoices LIMIT 0"); echo "  ready\n"; } catch (Throwable $e) { echo '  error: ' . $e->getMessage() . "\n"; $failed++; }
 echo "\n" . ($failed ? "Finished with errors." : "Done. $added column(s) added.") . "\n";

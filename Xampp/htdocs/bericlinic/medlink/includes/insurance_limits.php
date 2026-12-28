@@ -34,7 +34,8 @@ function ins_policy_year(?string $start): array {
     return [$from, $to];
 }
 
-/** Insurer share of the patient's insured invoices with this company over the policy year (total x (100 - copay%)). */
+require_once __DIR__ . '/invoice_rate.php';
+/** Insurer share of the patient's insured invoices with this company over the policy year (total without private items x (100 - copay% of the visit)). */
 function ins_coverage_used(PDO $pdo, int $patientId, int $companyId): float {
     $pi = $pdo->prepare("SELECT pi.policy_start_date, COALESCE(ip.copayment_percentage, 0) AS copay
                          FROM patient_insurance pi LEFT JOIN insurance_packages ip ON ip.id = pi.package_id
@@ -43,12 +44,13 @@ function ins_coverage_used(PDO $pdo, int $patientId, int $companyId): float {
     $row = $pi->fetch();
     if (!$row) return 0.0;
     [$from, $to] = ins_policy_year($row['policy_start_date']);
-    $q = $pdo->prepare("SELECT COALESCE(SUM(total),0) FROM invoices
-                        WHERE patient_id=? AND insurance_id=? AND payment_type IN ('insurance','mixed')
-                          AND status NOT IN ('draft','cancelled','void')
-                          AND created_at >= ? AND created_at < DATE_ADD(?, INTERVAL 1 DAY)");
-    $q->execute([$patientId, $companyId, $from, $to]);
-    return round((float)$q->fetchColumn() * (100 - (float)$row['copay']) / 100, 2);
+    $q = $pdo->prepare("SELECT COALESCE(SUM((i.total - (SELECT COALESCE(SUM(ii.total),0) FROM invoice_items ii WHERE ii.invoice_id = i.id AND ii.is_private = 1))
+                                            * (100 - COALESCE(" . rateSql('i.visit_id', 'i.insurance_id', 'i.patient_id') . ", ?)) / 100),0) FROM invoices i
+                        WHERE i.patient_id=? AND i.insurance_id=? AND i.payment_type IN ('insurance','mixed')
+                          AND i.status NOT IN ('draft','cancelled','void')
+                          AND i.created_at >= ? AND i.created_at < DATE_ADD(?, INTERVAL 1 DAY)");
+    $q->execute([(float)$row['copay'], $patientId, $companyId, $from, $to]);
+    return round((float)$q->fetchColumn(), 2);
 }
 
 /** Limit picture for a patient's insurance row: limit (0 = none), used, authorized extra, effective, reached. */

@@ -348,3 +348,91 @@ async function hsZoneLoad(raw){
 
 
 hsLoadSettings();
+
+// ---- Database restore (admin) ----
+const hsPost = async (url, body) => {
+  const r = await fetch(url, {method:'POST', body});
+  const j = await r.json().catch(()=>({success:false,message:'Server error ('+r.status+')'}));
+  if(!j.success) throw new Error(j.message || 'Failed');
+  return j;
+};
+
+// Modal: pick file -> upload + analyze (this month's empty days) -> confirm restore
+function hsRestoreOpen(){
+  const esc = hsEsc;
+  const m = document.createElement('div');
+  m.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:10000;display:flex;align-items:center;justify-content:center;';
+  m.innerHTML = '<div style="background:white;border-radius:12px;width:min(640px,94vw);max-height:86vh;display:flex;flex-direction:column;box-shadow:0 20px 50px rgba(0,0,0,.3);">'
+    + '<div style="padding:16px 20px;border-bottom:1px solid var(--gray-200);font-weight:600;font-size:16px;">Restore from backup</div>'
+    + '<div style="padding:16px 20px;overflow:auto;font-size:13px;">'
+    + '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;"><label style="font-weight:600;">Month</label><input id="hs-restore-month" type="month" value="'+new Date().toISOString().slice(0,7)+'" style="padding:6px 8px;border:1px solid var(--gray-200);border-radius:6px;font-size:12px;">'
+    + '<input id="hs-restore-file" type="file" accept=".sql,.zip" style="font-size:12px;"></div>'
+    + '<div id="hs-restore-status" style="margin-top:10px;color:var(--gray-600);">Pick the month, then choose the backup (.sql or .zip). It is checked against that month before anything is restored.</div>'
+    + '<div id="hs-restore-gaps"></div></div>'
+    + '<div style="padding:12px 20px;border-top:1px solid var(--gray-200);text-align:right;display:flex;gap:10px;justify-content:flex-end;">'
+    + '<button id="hs-restore-cancel" style="padding:8px 20px;background:var(--gray-100);border:1px solid var(--gray-200);border-radius:8px;cursor:pointer;">Cancel</button>'
+    + '<button id="hs-preview-btn" disabled style="padding:8px 20px;background:var(--primary-color);color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;opacity:.5;">Preview</button>'
+    + '<button id="hs-restore-btn" disabled style="padding:8px 20px;background:var(--warning-color);color:white;border:none;border-radius:8px;font-weight:600;cursor:pointer;opacity:.5;">Restore missing data</button></div></div>';
+  document.body.appendChild(m);
+  const file = m.querySelector('#hs-restore-file'), st = m.querySelector('#hs-restore-status'), gp = m.querySelector('#hs-restore-gaps'), btn = m.querySelector('#hs-restore-btn'), mo = m.querySelector('#hs-restore-month'), pv = m.querySelector('#hs-preview-btn');
+  let gaps = [];
+  const setBtn = (b, on) => { b.disabled = !on; b.style.opacity = on ? 1 : .5; };
+  const busy = on => { setBtn(pv, !on && gaps.length); setBtn(btn, !on && gaps.length); file.disabled = on; };
+  m.querySelector('#hs-restore-cancel').onclick = () => m.remove();
+
+  let uploaded = false;
+  const analyze = async () => {
+    const f = file.files[0];
+    gp.innerHTML = ''; gaps = [];
+    if(!f || !mo.value) return busy(false); // no file yet: keep the file picker enabled
+    busy(true);
+    try {
+      if(!uploaded){
+        const CH = 4*1024*1024, n = Math.ceil(f.size/CH);
+        for(let i=0;i<n;i++){
+          st.textContent = 'Uploading '+Math.round(100*i/n)+'%...';
+          await hsPost('db_backup.php?action=chunk&i='+i, f.slice(i*CH,(i+1)*CH));
+        }
+        uploaded = true;
+      }
+      st.textContent = 'Checking the month for missing data...';
+      const a = await hsPost('db_backup.php?action=analyze&month='+encodeURIComponent(mo.value));
+      st.innerHTML = '<b>'+esc(a.month)+'</b>: ' + (a.gaps.length ? 'the system has no data between these times (gaps of 12 hours or more).' : 'no gaps, nothing missing.');
+      if(a.gaps.length) gp.innerHTML = '<table style="width:100%;margin-top:10px;border-collapse:collapse;"><tr style="text-align:left;background:var(--gray-50);"><th style="padding:6px;">From</th><th>To</th><th>Duration</th><th>Rows in backup</th></tr>'
+        + a.gaps.map(g=>'<tr style="border-top:1px solid var(--gray-200);"><td style="padding:6px;">'+esc(g.from)+'</td><td>'+esc(g.to)+'</td><td>'+esc(g.duration)+'</td><td style="'+(g.file_rows?'color:#059669;font-weight:600;':'color:#d97706;')+'">'+(g.file_rows||'none in this file')+'</td></tr>').join('') + '</table>'
+        + '<p style="margin-top:10px;font-size:12px;color:var(--gray-500);"><b>Rows in backup</b> = records in the file you uploaded that are dated inside that gap, so restoring can fill it. <b style="color:#d97706;">none in this file</b> = the file has nothing for that period, so restoring it will not recover those times. You need a backup that covers them.</p>';
+      gaps = a.gaps; busy(false);
+    } catch(e){ st.textContent = 'Error: '+e.message; busy(false); }
+  };
+  file.onchange = () => { uploaded = false; analyze(); };
+  mo.onchange = analyze; // same uploaded file, other month
+
+  const run = async dry => {
+    busy(true);
+    try {
+      st.textContent = dry ? 'Previewing (nothing is written)...' : 'Creating safety backup, then restoring... this can take a few minutes.';
+      const j = await hsPost('db_backup.php?action=remap', JSON.stringify({gaps, dry}));
+      busy(false);
+      if(dry){ hsShowRestoreResult(j, m.querySelector('#hs-restore-gaps')); st.textContent = 'Preview done. Nothing was changed. Check the table, then click Restore.'; }
+      else { m.remove(); hsShowRestoreResult(j); }
+    } catch(e){ st.textContent = 'Error: '+e.message; busy(false); }
+  };
+  pv.onclick = () => run(true);
+  btn.onclick = () => { if(confirm('Restore the missing data from "'+file.files[0].name+'"? Rows already in the system are not changed. A safety backup is made first.')) run(false); };
+}
+
+function hsShowRestoreResult(j, into){
+  const esc = hsEsc;
+  const T = j.tables, sum = k => T.reduce((a,t)=>a+t[k],0);
+  const html = '<p style="margin-top:10px;"><b>'+(j.dry?'Preview':'Restored')+':</b> '+sum('window')+' rows in the gaps &middot; <b style="color:#059669;">'+sum('inserted')+'</b> '+(j.dry?'to add':'added')+' ('+sum('new_id')+' with a new id, '+sum('renumbered')+' renumbered with -R) &middot; '+sum('present')+' already there &middot; '+sum('matched')+' matched to existing records &middot; <b style="color:'+(sum('failed')?'#dc2626':'#059669')+';">'+sum('failed')+' failed</b></p>'
+    + (j.safety ? '<p style="color:var(--gray-500);">Safety backup: '+esc(j.safety)+'. Changed ids: '+esc(j.map_file||'')+' (both in the backups folder on the server)</p>' : '')
+    + '<table style="width:100%;margin-top:8px;border-collapse:collapse;font-size:12px;"><tr style="text-align:left;background:var(--gray-50);"><th style="padding:5px;">Table</th><th>In gap</th><th>Already there</th><th>Matched</th><th>Add</th><th>New id</th><th>Failed</th></tr>'
+    + T.map(t=>'<tr style="border-top:1px solid var(--gray-200);"><td style="padding:5px;">'+esc(t.table)+'</td><td>'+t.window+'</td><td>'+t.present+'</td><td>'+t.matched+'</td><td>'+t.inserted+'</td><td>'+t.new_id+'</td><td style="color:'+(t.failed?'#dc2626':'inherit')+';">'+t.failed+'</td></tr>').join('') + '</table>'
+    + (j.errors.length ? '<p style="margin-top:8px;color:#dc2626;font-size:12px;">'+j.errors.slice(0,5).map(esc).join('<br>')+'</p>' : '');
+  if(into){ into.insertAdjacentHTML('beforeend', html); return; }
+  const m = document.createElement('div');
+  m.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:10000;display:flex;align-items:center;justify-content:center;';
+  m.innerHTML = '<div style="background:white;border-radius:12px;width:min(820px,94vw);max-height:86vh;display:flex;flex-direction:column;box-shadow:0 20px 50px rgba(0,0,0,.3);"><div style="padding:16px 20px;border-bottom:1px solid var(--gray-200);font-weight:600;font-size:16px;">Restore result</div><div style="padding:16px 20px;overflow:auto;font-size:13px;">'+html+'</div><div style="padding:12px 20px;border-top:1px solid var(--gray-200);text-align:right;"><button style="padding:8px 20px;background:var(--primary-color);color:white;border:none;border-radius:8px;cursor:pointer;">Close</button></div></div>';
+  m.querySelector('button').onclick = () => m.remove();
+  document.body.appendChild(m);
+}
